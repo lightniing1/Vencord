@@ -22,6 +22,8 @@ jobs:
     sync-and-release:
         if: github.repository == 'lightniing1/Vencord'
         runs-on: ubuntu-latest
+        outputs:
+            needs_installer: ${{ steps.check_installer.outputs.needs_installer }}
 
         steps:
             - name: Checkout fork
@@ -117,3 +119,86 @@ jobs:
                   else
                       echo "Release devbuild is already at $EXPECTED_TITLE; skipping upload."
                   fi
+
+            - name: Check whether Windows installer binaries need building
+              id: check_installer
+              env:
+                  GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+              run: |
+                  set -euo pipefail
+                  ASSETS=$(gh release view devbuild --json assets -q '.assets[].name' 2>/dev/null || echo "")
+                  if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! echo "$ASSETS" | grep -qx "VencordP2PInstaller.exe" || ! echo "$ASSETS" | grep -qx "VencordP2PInstallerCli.exe"; then
+                      echo "needs_installer=true" >> "$GITHUB_OUTPUT"
+                  else
+                      echo "needs_installer=false" >> "$GITHUB_OUTPUT"
+                  fi
+
+    build-installer-windows:
+        needs: [sync-and-release]
+        if: github.repository == 'lightniing1/Vencord' && needs.sync-and-release.outputs.needs_installer == 'true'
+        runs-on: windows-latest
+        permissions:
+            contents: write
+
+        steps:
+            - name: Clone official Vencord Installer source
+              shell: pwsh
+              run: |
+                  git clone https://github.com/Vencord/Installer.git installer-src
+
+            - name: Point installer release endpoints at lightniing1/Vencord
+              shell: pwsh
+              run: |
+                  node -e '
+                    const fs = require("fs");
+                    function patchFile(file, replacements) {
+                      let txt = fs.readFileSync(file, "utf8");
+                      for (const [from, to] of replacements) {
+                        if (!txt.includes(from)) {
+                          throw new Error(`Expected pattern not found in ${file}: ${from}`);
+                        }
+                        txt = txt.split(from).join(to);
+                      }
+                      fs.writeFileSync(file, txt, "utf8");
+                    }
+                    patchFile("installer-src/constants.go", [
+                      ["https://api.github.com/repos/Vendicated/Vencord/releases/latest", "https://api.github.com/repos/lightniing1/Vencord/releases/latest"],
+                      ["https://vencord.dev/releases/vencord", "https://api.github.com/repos/lightniing1/Vencord/releases/latest"],
+                      ["https://api.github.com/repos/Vencord/Installer/releases/latest", "https://api.github.com/repos/lightniing1/Vencord/releases/latest"],
+                      ["https://vencord.dev/releases/installer", "https://api.github.com/repos/lightniing1/Vencord/releases/latest"],
+                    ]);
+                    patchFile("installer-src/gui.go", [
+                      ["https://github.com/Vendicated/Vencord", "https://github.com/lightniing1/Vencord"],
+                    ]);
+                  '
+
+            - name: Setup MSYS2
+              uses: msys2/setup-msys2@v2
+              with:
+                  msystem: MINGW64
+                  update: true
+                  install: git mingw-w64-x86_64-gcc mingw-w64-x86_64-SDL2 mingw-w64-x86_64-go make
+
+            - name: Build Windows GUI & CLI installer executables
+              shell: msys2 {0}
+              working-directory: installer-src
+              run: |
+                  set -euo pipefail
+                  export GOROOT=/mingw64/lib/go
+                  export GOPATH=/mingw64
+                  export PATH="$GOPATH/bin:$GOROOT/bin:$PATH"
+                  go get -v
+                  go install github.com/tc-hib/go-winres@v0.3.3
+                  make GUI=1 VERSION=Unknown
+                  make ARCH=386 VERSION=Unknown
+                  mv build/VencordInstaller.exe build/VencordP2PInstaller.exe
+                  mv build/VencordInstallerCli.exe build/VencordP2PInstallerCli.exe
+
+            - name: Upload installer binaries to devbuild release
+              shell: pwsh
+              env:
+                  GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+              run: |
+                  gh release upload devbuild --clobber --repo lightniing1/Vencord `
+                      installer-src/build/VencordP2PInstaller.exe `
+                      installer-src/build/VencordP2PInstallerCli.exe
