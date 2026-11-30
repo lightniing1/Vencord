@@ -1,0 +1,2135 @@
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import dgram from "node:dgram";
+import http from "node:http";
+import path from "node:path";
+import {
+    decryptPayload,
+    deriveRoomKeys,
+    encryptPayload,
+    randomSrtPassphrase,
+    randomToken,
+    timingSafeEqualStr,
+    type DerivedRoomKeys,
+} from "./crypto";
+import {
+    downloadManagedFfmpeg,
+    resolveFfmpeg,
+    selectBestEncoder,
+    type FfmpegCapabilities,
+} from "./ffmpegManager";
+import { HevcAuFramer, type FramedHevcAccessUnit } from "./hevcFramer";
+import {
+    DEFAULT_HEVC_CODEC,
+    isFreshTimestamp,
+    isGlobalUnicastIpv6,
+    isValidHevcCodec,
+    isValidId,
+    isValidNonce,
+    isValidPassphrase,
+    isValidPort,
+    isValidSdp,
+    isValidSignalingUrl,
+    isValidWindowHwnd,
+    redactTelemetryString,
+    type AcceptPayload,
+    type ActiveStreamInfo,
+    type CaptureSourceKind,
+    type ConcreteEncoderKind,
+    type EngineRole,
+    type EngineStatus,
+    type HardwareCapabilitiesInfo,
+    type IceServersResponse,
+    type JoinPayload,
+    type JoinTransportMode,
+    type LocalPlayerEndpoint,
+    type PendingWebRtcJoin,
+    type PollStreamOptions,
+    type StartStreamOptions,
+    type StreamLatencyMode,
+    type StreamMeta,
+    type StreamQualityPreset,
+    type TelemetryEvent,
+    type VideoEncoderKind,
+    type WatchedStreamStatus,
+    type WatchStreamOptions,
+    type WebRtcWatchOptions,
+} from "./protocol";
+
+const MAX_VIEWERS = 8;
+const MAX_WATCHED_STREAMS = 4;
+const MAX_LOCAL_HTTP_CLIENTS = 4;
+const MAX_PENDING_WEBRTC_JOINS = 16;
+const MAX_SEEN_NONCES = 256;
+const SRT_LATENCY_LOW_US = 80_000;
+const SRT_LATENCY_FIDELITY_US = 150_000;
+const SRT_SOCKET_BUF_BYTES = 16 * 1024 * 1024;
+const PIPE_BACKPRESSURE_LIMIT_BYTES = 2 * 1024 * 1024;
+const MPEGTS_PACKET_BYTES = 188;
+const MPEGTS_SYNC_BYTE = 0x47;
+const HEARTBEAT_MS = 8_000;
+const JOIN_POLL_MS = 1_000;
+const ACCEPT_TIMEOUT_MS = 15_000;
+
+const QUALITY_PROFILES: Record<StreamQualityPreset, { cq: number; maxrateKbps: number }> = {
+    balanced: { cq: 22, maxrateKbps: 12_000 },
+    high: { cq: 18, maxrateKbps: 20_000 },
+    ultra: { cq: 15, maxrateKbps: 35_000 },
+};
+
+const MAX_THUMBNAIL_CHARS = 10_000;
+const JPEG_DATA_URL_RE = /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/;
+
+function sanitizeThumbnail(raw: unknown): string | null {
+    if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_THUMBNAIL_CHARS) return null;
+    return JPEG_DATA_URL_RE.test(raw) ? raw : null;
+}
+
+const ALLOWED_DISCORD_ORIGINS = new Set([
+    "https://discord.com",
+    "https://ptb.discord.com",
+    "https://canary.discord.com",
+]);
+
+interface ViewerRelay {
+    viewerId: string;
+    srtPort: number;
+    process: ChildProcess;
+}
+
+interface HttpClientState {
+    res: http.ServerResponse;
+    needsKeyframe: boolean;
+}
+
+interface LocalHttpBridge {
+    proc: ChildProcess;
+    server: http.Server;
+    playerUrl: string;
+    playerToken: string;
+    close(sync?: boolean): Promise<void>;
+}
+
+interface WatchedStreamSession {
+    streamId: string;
+    streamerId: string;
+    channelId: string;
+    streamMeta: StreamMeta;
+    bridge: LocalHttpBridge;
+}
+
+export interface EngineCallbacks {
+    /** Optional override for capture input args (used in automated tests when desktop duplication is unavailable). */
+    captureInputOverride?: string[];
+    /** Force loopback `::1` for local self-tests on a single machine. */
+    forceLoopbackIpv6?: boolean;
+}
+
+function redactSecrets(text: string): string {
+    return text.replace(/passphrase=(?:\[REDACTED\])?[^&\s'"]+/gi, "passphrase=[REDACTED]");
+}
+
+function getWin32TaskkillPath(): string {
+    return path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+}
+
+/**
+ * Queries the OS kernel routing table (without sending any network packets)
+ * to discover the exact RFC 6724 outbound global unicast IPv6 source address
+ * that FFmpeg will use when binding `[::]:port`.
+ */
+export async function detectOutboundIpv6(forceLoopback = false): Promise<string> {
+    if (forceLoopback) return "::1";
+
+    return new Promise((resolve, reject) => {
+        const sock = dgram.createSocket("udp6");
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const cleanup = () => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            try {
+                sock.close();
+            } catch {
+                // ignore
+            }
+        };
+        const settleReject = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+        };
+        const settleResolve = (addr: string) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(addr);
+        };
+
+        timer = setTimeout(() => {
+            settleReject(new Error("IPv6 connectivity probe timed out."));
+        }, 2_000);
+
+        sock.once("error", err => {
+            settleReject(new Error(`IPv6 connectivity unavailable: ${err.message}`));
+        });
+
+        try {
+            sock.connect(443, "2606:4700:4700::1111", () => {
+                try {
+                    const { address } = sock.address();
+                    if (!isGlobalUnicastIpv6(address, false)) {
+                        settleReject(new Error(`No global unicast IPv6 address detected (got ${address}).`));
+                        return;
+                    }
+                    settleResolve(address);
+                } catch (err) {
+                    settleReject(err instanceof Error ? err : new Error(String(err)));
+                }
+            });
+        } catch (err) {
+            settleReject(err instanceof Error ? err : new Error(String(err)));
+        }
+    });
+}
+
+export async function tryDetectOutboundIpv6(forceLoopback = false): Promise<string | null> {
+    try {
+        return await detectOutboundIpv6(forceLoopback);
+    } catch {
+        return null;
+    }
+}
+
+function killProcessTree(proc: ChildProcess, sync = false): Promise<void> {
+    try {
+        proc.stdout?.destroy();
+        proc.stderr?.destroy();
+        proc.stdin?.destroy();
+    } catch {
+        // ignore
+    }
+    if (!proc.pid || proc.exitCode !== null) {
+        proc.unref();
+        return Promise.resolve();
+    }
+    const pid = proc.pid;
+    proc.unref();
+
+    // On Windows, ALWAYS terminate the full process tree FIRST via `taskkill /t /f`.
+    // Calling `proc.kill()` first kills package-manager shims (Chocolatey/Scoop) immediately
+    // while orphaning the real `ffmpeg.exe` child process holding DXGI/NVENC GPU sessions!
+    if (process.platform === "win32") {
+        const taskkill = getWin32TaskkillPath();
+        if (sync) {
+            try {
+                execFileSync(taskkill, ["/pid", String(pid), "/t", "/f"], {
+                    stdio: "ignore",
+                    windowsHide: true,
+                    timeout: 3000,
+                });
+            } catch {
+                try {
+                    proc.kill("SIGKILL");
+                } catch {
+                    // ignore
+                }
+            }
+            return Promise.resolve();
+        }
+        return new Promise<void>(resolve => {
+            try {
+                const killer = spawn(taskkill, ["/pid", String(pid), "/t", "/f"], {
+                    stdio: "ignore",
+                    windowsHide: true,
+                    shell: false,
+                });
+                const done = () => resolve();
+                killer.once("close", done);
+                killer.once("error", () => {
+                    try {
+                        proc.kill("SIGKILL");
+                    } catch {
+                        // ignore
+                    }
+                    resolve();
+                });
+                killer.unref();
+            } catch {
+                try {
+                    proc.kill("SIGKILL");
+                } catch {
+                    // ignore
+                }
+                resolve();
+            }
+        });
+    }
+
+    try {
+        proc.kill("SIGTERM");
+    } catch {
+        // ignore
+    }
+    return Promise.resolve();
+}
+
+function buildSrtUrl(
+    ipv6: string,
+    port: number,
+    mode: "rendezvous" | "listener" | "caller",
+    passphrase: string,
+    isSender: boolean,
+    allowLoopback: boolean,
+    latencyUs = SRT_LATENCY_LOW_US
+): string {
+    if (!isGlobalUnicastIpv6(ipv6, allowLoopback)) throw new Error("Invalid peer IPv6 address.");
+    if (!isValidPort(port)) throw new Error("Invalid SRT port.");
+    if (!isValidPassphrase(passphrase)) throw new Error("Invalid SRT passphrase.");
+    const safeLatency = Number.isFinite(latencyUs)
+        ? Math.max(40_000, Math.min(500_000, Math.trunc(latencyUs)))
+        : SRT_LATENCY_LOW_US;
+
+    const params = new URLSearchParams({
+        mode,
+        latency: String(safeLatency),
+        connect_timeout: "10000",
+        pbkeylen: "32",
+        passphrase,
+        enforced_encryption: "1",
+        transtype: "live",
+        sndbuf: String(SRT_SOCKET_BUF_BYTES),
+        rcvbuf: String(SRT_SOCKET_BUF_BYTES),
+        nakreport: "1",
+        tlpktdrop: "1",
+        oheadbw: "25",
+    });
+    if (isSender) {
+        params.set("pkt_size", "1316");
+    }
+    if (mode === "listener") {
+        // FFmpeg libsrt `listen_timeout` is in microseconds; prevents orphaned listener relays hanging forever
+        params.set("listen_timeout", "10000000");
+    }
+    return `srt://[${ipv6}]:${port}?${params.toString()}`;
+}
+
+export class P2PStreamEngine {
+    // Outgoing broadcast state (completely independent from watched remote streams)
+    private broadcastActive = false;
+    private broadcastGen = 0;
+    private broadcastAbort: AbortController | null = null;
+    private broadcastChannelId: string | null = null;
+    private broadcastStreamId: string | null = null;
+    private broadcastMeta: StreamMeta | null = null;
+    private broadcastSrtLatencyUs = SRT_LATENCY_LOW_US;
+    private ipv6: string | null = null;
+    private lastError: string | null = null;
+
+    private ffmpegCaps: FfmpegCapabilities | null = null;
+    private downloadingFfmpeg = false;
+    private downloadProgress = 0;
+
+    // Streamer resources (lossless OS pipe fan-out — zero localhost UDP drops)
+    private captureProc: ChildProcess | null = null;
+    private readonly viewerRelays = new Map<string, ViewerRelay>();
+    private readonly reservedPorts = new Set<number>();
+    private readonly seenJoinNonces = new Set<string>();
+    private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+    private joinPollTimer: ReturnType<typeof setTimeout> | null = null;
+    private activeSignalingUrl: string | null = null;
+    private activeRoomKeys: DerivedRoomKeys | null = null;
+    private activeStreamerSecret: string | null = null;
+    private previewBridge: LocalHttpBridge | null = null;
+    private pendingPreviewPromise: Promise<LocalPlayerEndpoint> | null = null;
+    private previewUiActive = false;
+    private webrtcHostRefCount = 0;
+    private readonly pendingWebRtcJoins: PendingWebRtcJoin[] = [];
+    private cachedIpv6Check: { ok: boolean; checkedAt: number } | null = null;
+
+    // Concurrent watched remote streams (up to MAX_WATCHED_STREAMS simultaneously)
+    private readonly watchedStreams = new Map<string, WatchedStreamSession>();
+    private readonly pendingWatchAborts = new Map<string, AbortController>();
+    private readonly streamViewerSecrets = new Map<string, string>();
+
+    private readonly callbacks: EngineCallbacks;
+
+    constructor(callbacks: EngineCallbacks = {}) {
+        this.callbacks = callbacks;
+    }
+
+    getStatus(): EngineStatus {
+        const watchedList: WatchedStreamStatus[] = Array.from(this.watchedStreams.values()).map(w => ({
+            streamId: w.streamId,
+            streamerId: w.streamerId,
+            channelId: w.channelId,
+            playerUrl: w.bridge.playerUrl,
+            playerToken: w.bridge.playerToken,
+            streamMeta: w.streamMeta,
+        }));
+        const firstWatched = watchedList[0] ?? null;
+        const role: EngineRole = this.broadcastActive
+            ? "streaming"
+            : watchedList.length > 0
+              ? "watching"
+              : "idle";
+
+        return {
+            role,
+            streaming: this.broadcastActive,
+            channelId: this.broadcastChannelId ?? firstWatched?.channelId ?? null,
+            streamId: this.broadcastStreamId ?? firstWatched?.streamId ?? null,
+            ipv6: this.ipv6,
+            viewerCount: this.viewerRelays.size,
+            playerUrl: this.previewUiActive ? (this.previewBridge?.playerUrl ?? null) : (firstWatched?.playerUrl ?? null),
+            playerToken: this.previewUiActive ? (this.previewBridge?.playerToken ?? null) : (firstWatched?.playerToken ?? null),
+            previewActive: this.broadcastActive && this.previewUiActive && this.previewBridge !== null,
+            previewUrl: this.previewUiActive ? (this.previewBridge?.playerUrl ?? null) : null,
+            previewToken: this.previewUiActive ? (this.previewBridge?.playerToken ?? null) : null,
+            streamMeta: this.broadcastMeta ?? firstWatched?.streamMeta ?? null,
+            watched: watchedList,
+            ffmpegReady: this.ffmpegCaps !== null,
+            downloadingFfmpeg: this.downloadingFfmpeg,
+            downloadProgress: this.downloadProgress,
+            lastError: this.lastError,
+        };
+    }
+
+    private spawnFfmpeg(
+        binaryPath: string,
+        args: string[],
+        io: { pipeStdin?: boolean; captureStdout?: boolean },
+        onError: (err: Error) => void
+    ): { proc: ChildProcess; getStderrTail: () => string } {
+        const proc = spawn(binaryPath, args, {
+            stdio: [io.pipeStdin ? "pipe" : "ignore", io.captureStdout ? "pipe" : "ignore", "pipe"],
+            windowsHide: true,
+            shell: false,
+        });
+
+        proc.stdin?.on("error", () => {
+            // Ignore EPIPE when a preview or viewer relay exits while a fan-out chunk is in flight
+        });
+
+        let stderrTail = "";
+        proc.stderr?.on("data", (d: Buffer) => {
+            // Redact BEFORE slicing so chunk-split passphrases cannot survive boundary truncation
+            stderrTail = redactSecrets(stderrTail + d.toString("utf8"));
+            if (stderrTail.length > 1024) {
+                stderrTail = stderrTail.slice(-1024);
+            }
+        });
+        proc.on("error", onError);
+
+        return { proc, getStderrTail: () => stderrTail.trim() };
+    }
+
+    /** Returns cached real hardware encoder capabilities for the Share modal tooltip and dropdown. */
+    async getHardwareCapabilities(customPath?: string): Promise<HardwareCapabilitiesInfo> {
+        const caps = this.ffmpegCaps ?? (await resolveFfmpeg(customPath));
+        if (!caps) {
+            return {
+                ffmpegReady: false,
+                hasGfxcapture: false,
+                workingEncoders: [],
+                directD3d11Encoders: [],
+                recommendedEncoder: "libx265",
+            };
+        }
+        this.ffmpegCaps = caps;
+        return {
+            ffmpegReady: true,
+            hasGfxcapture: caps.hasGfxcapture,
+            workingEncoders: caps.workingEncoders,
+            directD3d11Encoders: caps.directD3d11Encoders,
+            recommendedEncoder: selectBestEncoder(caps, "auto"),
+        };
+    }
+
+    private async allocateFreeUdpPort(family: "udp4" | "udp6", address: string): Promise<number> {
+        for (let attempt = 0; attempt < 16; attempt++) {
+            const port = await new Promise<number>((resolve, reject) => {
+                const sock = dgram.createSocket(family);
+                sock.once("error", err => {
+                    try {
+                        sock.close();
+                    } catch {
+                        // ignore
+                    }
+                    reject(err);
+                });
+                sock.bind(0, address, () => {
+                    const p = sock.address().port;
+                    sock.close(() => resolve(p));
+                });
+            });
+            if (!this.reservedPorts.has(port)) {
+                this.reservedPorts.add(port);
+                return port;
+            }
+        }
+        throw new Error("Could not allocate an unreserved UDP port.");
+    }
+
+    /**
+     * Reusable authenticated local HTTP frame bridge:
+     * Demuxes MPEG-TS (from either an SRT peer or the streamer's local UDP fan-out) into atomic
+     * framed HEVC Access Units over `http://127.0.0.1:<port>/stream` with `X-Stream-Token` + Host/Origin guards.
+     */
+    private async createLocalHttpFrameBridge(
+        ffmpegPath: string,
+        mpegtsInputUrl: string,
+        isAlive: () => boolean,
+        onUnexpectedExit: (code: number | null, stderr: string) => void,
+        pipeStdin = false
+    ): Promise<LocalHttpBridge> {
+        const token = randomToken(32);
+        const clients = new Set<HttpClientState>();
+
+        let listenPort = 0;
+        const server = http.createServer((req, res) => {
+            if (req.headers.host !== `127.0.0.1:${listenPort}`) {
+                res.writeHead(403);
+                res.end();
+                return;
+            }
+
+            const origin = req.headers.origin;
+            if (origin && !ALLOWED_DISCORD_ORIGINS.has(origin)) {
+                res.writeHead(403);
+                res.end();
+                return;
+            }
+            if (origin) {
+                res.setHeader("access-control-allow-origin", origin);
+                res.setHeader("access-control-allow-methods", "GET, OPTIONS");
+                res.setHeader("access-control-allow-headers", "x-stream-token");
+                res.setHeader("access-control-allow-private-network", "true");
+                res.setHeader("vary", "Origin");
+            }
+            if (req.method === "OPTIONS") {
+                res.writeHead(204);
+                res.end();
+                return;
+            }
+
+            let pathname = "/";
+            try {
+                pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+            } catch {
+                res.writeHead(400);
+                res.end();
+                return;
+            }
+
+            const providedToken = req.headers["x-stream-token"];
+            if (
+                req.method !== "GET" ||
+                pathname !== "/stream" ||
+                typeof providedToken !== "string" ||
+                !timingSafeEqualStr(providedToken, token)
+            ) {
+                res.writeHead(401);
+                res.end();
+                return;
+            }
+
+            if (clients.size >= MAX_LOCAL_HTTP_CLIENTS) {
+                res.writeHead(429);
+                res.end();
+                return;
+            }
+
+            res.writeHead(200, {
+                "content-type": "application/octet-stream",
+                "cache-control": "no-store",
+            });
+            res.flushHeaders();
+            const state: HttpClientState = { res, needsKeyframe: true };
+            clients.add(state);
+            const evict = () => {
+                clients.delete(state);
+            };
+            res.on("close", evict);
+            res.on("error", evict);
+        });
+        server.headersTimeout = 10_000;
+        server.requestTimeout = 0;
+
+        // Bind HTTP server BEFORE spawning FFmpeg so an early FFmpeg exit can never miss its exit listener
+        listenPort = await new Promise<number>((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(0, "127.0.0.1", () => {
+                const addr = server.address();
+                resolve(typeof addr === "object" && addr ? addr.port : 0);
+            });
+        });
+
+        const closeServer = (sync: boolean) => {
+            for (const c of clients) {
+                try {
+                    c.res.end();
+                } catch {
+                    // ignore
+                }
+            }
+            clients.clear();
+            server.closeAllConnections?.();
+            if (sync) {
+                server.close();
+                return Promise.resolve();
+            }
+            return new Promise<void>(resolve => server.close(() => resolve()));
+        };
+
+        let proc: ChildProcess;
+        let getStderrTail: () => string;
+        try {
+            const spawned = this.spawnFfmpeg(
+                ffmpegPath,
+                [
+                    "-hide_banner",
+                    "-loglevel", "warning",
+                    "-fflags", "nobuffer",
+                    "-flags", "low_delay",
+                    "-probesize", "5000000",
+                    "-analyzeduration", "2500000",
+                    "-f", "mpegts",
+                    "-i", mpegtsInputUrl,
+                    "-c:v", "copy",
+                    "-bsf:v", "hevc_metadata=aud=insert",
+                    "-f", "hevc",
+                    "pipe:1",
+                ],
+                { pipeStdin, captureStdout: true },
+                err => {
+                    if (isAlive()) {
+                        onUnexpectedExit(-1, err.message);
+                    }
+                }
+            );
+            proc = spawned.proc;
+            getStderrTail = spawned.getStderrTail;
+        } catch (err) {
+            await closeServer(false);
+            throw err;
+        }
+
+        const framer = new HevcAuFramer();
+        framer.on("error", err => {
+            if (isAlive()) {
+                this.lastError = `HEVC framing error: ${err.message}`;
+            }
+        });
+        proc.stdout!.pipe(framer);
+
+        framer.on("data", (frame: FramedHevcAccessUnit) => {
+            for (const client of clients) {
+                const { res } = client;
+                if (res.writableEnded || res.destroyed) continue;
+
+                if (res.writableLength >= 2 * 1024 * 1024) {
+                    client.needsKeyframe = true;
+                    continue;
+                }
+                if (client.needsKeyframe) {
+                    if (!frame.isKeyframe) continue;
+                    client.needsKeyframe = false;
+                }
+                res.write(frame.data);
+            }
+        });
+
+        const close = async (sync = false) => {
+            try {
+                proc.stdin?.end();
+            } catch {
+                // ignore
+            }
+            const killPromise = killProcessTree(proc, sync);
+            const serverPromise = closeServer(sync);
+            if (!sync) {
+                await Promise.all([killPromise, serverPromise]);
+            }
+        };
+
+        proc.once("exit", code => {
+            void closeServer(false);
+            if (isAlive()) {
+                onUnexpectedExit(code, getStderrTail());
+            }
+        });
+
+        return {
+            proc,
+            server,
+            playerUrl: `http://127.0.0.1:${listenPort}/stream`,
+            playerToken: token,
+            close,
+        };
+    }
+
+    async ensureFfmpeg(customPath?: string): Promise<FfmpegCapabilities> {
+        const resolved = await resolveFfmpeg(customPath);
+        if (resolved) {
+            this.ffmpegCaps = resolved;
+            return resolved;
+        }
+        if (this.downloadingFfmpeg) {
+            throw new Error("FFmpeg download is already in progress.");
+        }
+        this.downloadingFfmpeg = true;
+        this.downloadProgress = 0;
+        try {
+            const downloaded = await downloadManagedFfmpeg(pct => {
+                this.downloadProgress = pct;
+            });
+            this.ffmpegCaps = downloaded;
+            return downloaded;
+        } finally {
+            this.downloadingFfmpeg = false;
+        }
+    }
+
+    private getViewerSecret(streamId: string): string {
+        const existing = this.streamViewerSecrets.get(streamId);
+        if (existing) return existing;
+        if (this.streamViewerSecrets.size >= 64) {
+            const oldest = this.streamViewerSecrets.keys().next().value;
+            if (oldest !== undefined) this.streamViewerSecrets.delete(oldest);
+        }
+        const secret = randomToken(32);
+        this.streamViewerSecrets.set(streamId, secret);
+        return secret;
+    }
+
+    private async signalingFetch(
+        baseUrl: string,
+        keys: DerivedRoomKeys,
+        subPath: string,
+        init: RequestInit = {},
+        extraHeaders: Record<string, string> = {},
+        abortSignal?: AbortSignal
+    ): Promise<Response> {
+        if (!isValidSignalingUrl(baseUrl)) {
+            throw new Error("Signaling URL must use https:// (or http://localhost for local dev).");
+        }
+        const base = new URL(baseUrl);
+        const pathPrefix = base.pathname.replace(/\/+$/, "");
+        const target = new URL(`${base.origin}${pathPrefix}/rooms/${keys.roomId}${subPath}`);
+        if (target.origin !== base.origin) {
+            throw new Error("Signaling URL origin mismatch.");
+        }
+
+        const headers = new Headers(init.headers);
+        headers.set("x-room-auth", keys.roomAuth);
+        for (const [k, v] of Object.entries(extraHeaders)) {
+            headers.set(k, v);
+        }
+        if (init.body !== undefined) {
+            headers.set("content-type", "application/json");
+        }
+
+        const timeoutSignal = AbortSignal.timeout(8_000);
+        const signal =
+            abortSignal && typeof AbortSignal.any === "function"
+                ? AbortSignal.any([abortSignal, timeoutSignal])
+                : abortSignal ?? timeoutSignal;
+
+        try {
+            return await fetch(target.toString(), {
+                ...init,
+                headers,
+                redirect: "error",
+                signal,
+            });
+        } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`Signaling server unreachable at ${base.origin} (${detail}). Is local-server.ts running?`);
+        }
+    }
+
+    /** Checks cached global unicast IPv6 availability (cached 60s; zero packets sent). */
+    async hasIpv6Connectivity(): Promise<boolean> {
+        const now = Date.now();
+        if (this.cachedIpv6Check && now - this.cachedIpv6Check.checkedAt < 60_000) {
+            return this.cachedIpv6Check.ok;
+        }
+        const ip = await tryDetectOutboundIpv6(this.callbacks.forceLoopbackIpv6);
+        const ok = ip !== null;
+        this.cachedIpv6Check = { ok, checkedAt: now };
+        return ok;
+    }
+
+    /** Mints short-lived Cloudflare Realtime TURN + STUN ICE servers via the signaling Worker. */
+    async getIceServers(opts: PollStreamOptions): Promise<IceServersResponse> {
+        const fallback: IceServersResponse = {
+            iceServers: [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }],
+            turnEnabled: false,
+        };
+        try {
+            if (
+                !opts ||
+                typeof opts !== "object" ||
+                typeof opts.signalingUrl !== "string" ||
+                typeof opts.groupKey !== "string" ||
+                typeof opts.channelId !== "string" ||
+                !isValidSignalingUrl(opts.signalingUrl) ||
+                opts.groupKey.trim().length < 12
+            ) {
+                return fallback;
+            }
+            const keys = deriveRoomKeys(opts.groupKey, opts.channelId);
+            const res = await this.signalingFetch(opts.signalingUrl, keys, "/ice", { method: "POST" });
+            if (!res.ok) return fallback;
+            const data = (await res.json()) as Partial<IceServersResponse>;
+            if (!Array.isArray(data.iceServers) || data.iceServers.length === 0) {
+                return fallback;
+            }
+            const validated = data.iceServers
+                .slice(0, 8)
+                .filter((entry): entry is NonNullable<IceServersResponse["iceServers"]>[number] => {
+                    if (!entry || typeof entry !== "object") return false;
+                    const rawUrls = (entry as { urls?: unknown }).urls;
+                    const urlsList = Array.isArray(rawUrls) ? rawUrls : typeof rawUrls === "string" ? [rawUrls] : null;
+                    if (!urlsList || urlsList.length === 0 || urlsList.length > 8) return false;
+                    if (!urlsList.every(u => typeof u === "string" && /^(?:stun|turns?):[A-Za-z0-9._:?=&@\[\]-]{1,256}$/i.test(u))) {
+                        return false;
+                    }
+                    const uName = (entry as { username?: unknown }).username;
+                    const cred = (entry as { credential?: unknown }).credential;
+                    if (uName !== undefined && typeof uName !== "string") return false;
+                    if (cred !== undefined && typeof cred !== "string") return false;
+                    return true;
+                });
+            if (validated.length > 0) {
+                return {
+                    iceServers: validated,
+                    turnEnabled: Boolean(data.turnEnabled),
+                };
+            }
+            return fallback;
+        } catch {
+            return fallback;
+        }
+    }
+
+    /** Sends non-PII structured telemetry events to Cloudflare Workers Observability (never throws). */
+    async sendTelemetry(opts: PollStreamOptions, events: TelemetryEvent[]): Promise<void> {
+        try {
+            if (
+                !Array.isArray(events) ||
+                events.length === 0 ||
+                !opts ||
+                typeof opts !== "object" ||
+                typeof opts.signalingUrl !== "string" ||
+                typeof opts.groupKey !== "string" ||
+                typeof opts.channelId !== "string" ||
+                !isValidSignalingUrl(opts.signalingUrl) ||
+                opts.groupKey.trim().length < 12
+            ) {
+                return;
+            }
+            const scrubbed = events.slice(0, 20).map(ev => {
+                if (!ev || typeof ev !== "object") return ev;
+                const copy: TelemetryEvent = { ...ev };
+                if (typeof copy.error === "string") {
+                    copy.error = redactTelemetryString(copy.error, 200);
+                }
+                if (typeof copy.reason === "string") {
+                    copy.reason = redactTelemetryString(copy.reason, 120);
+                }
+                return copy;
+            });
+            const keys = deriveRoomKeys(opts.groupKey, opts.channelId);
+            await this.signalingFetch(opts.signalingUrl, keys, "/telemetry", {
+                method: "POST",
+                body: JSON.stringify({ events: scrubbed }),
+            });
+        } catch {
+            // Telemetry is best-effort
+        }
+    }
+
+    /** Polls the signaling server for all active P2P streams in this voice channel. */
+    async pollActiveStreams(opts: PollStreamOptions): Promise<ActiveStreamInfo[]> {
+        if (
+            !opts ||
+            typeof opts !== "object" ||
+            typeof opts.groupKey !== "string" ||
+            typeof opts.signalingUrl !== "string" ||
+            typeof opts.channelId !== "string" ||
+            opts.groupKey.trim().length < 12 ||
+            !isValidSignalingUrl(opts.signalingUrl)
+        ) {
+            return [];
+        }
+        const keys = deriveRoomKeys(opts.groupKey, opts.channelId);
+        const res = await this.signalingFetch(opts.signalingUrl, keys, "/streams", { method: "GET" });
+        if (!res.ok) {
+            throw new Error(`Signaling poll failed (HTTP ${res.status}).`);
+        }
+        const data = (await res.json()) as {
+            streams?: Array<{ streamId: string; streamerId: string; ciphertext: string; updatedAt: number }>;
+            stream?: { streamId: string; streamerId: string; ciphertext: string; updatedAt: number } | null;
+        };
+        const rawList = Array.isArray(data.streams) ? data.streams : data.stream ? [data.stream] : [];
+        const results: ActiveStreamInfo[] = [];
+
+        for (const item of rawList) {
+            if (!item || !isValidId(item.streamId) || !isValidId(item.streamerId) || typeof item.ciphertext !== "string") {
+                continue;
+            }
+            try {
+                const aad = `${keys.roomId}:stream:${item.streamId}:${item.streamerId}`;
+                const meta = decryptPayload<StreamMeta>(keys.encKey, item.ciphertext, aad);
+                if (!isFreshTimestamp(meta.issuedAt) || !isValidHevcCodec(meta.codec)) {
+                    continue;
+                }
+                meta.thumbnailDataUrl = sanitizeThumbnail(meta.thumbnailDataUrl);
+                results.push({
+                    streamId: item.streamId,
+                    streamerId: item.streamerId,
+                    meta,
+                    updatedAt: item.updatedAt,
+                });
+            } catch {
+                // ignore streams failing decryption/validation
+            }
+        }
+        return results;
+    }
+
+    /** Convenience wrapper returning the first active P2P stream (legacy compatibility). */
+    async pollActiveStream(opts: PollStreamOptions): Promise<ActiveStreamInfo | null> {
+        const list = await this.pollActiveStreams(opts);
+        return list[0] ?? null;
+    }
+
+    /** Starts screen or window capture + single-encode UDP fan-out + encrypted signaling announcement. */
+    async startStreaming(opts: StartStreamOptions): Promise<EngineStatus> {
+        await this.stopStreaming();
+        const gen = ++this.broadcastGen;
+        const abort = new AbortController();
+        this.broadcastAbort = abort;
+        this.lastError = null;
+
+        try {
+            if (!isValidId(opts.streamerId)) throw new Error("Invalid streamerId.");
+            const sourceKind: CaptureSourceKind = opts.sourceKind === "window" ? "window" : "screen";
+            const monitorIdx = Number.isFinite(opts.monitorIndex)
+                ? Math.max(0, Math.min(16, Math.trunc(opts.monitorIndex!)))
+                : 0;
+            const windowHwnd = sourceKind === "window" ? opts.windowHwnd : undefined;
+            if (sourceKind === "window" && !isValidWindowHwnd(windowHwnd)) {
+                throw new Error("Invalid window handle selected for capture.");
+            }
+            const fps = Number.isFinite(opts.fps) ? Math.max(15, Math.min(120, Math.trunc(opts.fps))) : 60;
+            const sourceName = (opts.sourceName || (sourceKind === "window" ? "Window" : `Screen ${monitorIdx + 1}`)).slice(0, 96);
+
+            const caps = await this.ensureFfmpeg(opts.ffmpegPath);
+            if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
+
+            const encoder = selectBestEncoder(caps, opts.encoder);
+            // IPv6 is optional: IPv4-only hosts broadcast over Tier 2/3 WebRTC DataChannel transparently
+            const ipv6 = await tryDetectOutboundIpv6(this.callbacks.forceLoopbackIpv6);
+            this.cachedIpv6Check = { ok: ipv6 !== null, checkedAt: Date.now() };
+            if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
+
+            const quality: StreamQualityPreset =
+                opts.quality === "balanced" || opts.quality === "ultra" ? opts.quality : "high";
+            const latencyMode: StreamLatencyMode =
+                opts.latencyMode === "max_fidelity" ? "max_fidelity" : "low_latency";
+            const srtLatencyUs = latencyMode === "max_fidelity" ? SRT_LATENCY_FIDELITY_US : SRT_LATENCY_LOW_US;
+
+            const keys = deriveRoomKeys(opts.groupKey, opts.channelId);
+            const streamId = randomToken(16);
+            const streamerSecret = randomToken(32);
+
+            // 1. Spawn single capture + HEVC encode process writing lossless MPEG-TS to stdout (`pipe:1`)
+            const captureArgs = this.buildCaptureArgs(
+                sourceKind,
+                monitorIdx,
+                windowHwnd,
+                fps,
+                encoder,
+                quality,
+                latencyMode,
+                caps
+            );
+            const { proc: captureProc, getStderrTail } = this.spawnFfmpeg(
+                caps.binaryPath,
+                captureArgs,
+                { captureStdout: true },
+                err => {
+                    if (gen === this.broadcastGen) {
+                        this.lastError = `Failed to spawn capture FFmpeg: ${err.message}`;
+                        void this.stopStreaming();
+                    }
+                }
+            );
+            this.captureProc = captureProc;
+
+            // 2. Lossless 188-byte-aligned MPEG-TS fan-out directly into local preview & viewer SRT relay stdin pipes
+            let tsResidual: Buffer = Buffer.alloc(0);
+            captureProc.stdout!.on("data", (chunk: Buffer) => {
+                let buf: Buffer = tsResidual.length > 0 ? Buffer.concat([tsResidual, chunk]) : chunk;
+
+                // Ensure alignment to 188-byte MPEG-TS packet sync boundary (`0x47` verified across 2 packets when available)
+                if (buf.length > 0 && buf[0] !== MPEGTS_SYNC_BYTE) {
+                    let syncIdx = -1;
+                    for (let i = 0; i < buf.length; i++) {
+                        if (buf[i] === MPEGTS_SYNC_BYTE && (i + MPEGTS_PACKET_BYTES >= buf.length || buf[i + MPEGTS_PACKET_BYTES] === MPEGTS_SYNC_BYTE)) {
+                            syncIdx = i;
+                            break;
+                        }
+                    }
+                    if (syncIdx === -1) {
+                        tsResidual = Buffer.alloc(0);
+                        return;
+                    }
+                    buf = buf.subarray(syncIdx);
+                }
+
+                const alignedLen = buf.length - (buf.length % MPEGTS_PACKET_BYTES);
+                if (alignedLen <= 0) {
+                    tsResidual = Buffer.from(buf);
+                    return;
+                }
+
+                const toSend = buf.subarray(0, alignedLen);
+                tsResidual = alignedLen < buf.length ? Buffer.from(buf.subarray(alignedLen)) : Buffer.alloc(0);
+
+                for (const relay of this.viewerRelays.values()) {
+                    const stdin = relay.process.stdin;
+                    if (stdin && !stdin.destroyed && stdin.writable && stdin.writableLength < PIPE_BACKPRESSURE_LIMIT_BYTES) {
+                        stdin.write(toSend);
+                    }
+                }
+                const previewStdin = this.previewBridge?.proc.stdin;
+                if (
+                    previewStdin &&
+                    !previewStdin.destroyed &&
+                    previewStdin.writable &&
+                    previewStdin.writableLength < PIPE_BACKPRESSURE_LIMIT_BYTES
+                ) {
+                    previewStdin.write(toSend);
+                }
+            });
+
+            captureProc.once("exit", code => {
+                if (this.captureProc === captureProc && gen === this.broadcastGen) {
+                    this.lastError = `Capture encoder exited unexpectedly (code ${code ?? "null"}): ${getStderrTail()}`;
+                    void this.stopStreaming();
+                }
+            });
+
+            const safeThumb = sanitizeThumbnail(opts.thumbnailDataUrl);
+
+            const buildMeta = (): StreamMeta => ({
+                streamerName: opts.streamerName.slice(0, 64),
+                streamerId: opts.streamerId,
+                sourceName,
+                sourceKind,
+                thumbnailDataUrl: this.broadcastMeta?.thumbnailDataUrl ?? safeThumb,
+                codec: DEFAULT_HEVC_CODEC,
+                width: 0,
+                height: 0,
+                fps,
+                hasIpv6: ipv6 !== null,
+                issuedAt: Date.now(),
+            });
+
+            const meta = buildMeta();
+            const announce = async () => {
+                const freshMeta = buildMeta();
+                const aad = `${keys.roomId}:stream:${streamId}:${opts.streamerId}`;
+                const ciphertext = encryptPayload(keys.encKey, freshMeta, aad);
+                const res = await this.signalingFetch(
+                    opts.signalingUrl,
+                    keys,
+                    "/stream",
+                    {
+                        method: "POST",
+                        body: JSON.stringify({ streamId, streamerId: opts.streamerId, ciphertext }),
+                    },
+                    { "x-streamer-secret": streamerSecret },
+                    abort.signal
+                );
+                if (!res.ok) {
+                    throw new Error(`Signaling announce failed (HTTP ${res.status}).`);
+                }
+            };
+
+            await announce();
+            if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
+            if (captureProc.exitCode !== null || captureProc.signalCode !== null) {
+                throw new Error(
+                    `Capture encoder failed during startup (code ${captureProc.exitCode ?? "null"}): ${getStderrTail()}`
+                );
+            }
+
+            this.broadcastActive = true;
+            this.broadcastChannelId = opts.channelId;
+            this.broadcastStreamId = streamId;
+            this.broadcastSrtLatencyUs = srtLatencyUs;
+            this.ipv6 = ipv6;
+            this.broadcastMeta = meta;
+            this.activeSignalingUrl = opts.signalingUrl;
+            this.activeRoomKeys = keys;
+            this.activeStreamerSecret = streamerSecret;
+
+            const scheduleHeartbeat = () => {
+                if (gen !== this.broadcastGen || !this.broadcastActive) return;
+                this.heartbeatTimer = setTimeout(async () => {
+                    try {
+                        await announce();
+                    } catch (err) {
+                        if (gen === this.broadcastGen) {
+                            this.lastError = err instanceof Error ? err.message : String(err);
+                        }
+                    } finally {
+                        scheduleHeartbeat();
+                    }
+                }, HEARTBEAT_MS);
+                this.heartbeatTimer.unref?.();
+            };
+
+            const scheduleJoinPoll = () => {
+                if (gen !== this.broadcastGen || !this.broadcastActive) return;
+                this.joinPollTimer = setTimeout(async () => {
+                    try {
+                        await this.pollAndAcceptJoins(caps.binaryPath, gen, abort.signal);
+                    } catch (err) {
+                        if (gen === this.broadcastGen) {
+                            this.lastError = err instanceof Error ? err.message : String(err);
+                        }
+                    } finally {
+                        scheduleJoinPoll();
+                    }
+                }, JOIN_POLL_MS);
+                this.joinPollTimer.unref?.();
+            };
+
+            scheduleHeartbeat();
+            scheduleJoinPoll();
+
+            return this.getStatus();
+        } catch (err) {
+            if (gen === this.broadcastGen) {
+                this.lastError = err instanceof Error ? err.message : String(err);
+                await this.stopStreaming();
+            }
+            throw err;
+        }
+    }
+
+    /**
+     * Ensures the shared zero-re-encode local HTTP framed-HEVC bridge is running for the active broadcast.
+     * Shared safely between `startLocalPreview()` (streamer UI) and `acquireWebRtcFrameBridge()` (Tier 2/3 viewers).
+     */
+    private async ensureBroadcastFrameBridge(): Promise<LocalPlayerEndpoint> {
+        if (!this.broadcastActive || !this.ffmpegCaps) {
+            throw new Error("Not currently streaming.");
+        }
+        if (this.previewBridge) {
+            return {
+                playerUrl: this.previewBridge.playerUrl,
+                playerToken: this.previewBridge.playerToken,
+            };
+        }
+        if (this.pendingPreviewPromise) {
+            return this.pendingPreviewPromise;
+        }
+
+        const gen = this.broadcastGen;
+        const promise = (async (): Promise<LocalPlayerEndpoint> => {
+            const bridge = await this.createLocalHttpFrameBridge(
+                this.ffmpegCaps!.binaryPath,
+                "pipe:0",
+                () => gen === this.broadcastGen,
+                (code, stderr) => {
+                    if (this.previewBridge === bridge) {
+                        this.previewBridge = null;
+                        this.previewUiActive = false;
+                        this.webrtcHostRefCount = 0;
+                        if (code !== 0 && code !== null) {
+                            this.lastError = `Broadcast frame bridge exited (code ${code}): ${stderr}`;
+                        }
+                    }
+                },
+                true
+            );
+
+            if (
+                gen !== this.broadcastGen ||
+                !this.broadcastActive ||
+                bridge.proc.exitCode !== null ||
+                (!this.previewUiActive && this.webrtcHostRefCount <= 0)
+            ) {
+                await bridge.close();
+                throw new Error("Stream ended before frame bridge started.");
+            }
+
+            this.previewBridge = bridge;
+            return {
+                playerUrl: bridge.playerUrl,
+                playerToken: bridge.playerToken,
+            };
+        })();
+
+        this.pendingPreviewPromise = promise;
+        try {
+            return await promise;
+        } finally {
+            if (this.pendingPreviewPromise === promise) {
+                this.pendingPreviewPromise = null;
+            }
+        }
+    }
+
+    private async maybeCloseBroadcastFrameBridge(): Promise<void> {
+        if (!this.previewUiActive && this.webrtcHostRefCount <= 0 && this.previewBridge) {
+            const bridge = this.previewBridge;
+            this.previewBridge = null;
+            await bridge.close();
+        }
+    }
+
+    /**
+     * Opens a zero-re-encode live preview of the streamer's own HEVC stream inside Discord.
+     */
+    async startLocalPreview(): Promise<LocalPlayerEndpoint> {
+        const gen = this.broadcastGen;
+        this.previewUiActive = true;
+        try {
+            return await this.ensureBroadcastFrameBridge();
+        } catch (err) {
+            if (gen === this.broadcastGen) {
+                this.previewUiActive = false;
+                void this.maybeCloseBroadcastFrameBridge();
+            }
+            throw err;
+        }
+    }
+
+    /** Acquires the shared broadcast HTTP frame endpoint for Tier 2/3 WebRTC DataChannel fan-out. */
+    async acquireWebRtcFrameBridge(): Promise<LocalPlayerEndpoint> {
+        const gen = this.broadcastGen;
+        this.webrtcHostRefCount += 1;
+        try {
+            return await this.ensureBroadcastFrameBridge();
+        } catch (err) {
+            if (gen === this.broadcastGen) {
+                this.webrtcHostRefCount = Math.max(0, this.webrtcHostRefCount - 1);
+                void this.maybeCloseBroadcastFrameBridge();
+            }
+            throw err;
+        }
+    }
+
+    /** Releases a WebRTC DataChannel reader reference; closes the bridge only if UI preview is also closed. */
+    async releaseWebRtcFrameBridge(): Promise<void> {
+        this.webrtcHostRefCount = Math.max(0, this.webrtcHostRefCount - 1);
+        await this.maybeCloseBroadcastFrameBridge();
+    }
+
+    /** Drains queued WebRTC DataChannel join offers so the renderer's WebRTC host can answer them. */
+    drainPendingWebRtcJoins(): PendingWebRtcJoin[] {
+        if (this.pendingWebRtcJoins.length === 0) return [];
+        return this.pendingWebRtcJoins.splice(0, this.pendingWebRtcJoins.length);
+    }
+
+    /** Encrypts and sends a WebRTC SDP answer back to a viewer through the `/accept` signaling endpoint. */
+    async submitWebRtcAnswer(opts: {
+        streamId: string;
+        viewerId: string;
+        joinNonce: string;
+        sdpAnswer: string;
+    }): Promise<void> {
+        if (
+            !this.broadcastActive ||
+            !this.activeSignalingUrl ||
+            !this.activeRoomKeys ||
+            !this.activeStreamerSecret ||
+            !this.broadcastStreamId
+        ) {
+            throw new Error("Not currently streaming.");
+        }
+        if (opts.streamId !== this.broadcastStreamId) {
+            throw new Error("Stream ID mismatch.");
+        }
+        if (!isValidId(opts.viewerId) || !isValidNonce(opts.joinNonce) || !isValidSdp(opts.sdpAnswer)) {
+            throw new Error("Invalid WebRTC answer parameters.");
+        }
+
+        const acceptPayload: AcceptPayload = {
+            mode: "webrtc_dc",
+            viewerId: opts.viewerId,
+            sdpAnswer: opts.sdpAnswer,
+            joinNonce: opts.joinNonce,
+            issuedAt: Date.now(),
+        };
+        const acceptAad = `${this.activeRoomKeys.roomId}:accept:${this.broadcastStreamId}:${opts.viewerId}:${opts.joinNonce}`;
+        const acceptCiphertext = encryptPayload(this.activeRoomKeys.encKey, acceptPayload, acceptAad);
+
+        const res = await this.signalingFetch(
+            this.activeSignalingUrl,
+            this.activeRoomKeys,
+            "/accept",
+            {
+                method: "POST",
+                body: JSON.stringify({
+                    streamId: this.broadcastStreamId,
+                    viewerId: opts.viewerId,
+                    ciphertext: acceptCiphertext,
+                }),
+            },
+            { "x-streamer-secret": this.activeStreamerSecret },
+            this.broadcastAbort?.signal
+        );
+        if (!res.ok) {
+            throw new Error(`Signaling accept failed (HTTP ${res.status}).`);
+        }
+    }
+
+    /** Updates the E2E-encrypted hover preview thumbnail sent with stream heartbeats. */
+    setStreamThumbnail(thumbnailDataUrl: string): void {
+        if (!this.broadcastActive || !this.broadcastMeta) return;
+        const safe = sanitizeThumbnail(thumbnailDataUrl);
+        if (safe) {
+            this.broadcastMeta = { ...this.broadcastMeta, thumbnailDataUrl: safe };
+        }
+    }
+
+    /** Closes only the streamer's local preview without interrupting live viewers (SRT or WebRTC). */
+    async stopLocalPreview(): Promise<EngineStatus> {
+        this.previewUiActive = false;
+        await this.maybeCloseBroadcastFrameBridge();
+        return this.getStatus();
+    }
+
+    private buildCaptureArgs(
+        sourceKind: CaptureSourceKind,
+        monitorIdx: number,
+        windowHwnd: string | undefined,
+        fps: number,
+        encoder: ConcreteEncoderKind,
+        quality: StreamQualityPreset,
+        latencyMode: StreamLatencyMode,
+        caps: FfmpegCapabilities
+    ): string[] {
+        const isFidelity = latencyMode === "max_fidelity";
+        const profile = QUALITY_PROFILES[quality] ?? QUALITY_PROFILES.high;
+        const gop = isFidelity ? fps * 2 : fps;
+        const maxrateKbps = profile.maxrateKbps;
+        const bufsizeKbps = Math.max(1000, Math.round(maxrateKbps / (isFidelity ? 4 : 10)));
+
+        const useDirectD3d11 =
+            !this.callbacks.captureInputOverride &&
+            process.platform === "win32" &&
+            caps.hasGfxcapture &&
+            caps.directD3d11Encoders.includes(encoder);
+        // QSV maps BGRA to 4:4:4 (RGB4) which conflicts with `-profile:v main`; feed NV12 to QSV instead.
+        const acceptsBgraDirectly = encoder === "hevc_nvenc" || encoder === "hevc_amf";
+
+        let inputArgs: string[];
+        let needYuv420pFlag = true;
+
+        if (this.callbacks.captureInputOverride) {
+            inputArgs = this.callbacks.captureInputOverride;
+        } else if (process.platform === "win32" && caps.hasGfxcapture) {
+            // Windows Graphics Capture (FFmpeg 8.1+): zero-copy GPU when display GPU == encoder GPU,
+            // cross-GPU native BGRA download for NVENC/AMF, NV12 for QSV, or YUV420p for software libx265.
+            const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
+            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${fps}:width=-2:height=-2:resize_mode=scale_aspect`;
+            if (useDirectD3d11) {
+                inputArgs = ["-filter_complex", baseFilter, "-r", String(fps)];
+                needYuv420pFlag = false;
+            } else if (acceptsBgraDirectly) {
+                inputArgs = ["-filter_complex", `${baseFilter},hwdownload,format=bgra`, "-r", String(fps)];
+                needYuv420pFlag = false;
+            } else if (encoder === "hevc_qsv") {
+                inputArgs = [
+                    "-filter_complex",
+                    `${baseFilter},hwdownload,format=bgra,format=nv12`,
+                    "-r",
+                    String(fps),
+                ];
+                needYuv420pFlag = false;
+            } else {
+                inputArgs = [
+                    "-filter_complex",
+                    `${baseFilter},hwdownload,format=bgra,format=yuv420p`,
+                    "-r",
+                    String(fps),
+                ];
+            }
+        } else if (process.platform === "win32") {
+            if (sourceKind === "window" && windowHwnd) {
+                inputArgs = [
+                    "-f", "gdigrab",
+                    "-framerate", String(fps),
+                    "-draw_mouse", "1",
+                    "-i", `hwnd=${windowHwnd}`,
+                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+                ];
+            } else {
+                inputArgs = [
+                    "-filter_complex",
+                    `ddagrab=output_idx=${monitorIdx}:framerate=${fps},hwdownload,format=bgra,format=yuv420p`,
+                ];
+            }
+        } else {
+            inputArgs = ["-f", "x11grab", "-framerate", String(fps), "-i", process.env.DISPLAY || ":0.0"];
+        }
+
+        const encoderArgs: string[] = [];
+        if (needYuv420pFlag) {
+            encoderArgs.push("-pix_fmt", "yuv420p");
+        }
+        encoderArgs.push(
+            "-c:v", encoder,
+            "-profile:v", "main",
+            "-bf", "0",
+            "-g", String(gop),
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709"
+        );
+
+        if (encoder === "hevc_nvenc") {
+            encoderArgs.push(
+                "-preset", isFidelity ? "p6" : "p4",
+                "-tune", isFidelity ? "ll" : "ull",
+                "-rc", "vbr",
+                "-cq", String(profile.cq),
+                "-b:v", "0",
+                "-maxrate", `${maxrateKbps}k`,
+                "-bufsize", `${bufsizeKbps}k`,
+                "-spatial-aq", "1",
+                "-aq-strength", "8",
+                "-forced-idr", "1"
+            );
+            if (isFidelity) {
+                encoderArgs.push("-multipass", "qres", "-temporal-aq", "1");
+            } else {
+                encoderArgs.push("-zerolatency", "1", "-multipass", "disabled");
+            }
+        } else if (encoder === "hevc_amf") {
+            encoderArgs.push(
+                "-usage", isFidelity ? "lowlatency_high_quality" : "ultralowlatency",
+                "-quality", isFidelity ? "quality" : "balanced",
+                "-rc", "qvbr",
+                "-qvbr_quality_level", String(profile.cq),
+                "-maxrate", `${maxrateKbps}k`,
+                "-bufsize", `${bufsizeKbps}k`,
+                "-vbaq", "1",
+                "-header_insertion_mode", "idr"
+            );
+            if (isFidelity) {
+                encoderArgs.push("-high_motion_quality_boost_enable", "1");
+            } else {
+                encoderArgs.push("-async_depth", "1");
+            }
+        } else if (encoder === "hevc_qsv") {
+            encoderArgs.push(
+                "-preset", isFidelity ? "faster" : "veryfast",
+                "-scenario", "displayremoting",
+                "-extbrc", "1",
+                "-global_quality", String(profile.cq),
+                "-maxrate", `${maxrateKbps}k`,
+                "-bufsize", `${bufsizeKbps}k`,
+                "-async_depth", isFidelity ? "2" : "1"
+            );
+            if (isFidelity) {
+                encoderArgs.push("-look_ahead_depth", "8");
+            } else {
+                encoderArgs.push("-low_delay_brc", "1");
+            }
+        } else {
+            // Software libx265 (universal CPU fallback with Variance AQ + VBV cap)
+            encoderArgs.push(
+                "-preset", isFidelity ? "veryfast" : "ultrafast",
+                "-tune", "zerolatency",
+                "-crf", String(profile.cq),
+                "-x265-params",
+                `aq-mode=2:aq-strength=1.0:vbv-maxrate=${maxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=${gop}:bframes=0`
+            );
+        }
+
+        // AMD AMF writes extradata with SPS before VPS (33,34,32), which breaks `hevc_metadata`
+        // if prepended via `dump_extra`; AMF's `-header_insertion_mode idr` already emits spec-order
+        // [AUD, VPS, SPS, PPS, IDR] inline on every keyframe.
+        if (encoder !== "hevc_amf") {
+            encoderArgs.push("-bsf:v", "dump_extra");
+        }
+
+        return [
+            "-hide_banner",
+            "-loglevel", "warning",
+            ...inputArgs,
+            ...encoderArgs,
+            "-mpegts_flags", "+resend_headers",
+            "-f", "mpegts",
+            "pipe:1",
+        ];
+    }
+
+    private async pollAndAcceptJoins(ffmpegPath: string, gen: number, abortSignal: AbortSignal): Promise<void> {
+        if (
+            gen !== this.broadcastGen ||
+            !this.broadcastActive ||
+            !this.activeSignalingUrl ||
+            !this.activeRoomKeys ||
+            !this.activeStreamerSecret ||
+            !this.broadcastStreamId
+        ) {
+            return;
+        }
+        const res = await this.signalingFetch(
+            this.activeSignalingUrl,
+            this.activeRoomKeys,
+            `/joins?streamId=${encodeURIComponent(this.broadcastStreamId)}`,
+            { method: "GET" },
+            { "x-streamer-secret": this.activeStreamerSecret },
+            abortSignal
+        );
+        if (!res.ok) return;
+
+        const body = (await res.json()) as { joins?: unknown };
+        if (!Array.isArray(body.joins)) return;
+
+        for (const item of body.joins) {
+            if (gen !== this.broadcastGen || !this.broadcastActive) return;
+            if (!item || typeof item !== "object") continue;
+            const rec = item as { streamId?: unknown; viewerId?: unknown; ciphertext?: unknown };
+            if (rec.streamId !== this.broadcastStreamId || !isValidId(rec.viewerId) || typeof rec.ciphertext !== "string") {
+                continue;
+            }
+            try {
+                await this.acceptSingleViewer(ffmpegPath, rec.viewerId, rec.ciphertext, gen, abortSignal);
+            } catch (err) {
+                if (gen === this.broadcastGen) {
+                    this.lastError = `Failed accepting viewer: ${err instanceof Error ? err.message : String(err)}`;
+                }
+            }
+        }
+    }
+
+    private async acceptSingleViewer(
+        ffmpegPath: string,
+        viewerId: string,
+        ciphertext: string,
+        gen: number,
+        abortSignal: AbortSignal
+    ): Promise<void> {
+        if (
+            gen !== this.broadcastGen ||
+            !this.broadcastActive ||
+            !this.activeRoomKeys ||
+            !this.activeSignalingUrl ||
+            !this.activeStreamerSecret ||
+            !this.broadcastStreamId
+        ) {
+            return;
+        }
+
+        const allowLoopback = Boolean(this.callbacks.forceLoopbackIpv6);
+
+        let join: JoinPayload;
+        try {
+            const aad = `${this.activeRoomKeys.roomId}:join:${this.broadcastStreamId}:${viewerId}`;
+            join = decryptPayload<JoinPayload>(this.activeRoomKeys.encKey, ciphertext, aad);
+        } catch {
+            return;
+        }
+
+        if (join.viewerId !== viewerId || !isValidNonce(join.joinNonce) || !isFreshTimestamp(join.issuedAt)) {
+            return;
+        }
+
+        const cleanupExistingSrtRelay = () => {
+            const existing = this.viewerRelays.get(viewerId);
+            if (!existing) return;
+            try {
+                existing.process.stdin?.end();
+            } catch {
+                // ignore
+            }
+            killProcessTree(existing.process);
+            this.reservedPorts.delete(existing.srtPort);
+            this.viewerRelays.delete(viewerId);
+        };
+
+        const markJoinNonce = (nonce: string) => {
+            if (this.seenJoinNonces.size >= MAX_SEEN_NONCES) {
+                const oldest = this.seenJoinNonces.values().next().value;
+                if (oldest !== undefined) this.seenJoinNonces.delete(oldest);
+            }
+            this.seenJoinNonces.add(nonce);
+        };
+
+        const mode: JoinTransportMode = join.mode === "webrtc_dc" ? "webrtc_dc" : "srt_ipv6";
+        if (mode === "webrtc_dc") {
+            if (!isValidSdp(join.sdpOffer)) return;
+            if (this.seenJoinNonces.has(join.joinNonce)) return;
+            markJoinNonce(join.joinNonce);
+            cleanupExistingSrtRelay();
+            const dupIdx = this.pendingWebRtcJoins.findIndex(j => j.viewerId === viewerId);
+            if (dupIdx !== -1) {
+                this.pendingWebRtcJoins.splice(dupIdx, 1);
+            }
+            if (this.pendingWebRtcJoins.length < MAX_PENDING_WEBRTC_JOINS) {
+                this.pendingWebRtcJoins.push({
+                    streamId: this.broadcastStreamId,
+                    viewerId,
+                    joinNonce: join.joinNonce,
+                    sdpOffer: join.sdpOffer,
+                });
+            }
+            return;
+        }
+
+        // Tier 1: Direct IPv6 SRT Rendezvous
+        if (!this.ipv6 || !isGlobalUnicastIpv6(join.ipv6, allowLoopback)) {
+            return;
+        }
+        if (this.seenJoinNonces.has(join.joinNonce)) return;
+        markJoinNonce(join.joinNonce);
+
+        cleanupExistingSrtRelay();
+        if (this.viewerRelays.size >= MAX_VIEWERS) return;
+
+        const srtPort = await this.allocateFreeUdpPort("udp6", "::");
+
+        if (gen !== this.broadcastGen || !this.broadcastActive) {
+            this.reservedPorts.delete(srtPort);
+            return;
+        }
+
+        const sameHost = join.ipv6 === this.ipv6;
+        const passphrase = randomSrtPassphrase();
+        const streamerSrtMode = sameHost ? "listener" : "rendezvous";
+        const viewerSrtMode = sameHost ? "caller" : "rendezvous";
+
+        let srtUrl: string;
+        let relayProc: ChildProcess;
+        let relay: ViewerRelay | null = null;
+        try {
+            srtUrl = buildSrtUrl(
+                join.ipv6,
+                srtPort,
+                streamerSrtMode,
+                passphrase,
+                true,
+                allowLoopback,
+                this.broadcastSrtLatencyUs
+            );
+            ({ proc: relayProc } = this.spawnFfmpeg(
+                ffmpegPath,
+                [
+                    "-hide_banner",
+                    "-loglevel", "warning",
+                    "-fflags", "nobuffer",
+                    "-flags", "low_delay",
+                    "-probesize", "5000000",
+                    "-analyzeduration", "2500000",
+                    "-f", "mpegts",
+                    "-i", "pipe:0",
+                    "-c", "copy",
+                    "-f", "mpegts",
+                    srtUrl,
+                ],
+                { pipeStdin: true },
+                err => {
+                    this.lastError = `Viewer relay spawn error: ${err.message}`;
+                    if (relay && this.viewerRelays.get(viewerId) === relay) {
+                        this.viewerRelays.delete(viewerId);
+                        this.reservedPorts.delete(srtPort);
+                    } else if (!relay) {
+                        this.reservedPorts.delete(srtPort);
+                    }
+                }
+            ));
+            relay = { viewerId, srtPort, process: relayProc };
+            this.viewerRelays.set(viewerId, relay);
+
+            relayProc.once("exit", () => {
+                if (relay && this.viewerRelays.get(viewerId) === relay) {
+                    this.viewerRelays.delete(viewerId);
+                    this.reservedPorts.delete(srtPort);
+                }
+            });
+        } catch (err) {
+            this.reservedPorts.delete(srtPort);
+            if (relay && this.viewerRelays.get(viewerId) === relay) {
+                this.viewerRelays.delete(viewerId);
+            }
+            throw err;
+        }
+
+        const acceptPayload: AcceptPayload = {
+            mode: "srt_ipv6",
+            viewerId,
+            ipv6: this.ipv6,
+            port: srtPort,
+            passphrase,
+            srtMode: viewerSrtMode,
+            srtLatencyUs: this.broadcastSrtLatencyUs,
+            joinNonce: join.joinNonce,
+            issuedAt: Date.now(),
+        };
+        const acceptAad = `${this.activeRoomKeys.roomId}:accept:${this.broadcastStreamId}:${viewerId}:${join.joinNonce}`;
+        const acceptCiphertext = encryptPayload(this.activeRoomKeys.encKey, acceptPayload, acceptAad);
+
+        try {
+            const acceptRes = await this.signalingFetch(
+                this.activeSignalingUrl,
+                this.activeRoomKeys,
+                "/accept",
+                {
+                    method: "POST",
+                    body: JSON.stringify({ streamId: this.broadcastStreamId, viewerId, ciphertext: acceptCiphertext }),
+                },
+                { "x-streamer-secret": this.activeStreamerSecret },
+                abortSignal
+            );
+            if (!acceptRes.ok) {
+                throw new Error(`Signaling accept failed (HTTP ${acceptRes.status}).`);
+            }
+        } catch (err) {
+            if (this.viewerRelays.get(viewerId) === relay) {
+                this.viewerRelays.delete(viewerId);
+                this.reservedPorts.delete(srtPort);
+            }
+            try {
+                relayProc.stdin?.end();
+            } catch {
+                // ignore
+            }
+            await killProcessTree(relayProc, false);
+            throw err;
+        }
+    }
+
+    /** Joins an active stream as a viewer (supports watching multiple streams concurrently alongside broadcasting). */
+    async watchStream(opts: WatchStreamOptions): Promise<EngineStatus> {
+        if (!isValidId(opts.viewerId) || !isValidId(opts.streamId)) {
+            throw new Error("Invalid viewerId or streamId.");
+        }
+        if (this.watchedStreams.has(opts.streamId)) {
+            return this.getStatus();
+        }
+        const alreadyPending = this.pendingWatchAborts.has(opts.streamId);
+        if (!alreadyPending && this.watchedStreams.size + this.pendingWatchAborts.size >= MAX_WATCHED_STREAMS) {
+            throw new Error(`You can watch up to ${MAX_WATCHED_STREAMS} P2P streams at the same time.`);
+        }
+
+        // Cancel any previous pending join for this same streamId
+        this.pendingWatchAborts.get(opts.streamId)?.abort();
+        const abort = new AbortController();
+        this.pendingWatchAborts.set(opts.streamId, abort);
+        this.lastError = null;
+
+        const allowLoopback = Boolean(this.callbacks.forceLoopbackIpv6);
+
+        try {
+            const caps = await this.ensureFfmpeg(opts.ffmpegPath);
+            if (abort.signal.aborted) throw new Error("Watch request cancelled.");
+
+            let ipv6: string;
+            try {
+                ipv6 = await detectOutboundIpv6(allowLoopback);
+            } catch (err) {
+                this.cachedIpv6Check = { ok: false, checkedAt: Date.now() };
+                throw err;
+            }
+            if (abort.signal.aborted) throw new Error("Watch request cancelled.");
+
+            const keys = deriveRoomKeys(opts.groupKey, opts.channelId);
+            const joinNonce = randomToken(16);
+            const viewerSecret = this.getViewerSecret(opts.streamId);
+
+            const joinPayload: JoinPayload = {
+                mode: "srt_ipv6",
+                viewerId: opts.viewerId,
+                ipv6,
+                joinNonce,
+                issuedAt: Date.now(),
+            };
+            const joinAad = `${keys.roomId}:join:${opts.streamId}:${opts.viewerId}`;
+            const joinCiphertext = encryptPayload(keys.encKey, joinPayload, joinAad);
+            const joinRes = await this.signalingFetch(
+                opts.signalingUrl,
+                keys,
+                "/join",
+                {
+                    method: "POST",
+                    body: JSON.stringify({ streamId: opts.streamId, viewerId: opts.viewerId, ciphertext: joinCiphertext }),
+                },
+                { "x-viewer-secret": viewerSecret },
+                abort.signal
+            );
+            if (!joinRes.ok) {
+                throw new Error(`Failed to join stream (HTTP ${joinRes.status}).`);
+            }
+
+            const accept = await this.waitForAccept(
+                opts.signalingUrl,
+                keys,
+                opts.streamId,
+                opts.viewerId,
+                joinNonce,
+                viewerSecret,
+                "srt_ipv6",
+                allowLoopback,
+                abort.signal
+            );
+            if (abort.signal.aborted) throw new Error("Watch request cancelled.");
+
+            if (!accept.ipv6 || !accept.port || !accept.passphrase || !accept.srtMode) {
+                throw new Error("Incomplete SRT accept payload from streamer.");
+            }
+            const srtUrl = buildSrtUrl(
+                accept.ipv6,
+                accept.port,
+                accept.srtMode,
+                accept.passphrase,
+                false,
+                allowLoopback,
+                accept.srtLatencyUs ?? SRT_LATENCY_LOW_US
+            );
+            let watchClosed = false;
+            const bridge = await this.createLocalHttpFrameBridge(
+                caps.binaryPath,
+                srtUrl,
+                () => !watchClosed,
+                (code, stderr) => {
+                    watchClosed = true;
+                    const active = this.watchedStreams.get(opts.streamId);
+                    if (active?.bridge === bridge) {
+                        this.watchedStreams.delete(opts.streamId);
+                        if (code !== 0 && code !== null) {
+                            this.lastError = `SRT receiver ended (code ${code}): ${stderr}`;
+                        }
+                        void bridge.close(false).catch(() => {});
+                    }
+                }
+            );
+            const rawCloseBridge = bridge.close.bind(bridge);
+            bridge.close = (sync = false) => {
+                watchClosed = true;
+                return rawCloseBridge(sync);
+            };
+            if (abort.signal.aborted || bridge.proc.exitCode !== null || this.watchedStreams.size >= MAX_WATCHED_STREAMS) {
+                await bridge.close();
+                throw new Error("Watch request cancelled.");
+            }
+
+            this.ipv6 = ipv6;
+            this.watchedStreams.set(opts.streamId, {
+                streamId: opts.streamId,
+                streamerId: opts.streamMeta.streamerId,
+                channelId: opts.channelId,
+                streamMeta: opts.streamMeta,
+                bridge,
+            });
+
+            return this.getStatus();
+        } catch (err) {
+            if (!abort.signal.aborted) {
+                this.lastError = err instanceof Error ? err.message : String(err);
+            }
+            throw err;
+        } finally {
+            if (this.pendingWatchAborts.get(opts.streamId) === abort) {
+                this.pendingWatchAborts.delete(opts.streamId);
+            }
+        }
+    }
+
+    /** Performs encrypted WebRTC SDP offer/answer exchange over `/join` + `/accept` for Tier 2/3 IPv4/CGNAT viewers. */
+    async negotiateWebRtcWatch(opts: WebRtcWatchOptions): Promise<{ sdpAnswer: string }> {
+        if (!opts || typeof opts !== "object" || !isValidId(opts.viewerId) || !isValidId(opts.streamId) || !isValidSdp(opts.sdpOffer)) {
+            throw new Error("Invalid WebRTC watch parameters.");
+        }
+        const pendingKey = `webrtc:${opts.streamId}`;
+        if (!this.pendingWatchAborts.has(pendingKey) && this.watchedStreams.size + this.pendingWatchAborts.size >= MAX_WATCHED_STREAMS) {
+            throw new Error(`You can watch up to ${MAX_WATCHED_STREAMS} P2P streams at the same time.`);
+        }
+        this.pendingWatchAborts.get(pendingKey)?.abort();
+        const abort = new AbortController();
+        this.pendingWatchAborts.set(pendingKey, abort);
+
+        try {
+            const keys = deriveRoomKeys(opts.groupKey, opts.channelId);
+            const joinNonce = randomToken(16);
+            const viewerSecret = this.getViewerSecret(opts.streamId);
+
+            const joinPayload: JoinPayload = {
+                mode: "webrtc_dc",
+                viewerId: opts.viewerId,
+                sdpOffer: opts.sdpOffer,
+                joinNonce,
+                issuedAt: Date.now(),
+            };
+            const joinAad = `${keys.roomId}:join:${opts.streamId}:${opts.viewerId}`;
+            const joinCiphertext = encryptPayload(keys.encKey, joinPayload, joinAad);
+            const joinRes = await this.signalingFetch(
+                opts.signalingUrl,
+                keys,
+                "/join",
+                {
+                    method: "POST",
+                    body: JSON.stringify({
+                        streamId: opts.streamId,
+                        viewerId: opts.viewerId,
+                        ciphertext: joinCiphertext,
+                    }),
+                },
+                { "x-viewer-secret": viewerSecret },
+                abort.signal
+            );
+            if (!joinRes.ok) {
+                throw new Error(`Failed to join stream via WebRTC (HTTP ${joinRes.status}).`);
+            }
+
+            const accept = await this.waitForAccept(
+                opts.signalingUrl,
+                keys,
+                opts.streamId,
+                opts.viewerId,
+                joinNonce,
+                viewerSecret,
+                "webrtc_dc",
+                false,
+                abort.signal
+            );
+            if (!accept.sdpAnswer || !isValidSdp(accept.sdpAnswer)) {
+                throw new Error("Received invalid WebRTC SDP answer from streamer.");
+            }
+            return { sdpAnswer: accept.sdpAnswer };
+        } finally {
+            if (this.pendingWatchAborts.get(pendingKey) === abort) {
+                this.pendingWatchAborts.delete(pendingKey);
+            }
+        }
+    }
+
+    cancelWebRtcWatch(streamId: string): void {
+        const pendingKey = `webrtc:${streamId}`;
+        const pending = this.pendingWatchAborts.get(pendingKey);
+        if (pending) {
+            pending.abort();
+            this.pendingWatchAborts.delete(pendingKey);
+        }
+    }
+
+    private async waitForAccept(
+        signalingUrl: string,
+        keys: DerivedRoomKeys,
+        streamId: string,
+        viewerId: string,
+        joinNonce: string,
+        viewerSecret: string,
+        expectedMode: JoinTransportMode,
+        allowLoopback: boolean,
+        abortSignal: AbortSignal
+    ): Promise<AcceptPayload> {
+        const deadline = Date.now() + ACCEPT_TIMEOUT_MS;
+        while (Date.now() < deadline) {
+            if (abortSignal.aborted) throw new Error("Cancelled while waiting for streamer.");
+            const res = await this.signalingFetch(
+                signalingUrl,
+                keys,
+                `/accept/${encodeURIComponent(viewerId)}?streamId=${encodeURIComponent(streamId)}`,
+                { method: "GET" },
+                { "x-viewer-secret": viewerSecret },
+                abortSignal
+            );
+            if (res.status === 401 || res.status === 403 || res.status === 404) {
+                throw new Error(`Signaling accept rejected (HTTP ${res.status}).`);
+            }
+            if (res.ok) {
+                const data = (await res.json()) as { accept: { ciphertext: string } | null };
+                if (data.accept && typeof data.accept.ciphertext === "string") {
+                    const aad = `${keys.roomId}:accept:${streamId}:${viewerId}:${joinNonce}`;
+                    const parsed = decryptPayload<AcceptPayload>(keys.encKey, data.accept.ciphertext, aad);
+                    const mode: JoinTransportMode = parsed.mode === "webrtc_dc" ? "webrtc_dc" : "srt_ipv6";
+                    if (
+                        parsed.viewerId !== viewerId ||
+                        parsed.joinNonce !== joinNonce ||
+                        !isFreshTimestamp(parsed.issuedAt) ||
+                        mode !== expectedMode
+                    ) {
+                        throw new Error("Received invalid accept payload from streamer.");
+                    }
+                    if (mode === "webrtc_dc") {
+                        if (!isValidSdp(parsed.sdpAnswer)) {
+                            throw new Error("Received invalid WebRTC SDP answer.");
+                        }
+                        return parsed;
+                    }
+                    if (
+                        !isGlobalUnicastIpv6(parsed.ipv6, allowLoopback) ||
+                        !isValidPort(parsed.port) ||
+                        !isValidPassphrase(parsed.passphrase) ||
+                        (parsed.srtMode !== "rendezvous" && parsed.srtMode !== "caller")
+                    ) {
+                        throw new Error("Received invalid SRT accept payload from streamer.");
+                    }
+                    return parsed;
+                }
+            }
+            if (abortSignal.aborted) {
+                throw new Error("Cancelled while waiting for streamer.");
+            }
+            await new Promise<void>((resolve, reject) => {
+                const onAbort = () => {
+                    clearTimeout(t);
+                    reject(new Error("Cancelled while waiting for streamer."));
+                };
+                const t = setTimeout(() => {
+                    abortSignal.removeEventListener("abort", onAbort);
+                    resolve();
+                }, 400);
+                abortSignal.addEventListener("abort", onAbort, { once: true });
+            });
+        }
+        throw new Error("Timed out waiting for streamer to accept join request.");
+    }
+
+    private cleanupBroadcastResources(syncKill: boolean): Promise<void>[] {
+        const kills: Promise<void>[] = [];
+        this.broadcastGen++;
+        if (this.broadcastAbort) {
+            this.broadcastAbort.abort();
+            this.broadcastAbort = null;
+        }
+        if (this.heartbeatTimer) {
+            clearTimeout(this.heartbeatTimer);
+            this.heartbeatTimer = null;
+        }
+        if (this.joinPollTimer) {
+            clearTimeout(this.joinPollTimer);
+            this.joinPollTimer = null;
+        }
+
+        for (const relay of this.viewerRelays.values()) {
+            try {
+                relay.process.stdin?.end();
+            } catch {
+                // ignore
+            }
+            kills.push(killProcessTree(relay.process, syncKill));
+        }
+        this.viewerRelays.clear();
+        this.reservedPorts.clear();
+        this.seenJoinNonces.clear();
+        this.pendingWebRtcJoins.length = 0;
+
+        if (this.captureProc) {
+            const proc = this.captureProc;
+            this.captureProc = null;
+            kills.push(killProcessTree(proc, syncKill));
+        }
+        if (this.previewBridge) {
+            const bridge = this.previewBridge;
+            this.previewBridge = null;
+            kills.push(bridge.close(syncKill));
+        }
+        this.previewUiActive = false;
+        this.webrtcHostRefCount = 0;
+        this.pendingPreviewPromise = null;
+        this.resetBroadcastState();
+        return kills;
+    }
+
+    /** Stops ONLY the outgoing broadcast (and its local preview), leaving watched remote streams active. */
+    async stopStreaming(): Promise<EngineStatus> {
+        const shouldNotifyDelete =
+            this.broadcastActive &&
+            this.activeSignalingUrl &&
+            this.activeRoomKeys &&
+            this.activeStreamerSecret &&
+            this.broadcastStreamId;
+        const delUrl = this.activeSignalingUrl;
+        const delKeys = this.activeRoomKeys;
+        const delSecret = this.activeStreamerSecret;
+        const delStreamId = this.broadcastStreamId;
+
+        const kills = this.cleanupBroadcastResources(false);
+
+        if (shouldNotifyDelete && delUrl && delKeys && delSecret && delStreamId) {
+            this.signalingFetch(
+                delUrl,
+                delKeys,
+                `/stream?streamId=${encodeURIComponent(delStreamId)}`,
+                { method: "DELETE" },
+                { "x-streamer-secret": delSecret }
+            ).catch(() => {});
+        }
+
+        await Promise.all(kills);
+        return this.getStatus();
+    }
+
+    /** Stops watching a single remote stream without interrupting outgoing broadcast or other watched streams. */
+    async stopWatching(streamId: string): Promise<EngineStatus> {
+        const pending = this.pendingWatchAborts.get(streamId);
+        if (pending) {
+            pending.abort();
+            this.pendingWatchAborts.delete(streamId);
+        }
+        const entry = this.watchedStreams.get(streamId);
+        if (entry) {
+            this.watchedStreams.delete(streamId);
+            await entry.bridge.close(false);
+        }
+        return this.getStatus();
+    }
+
+    /** Synchronous teardown for Electron `before-quit` so no FFmpeg process survives app exit. */
+    stopSync(): void {
+        this.cleanupBroadcastResources(true);
+        for (const abort of this.pendingWatchAborts.values()) abort.abort();
+        this.pendingWatchAborts.clear();
+        for (const entry of this.watchedStreams.values()) {
+            void entry.bridge.close(true);
+        }
+        this.watchedStreams.clear();
+        this.streamViewerSecrets.clear();
+        this.resetBroadcastState();
+        this.ipv6 = null;
+    }
+
+    /** Stops all broadcasting and watched streams and cleanly tears down every child process, timer, and socket. */
+    async stop(): Promise<EngineStatus> {
+        for (const abort of this.pendingWatchAborts.values()) abort.abort();
+        this.pendingWatchAborts.clear();
+
+        const watchCloses: Promise<void>[] = [];
+        for (const entry of this.watchedStreams.values()) {
+            watchCloses.push(entry.bridge.close(false));
+        }
+        this.watchedStreams.clear();
+        this.streamViewerSecrets.clear();
+
+        await Promise.all([this.stopStreaming(), ...watchCloses]);
+        this.ipv6 = null;
+        return this.getStatus();
+    }
+
+    private resetBroadcastState(): void {
+        this.broadcastActive = false;
+        this.broadcastChannelId = null;
+        this.broadcastStreamId = null;
+        this.broadcastMeta = null;
+        this.activeSignalingUrl = null;
+        this.activeRoomKeys = null;
+        this.activeStreamerSecret = null;
+    }
+}

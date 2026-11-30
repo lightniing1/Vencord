@@ -1,0 +1,981 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { Logger } from "@utils/Logger";
+import {
+    FRAME_FLAG_KEYFRAME,
+    FRAME_HEADER_BYTES,
+    MAX_FRAME_BYTES,
+    type IceServerConfig,
+    type IceServersResponse,
+    type PendingWebRtcJoin,
+    type PollStreamOptions,
+    type TransportTier,
+    type WebRtcWatchOptions,
+} from "./protocol";
+import { p2pTelemetry } from "./telemetry";
+
+const logger = new Logger("P2PStream:WebRTC");
+
+// 20-byte DataChannel fragment header:
+//   [0..1]   uint16 magic 0x5032 ("P2")
+//   [2]      uint8  flags (bit 0 = keyframe)
+//   [3]      uint8  reserved (0)
+//   [4..7]   uint32LE frameSeq
+//   [8..9]   uint16LE fragIdx
+//   [10..11] uint16LE fragCount (1..525)
+//   [12..19] BigUInt64LE timestampUs
+const DC_FRAG_MAGIC = 0x5032;
+const DC_FRAG_HEADER_BYTES = 20;
+const DC_MAX_PAYLOAD_BYTES = 16_000;
+const DC_MAX_FRAGS_PER_FRAME = Math.ceil(MAX_FRAME_BYTES / DC_MAX_PAYLOAD_BYTES);
+const DC_BACKPRESSURE_LIMIT_BYTES = 1_048_576;
+const MAX_HOST_WEBRTC_VIEWERS = 8;
+
+export interface WebRtcMetaSnapshot {
+    tier: TransportTier;
+    rttMs: number | null;
+    state: string;
+    error?: string | null;
+}
+
+export interface FrameSource {
+    subscribeFrames(onFrame: (payload: Uint8Array, isKeyframe: boolean, timestampUs: number) => void): () => void;
+    subscribeMeta(onMeta: (info: WebRtcMetaSnapshot) => void): () => void;
+    close(): void;
+}
+
+function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 2500, waitForRelay = false): Promise<void> {
+    if (pc.iceGatheringState === "complete" || pc.signalingState === "closed") return Promise.resolve();
+    const effectiveCap = waitForRelay ? Math.max(timeoutMs, 4500) : timeoutMs;
+    return new Promise(resolve => {
+        let settled = false;
+        let relayEarlyTimer: ReturnType<typeof setTimeout> | null = null;
+        const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (relayEarlyTimer) {
+                clearTimeout(relayEarlyTimer);
+                relayEarlyTimer = null;
+            }
+            pc.removeEventListener("icegatheringstatechange", onState);
+            pc.removeEventListener("signalingstatechange", onSignaling);
+            pc.removeEventListener("icecandidate", onCandidate);
+            resolve();
+        };
+        const onState = () => {
+            if (pc.iceGatheringState === "complete") done();
+        };
+        const onSignaling = () => {
+            if (pc.signalingState === "closed") done();
+        };
+        const onCandidate = (ev: RTCPeerConnectionIceEvent) => {
+            if (!waitForRelay || relayEarlyTimer) return;
+            if (ev.candidate?.candidate?.includes(" typ relay")) {
+                relayEarlyTimer = setTimeout(done, 1500);
+            }
+        };
+        const timer = setTimeout(done, effectiveCap);
+        pc.addEventListener("icegatheringstatechange", onState);
+        pc.addEventListener("signalingstatechange", onSignaling);
+        if (waitForRelay) {
+            pc.addEventListener("icecandidate", onCandidate);
+        }
+    });
+}
+
+async function inspectIceStats(pc: RTCPeerConnection): Promise<{
+    tier: TransportTier | null;
+    candidateLocal?: string;
+    candidateRemote?: string;
+    protocol?: string;
+    rttMs: number | null;
+}> {
+    try {
+        const stats = await pc.getStats();
+        let selectedPairId: string | undefined;
+        stats.forEach((report: Record<string, unknown>) => {
+            if (report.type === "transport" && typeof report.selectedCandidatePairId === "string") {
+                selectedPairId = report.selectedCandidatePairId;
+            }
+        });
+
+        type IcePairStats = {
+            state?: string;
+            nominated?: boolean;
+            localCandidateId?: string;
+            remoteCandidateId?: string;
+            currentRoundTripTime?: number;
+        };
+        let activePair: IcePairStats | null = null;
+
+        if (selectedPairId) {
+            const direct = stats.get(selectedPairId) as Record<string, unknown> | undefined;
+            if (direct && direct.type === "candidate-pair") {
+                activePair = direct as IcePairStats;
+            }
+        }
+        if (!activePair) {
+            stats.forEach((report: Record<string, unknown>) => {
+                if (report.type === "candidate-pair" && report.nominated && report.state === "succeeded") {
+                    activePair = report as IcePairStats;
+                }
+            });
+        }
+
+        if (!activePair) {
+            return { tier: null, rttMs: null };
+        }
+
+        const pair = activePair;
+        const localCand = pair.localCandidateId
+            ? (stats.get(pair.localCandidateId) as { candidateType?: string; protocol?: string } | undefined)
+            : undefined;
+        const remoteCand = pair.remoteCandidateId
+            ? (stats.get(pair.remoteCandidateId) as { candidateType?: string; protocol?: string } | undefined)
+            : undefined;
+
+        const isRelay = localCand?.candidateType === "relay" || remoteCand?.candidateType === "relay";
+        const rttMs =
+            typeof pair.currentRoundTripTime === "number" && Number.isFinite(pair.currentRoundTripTime)
+                ? Math.round(pair.currentRoundTripTime * 1000)
+                : null;
+
+        return {
+            tier: isRelay ? "tier3_ice_turn" : "tier2_ice_p2p",
+            candidateLocal: localCand?.candidateType,
+            candidateRemote: remoteCand?.candidateType,
+            protocol: localCand?.protocol ?? remoteCand?.protocol,
+            rttMs,
+        };
+    } catch {
+        return { tier: null, rttMs: null };
+    }
+}
+
+/** Fast O(N) growable accumulator matching `StreamPlayer` for parsing local HTTP frame bridge packets. */
+class LinearByteBuffer {
+    private buf: Uint8Array = new Uint8Array(0);
+    private start = 0;
+    private end = 0;
+
+    get length(): number {
+        return this.end - this.start;
+    }
+
+    append(chunk: Uint8Array): void {
+        const needed = this.length + chunk.byteLength;
+        if (this.buf.byteLength - this.end >= chunk.byteLength) {
+            this.buf.set(chunk, this.end);
+            this.end += chunk.byteLength;
+            return;
+        }
+        if (this.start > 0 && this.buf.byteLength >= needed) {
+            this.buf.copyWithin(0, this.start, this.end);
+            this.end -= this.start;
+            this.start = 0;
+            this.buf.set(chunk, this.end);
+            this.end += chunk.byteLength;
+            return;
+        }
+        let nextCap = Math.max(65536, this.buf.byteLength * 2);
+        while (nextCap < needed) nextCap *= 2;
+        const next = new Uint8Array(nextCap);
+        if (this.length > 0) next.set(this.buf.subarray(this.start, this.end), 0);
+        next.set(chunk, this.length);
+        this.end = needed;
+        this.start = 0;
+        this.buf = next;
+    }
+
+    peekHeaderView(): DataView {
+        return new DataView(this.buf.buffer, this.buf.byteOffset + this.start, FRAME_HEADER_BYTES);
+    }
+
+    subarray(offset: number, length: number): Uint8Array {
+        return this.buf.subarray(this.start + offset, this.start + offset + length);
+    }
+
+    consume(bytes: number): void {
+        this.start += bytes;
+        if (this.start >= this.end) {
+            this.start = 0;
+            this.end = 0;
+        }
+    }
+}
+
+export interface WebRtcHostDeps {
+    getSignalingContext: () => PollStreamOptions | null;
+    getIceServers: (opts: PollStreamOptions) => Promise<IceServersResponse>;
+    submitWebRtcAnswer: (opts: {
+        streamId: string;
+        viewerId: string;
+        joinNonce: string;
+        sdpAnswer: string;
+    }) => Promise<void>;
+    acquireBridge: () => Promise<{ playerUrl: string; playerToken: string }>;
+    releaseBridge: () => Promise<void>;
+}
+
+interface HostPeerEntry {
+    viewerId: string;
+    pc: RTCPeerConnection;
+    dc: RTCDataChannel | null;
+    needsKeyframe: boolean;
+    frameSeq: number;
+    connectedAt: number;
+    statsLogged: boolean;
+    handshakeTimer: ReturnType<typeof setTimeout> | null;
+    disconnectTimer: ReturnType<typeof setTimeout> | null;
+}
+
+/**
+ * Streamer-side WebRTC DataChannel host.
+ * Shares ONE fetch loop against the streamer's local HTTP frame bridge and fans out fragmented
+ * H.265 Access Units to every connected IPv4 / Cone-CGNAT / TURN viewer concurrently.
+ */
+export class WebRtcStreamHost {
+    private readonly peers = new Map<string, HostPeerEntry>();
+    private readonly deps: WebRtcHostDeps;
+    private closed = false;
+    private frameLoopAbort: AbortController | null = null;
+    private frameLoopRunning = false;
+    private retryTimer: ReturnType<typeof setTimeout> | null = null;
+    private retryAttempts = 0;
+    private bridgeOp: Promise<void> = Promise.resolve();
+
+    constructor(deps: WebRtcHostDeps) {
+        this.deps = deps;
+    }
+
+    private queueBridgeOp(fn: () => Promise<void>): Promise<void> {
+        const next = this.bridgeOp.then(fn, fn);
+        this.bridgeOp = next.catch(() => {});
+        return next;
+    }
+
+    async handleJoin(join: PendingWebRtcJoin): Promise<void> {
+        if (this.closed) return;
+        const ctx = this.deps.getSignalingContext();
+        if (!ctx) return;
+
+        if (!this.peers.has(join.viewerId) && this.peers.size >= MAX_HOST_WEBRTC_VIEWERS) {
+            p2pTelemetry.emit({
+                event: "host_webrtc_error",
+                role: "streamer",
+                error: "webrtc_viewer_cap_reached",
+                ok: false,
+            });
+            return;
+        }
+
+        // Replace any stale peer for this viewerId before ICE fetch and again right before registering
+        this.removePeer(join.viewerId, "rejoined");
+
+        const startedAt = performance.now();
+        const ice = await this.deps.getIceServers(ctx);
+        if (this.closed) return;
+        if (!this.peers.has(join.viewerId) && this.peers.size >= MAX_HOST_WEBRTC_VIEWERS) {
+            return;
+        }
+        this.removePeer(join.viewerId, "rejoined");
+
+        const pc = new RTCPeerConnection({ iceServers: ice.iceServers as RTCIceServer[] });
+        const entry: HostPeerEntry = {
+            viewerId: join.viewerId,
+            pc,
+            dc: null,
+            needsKeyframe: true,
+            frameSeq: 0,
+            connectedAt: startedAt,
+            statsLogged: false,
+            handshakeTimer: null,
+            disconnectTimer: null,
+        };
+        entry.handshakeTimer = setTimeout(() => {
+            if (!this.closed && this.peers.get(join.viewerId) === entry && (!entry.dc || entry.dc.readyState !== "open")) {
+                this.removePeer(join.viewerId, "handshake_timeout");
+            }
+        }, 20_000);
+        this.peers.set(join.viewerId, entry);
+
+        pc.ondatachannel = ev => {
+            if (this.closed || this.peers.get(join.viewerId) !== entry) {
+                try {
+                    ev.channel.close();
+                } catch {
+                    // ignore
+                }
+                return;
+            }
+            const dc = ev.channel;
+            dc.binaryType = "arraybuffer";
+            entry.dc = dc;
+            entry.needsKeyframe = true;
+
+            let opened = false;
+            const handleOpen = () => {
+                if (opened || this.closed || this.peers.get(join.viewerId) !== entry) return;
+                opened = true;
+                if (entry.handshakeTimer) {
+                    clearTimeout(entry.handshakeTimer);
+                    entry.handshakeTimer = null;
+                }
+                void this.ensureFrameLoop();
+                void inspectIceStats(pc).then(st => {
+                    if (this.closed || this.peers.get(join.viewerId) !== entry || entry.statsLogged || !st.tier) return;
+                    entry.statsLogged = true;
+                    p2pTelemetry.emit({
+                        event: "host_webrtc_viewer_connected",
+                        role: "streamer",
+                        tier: st.tier,
+                        candidateLocal: st.candidateLocal,
+                        candidateRemote: st.candidateRemote,
+                        protocol: st.protocol,
+                        rttMs: st.rttMs ?? undefined,
+                        connectMs: Math.round(performance.now() - startedAt),
+                        turnEnabled: ice.turnEnabled,
+                    });
+                });
+            };
+
+            dc.onopen = handleOpen;
+            if (dc.readyState === "open") {
+                handleOpen();
+            }
+            dc.onclose = () => {
+                if (this.peers.get(join.viewerId) === entry) {
+                    this.removePeer(join.viewerId, "dc_closed");
+                }
+            };
+            dc.onerror = () => {
+                if (this.peers.get(join.viewerId) === entry) {
+                    this.removePeer(join.viewerId, "dc_error");
+                }
+            };
+        };
+
+        pc.onconnectionstatechange = () => {
+            if (this.peers.get(join.viewerId) !== entry) return;
+            if (pc.connectionState === "connected") {
+                if (entry.disconnectTimer) {
+                    clearTimeout(entry.disconnectTimer);
+                    entry.disconnectTimer = null;
+                }
+                return;
+            }
+            if (pc.connectionState === "disconnected") {
+                if (!entry.disconnectTimer) {
+                    entry.disconnectTimer = setTimeout(() => {
+                        if (this.peers.get(join.viewerId) === entry && pc.connectionState === "disconnected") {
+                            this.removePeer(join.viewerId, "pc_disconnected_timeout");
+                        }
+                    }, 10_000);
+                }
+                return;
+            }
+            if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+                this.removePeer(join.viewerId, `pc_${pc.connectionState}`);
+            }
+        };
+
+        try {
+            await pc.setRemoteDescription({ type: "offer", sdp: join.sdpOffer });
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            await waitForIceGathering(pc, 2500, ice.turnEnabled);
+            const sdpAnswer = pc.localDescription?.sdp;
+            if (!sdpAnswer || this.closed || this.peers.get(join.viewerId) !== entry) {
+                try {
+                    pc.close();
+                } catch {
+                    // ignore
+                }
+                if (this.peers.get(join.viewerId) === entry) {
+                    this.removePeer(join.viewerId, "handshake_superseded");
+                }
+                return;
+            }
+            await this.deps.submitWebRtcAnswer({
+                streamId: join.streamId,
+                viewerId: join.viewerId,
+                joinNonce: join.joinNonce,
+                sdpAnswer,
+            });
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (this.peers.get(join.viewerId) === entry) {
+                logger.warn("Failed handling WebRTC viewer join:", msg);
+                p2pTelemetry.emit({
+                    event: "host_webrtc_error",
+                    role: "streamer",
+                    error: msg,
+                });
+                this.removePeer(join.viewerId, "handshake_failed");
+            } else {
+                try {
+                    pc.close();
+                } catch {
+                    // ignore
+                }
+            }
+        }
+    }
+
+    private removePeer(viewerId: string, reason: string): void {
+        const existing = this.peers.get(viewerId);
+        if (!existing) return;
+        this.peers.delete(viewerId);
+        if (existing.handshakeTimer) {
+            clearTimeout(existing.handshakeTimer);
+            existing.handshakeTimer = null;
+        }
+        if (existing.disconnectTimer) {
+            clearTimeout(existing.disconnectTimer);
+            existing.disconnectTimer = null;
+        }
+        try {
+            existing.dc?.close();
+        } catch {
+            // ignore
+        }
+        try {
+            existing.pc.close();
+        } catch {
+            // ignore
+        }
+        if (existing.statsLogged) {
+            p2pTelemetry.emit({
+                event: "host_webrtc_viewer_closed",
+                role: "streamer",
+                reason,
+                durationSec: Math.round((performance.now() - existing.connectedAt) / 1000),
+            });
+        }
+        if (this.peers.size === 0) {
+            this.stopFrameLoop();
+        }
+    }
+
+    private stopFrameLoop(): void {
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
+        this.retryAttempts = 0;
+        if (this.frameLoopAbort) {
+            this.frameLoopAbort.abort();
+            this.frameLoopAbort = null;
+        }
+        this.frameLoopRunning = false;
+    }
+
+    private async ensureFrameLoop(): Promise<void> {
+        if (this.closed || this.frameLoopRunning || this.peers.size === 0) return;
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
+        this.frameLoopRunning = true;
+        const abort = new AbortController();
+        this.frameLoopAbort = abort;
+        let acquired = false;
+        let endedUnexpectedly = false;
+
+        try {
+            let ep!: { playerUrl: string; playerToken: string };
+            await this.queueBridgeOp(async () => {
+                if (this.closed || abort.signal.aborted) return;
+                ep = await this.deps.acquireBridge();
+                acquired = true;
+            });
+            if (this.closed || abort.signal.aborted || !acquired) return;
+
+            const res = await fetch(ep.playerUrl, {
+                headers: { "x-stream-token": ep.playerToken },
+                signal: abort.signal,
+            });
+            if (!res.ok || !res.body) {
+                throw new Error(`Broadcast frame bridge HTTP ${res.status}`);
+            }
+
+            this.retryAttempts = 0;
+            const reader = res.body.getReader();
+            const pending = new LinearByteBuffer();
+
+            while (!this.closed && !abort.signal.aborted && this.peers.size > 0) {
+                const { done, value } = await reader.read();
+                if (done) {
+                    endedUnexpectedly = true;
+                    break;
+                }
+                if (!value || value.byteLength === 0) continue;
+
+                pending.append(value);
+                while (!this.closed && pending.length >= FRAME_HEADER_BYTES) {
+                    const view = pending.peekHeaderView();
+                    const flags = view.getUint8(0);
+                    const timestampUs = Number(view.getBigUint64(1, true));
+                    const payloadLen = view.getUint32(9, true);
+
+                    if (payloadLen === 0 || payloadLen > MAX_FRAME_BYTES) {
+                        throw new Error("Frame bridge desynchronized.");
+                    }
+                    if (pending.length < FRAME_HEADER_BYTES + payloadLen) break;
+
+                    const payload = pending.subarray(FRAME_HEADER_BYTES, payloadLen);
+                    const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
+                    this.broadcastFrame(payload, isKey, timestampUs);
+                    pending.consume(FRAME_HEADER_BYTES + payloadLen);
+                }
+            }
+            await reader.cancel().catch(() => {});
+        } catch (err) {
+            if (!this.closed && !abort.signal.aborted) {
+                endedUnexpectedly = true;
+                logger.warn("WebRTC host frame loop ended:", err);
+            }
+        } finally {
+            if (acquired) {
+                await this.queueBridgeOp(() => this.deps.releaseBridge().catch(() => {}));
+            }
+            if (this.frameLoopAbort === abort) {
+                this.frameLoopAbort = null;
+                this.frameLoopRunning = false;
+            }
+            if (endedUnexpectedly && !this.closed && !abort.signal.aborted && this.peers.size > 0) {
+                const delays = [500, 1500, 3000];
+                if (this.retryAttempts < delays.length) {
+                    const delay = delays[this.retryAttempts++];
+                    this.retryTimer = setTimeout(() => {
+                        this.retryTimer = null;
+                        void this.ensureFrameLoop();
+                    }, delay);
+                } else {
+                    for (const viewerId of Array.from(this.peers.keys())) {
+                        this.removePeer(viewerId, "bridge_unavailable");
+                    }
+                }
+            }
+        }
+    }
+
+    private broadcastFrame(payload: Uint8Array, isKey: boolean, timestampUs: number): void {
+        const fragCount = Math.ceil(payload.byteLength / DC_MAX_PAYLOAD_BYTES);
+        if (fragCount <= 0 || fragCount > DC_MAX_FRAGS_PER_FRAME) return;
+
+        // Check whether at least one open DataChannel is ready before building fragment buffers
+        let hasReady = false;
+        for (const entry of this.peers.values()) {
+            const dc = entry.dc;
+            if (!dc || dc.readyState !== "open") continue;
+            if (dc.bufferedAmount > DC_BACKPRESSURE_LIMIT_BYTES) {
+                entry.needsKeyframe = true;
+                continue;
+            }
+            if (entry.needsKeyframe && !isKey) continue;
+            hasReady = true;
+        }
+        if (!hasReady) return;
+
+        const fragments: Uint8Array<ArrayBuffer>[] = [];
+        for (let idx = 0; idx < fragCount; idx++) {
+            const sliceStart = idx * DC_MAX_PAYLOAD_BYTES;
+            const sliceEnd = Math.min(payload.byteLength, sliceStart + DC_MAX_PAYLOAD_BYTES);
+            const sliceLen = sliceEnd - sliceStart;
+            const pkt = new Uint8Array(DC_FRAG_HEADER_BYTES + sliceLen);
+            const dv = new DataView(pkt.buffer, pkt.byteOffset, DC_FRAG_HEADER_BYTES);
+            dv.setUint16(0, DC_FRAG_MAGIC, true);
+            dv.setUint8(2, isKey ? FRAME_FLAG_KEYFRAME : 0);
+            dv.setUint8(3, 0);
+            dv.setUint32(4, 0, true);
+            dv.setUint16(8, idx, true);
+            dv.setUint16(10, fragCount, true);
+            dv.setBigUint64(12, BigInt(Math.max(0, Math.trunc(timestampUs))), true);
+            pkt.set(payload.subarray(sliceStart, sliceEnd), DC_FRAG_HEADER_BYTES);
+            fragments.push(pkt);
+        }
+
+        for (const entry of this.peers.values()) {
+            const dc = entry.dc;
+            if (!dc || dc.readyState !== "open") continue;
+            if (dc.bufferedAmount > DC_BACKPRESSURE_LIMIT_BYTES) {
+                entry.needsKeyframe = true;
+                continue;
+            }
+            if (entry.needsKeyframe) {
+                if (!isKey) continue;
+                entry.needsKeyframe = false;
+            }
+            const peerSeq = (entry.frameSeq = (entry.frameSeq + 1) >>> 0);
+            try {
+                for (const frag of fragments) {
+                    const dv = new DataView(frag.buffer, frag.byteOffset, DC_FRAG_HEADER_BYTES);
+                    dv.setUint32(4, peerSeq, true);
+                    dc.send(frag);
+                }
+            } catch {
+                entry.needsKeyframe = true;
+            }
+        }
+    }
+
+    close(): void {
+        if (this.closed) return;
+        this.closed = true;
+        for (const viewerId of Array.from(this.peers.keys())) {
+            this.removePeer(viewerId, "host_stopped");
+        }
+        this.stopFrameLoop();
+    }
+}
+
+export interface WebRtcViewerDeps {
+    signalingCtx: PollStreamOptions;
+    viewerId: string;
+    streamId: string;
+    getIceServers: (opts: PollStreamOptions) => Promise<IceServersResponse>;
+    negotiateWatch: (opts: WebRtcWatchOptions) => Promise<{ sdpAnswer: string }>;
+    cancelWatch: (streamId: string) => void;
+    onFatalClose?: (reason: string) => void;
+}
+
+/**
+ * Viewer-side WebRTC DataChannel transport (Tier 2 STUN P2P / Tier 3 Cloudflare TURN).
+ * Reassembles fragmented H.265 Access Units and delivers complete keyframes/delta frames directly to `StreamTile`.
+ */
+export class WebRtcStreamViewer implements FrameSource {
+    private readonly frameListeners = new Set<(payload: Uint8Array, isKeyframe: boolean, timestampUs: number) => void>();
+    private readonly metaListeners = new Set<(info: WebRtcMetaSnapshot) => void>();
+    private readonly deps: WebRtcViewerDeps;
+
+    private pc: RTCPeerConnection | null = null;
+    private dc: RTCDataChannel | null = null;
+    private statsTimer: ReturnType<typeof setInterval> | null = null;
+    private closed = false;
+    private failed = false;
+    private meta: WebRtcMetaSnapshot = {
+        tier: "tier2_ice_p2p",
+        rttMs: null,
+        state: "connecting",
+        error: null,
+    };
+
+    // Frame reassembly state (drops incomplete frame cleanly & waits for next IDR keyframe)
+    private currentSeq = -1;
+    private currentFragCount = 0;
+    private currentIsKey = false;
+    private currentTimestampUs = 0;
+    private receivedCount = 0;
+    private fragments: Array<Uint8Array | null> = [];
+    private needKeyframe = true;
+    private lastDeliveredSeq = -1;
+    private totalDroppedFrames = 0;
+
+    constructor(deps: WebRtcViewerDeps) {
+        this.deps = deps;
+        void this.connect();
+    }
+
+    get snapshotMeta(): WebRtcMetaSnapshot {
+        return this.meta;
+    }
+
+    get droppedFramesCount(): number {
+        return this.totalDroppedFrames;
+    }
+
+    subscribeFrames(onFrame: (payload: Uint8Array, isKeyframe: boolean, timestampUs: number) => void): () => void {
+        this.frameListeners.add(onFrame);
+        return () => this.frameListeners.delete(onFrame);
+    }
+
+    subscribeMeta(onMeta: (info: WebRtcMetaSnapshot) => void): () => void {
+        this.metaListeners.add(onMeta);
+        onMeta(this.meta);
+        return () => this.metaListeners.delete(onMeta);
+    }
+
+    private updateMeta(patch: Partial<WebRtcMetaSnapshot>): void {
+        this.meta = { ...this.meta, ...patch };
+        for (const fn of this.metaListeners) {
+            try {
+                fn(this.meta);
+            } catch {
+                // ignore
+            }
+        }
+    }
+
+    private async connect(): Promise<void> {
+        const startedAt = performance.now();
+        try {
+            const ice = await this.deps.getIceServers(this.deps.signalingCtx);
+            if (this.closed) return;
+
+            const iceServers = ice.iceServers as RTCIceServer[];
+            const pc = new RTCPeerConnection({ iceServers });
+            this.pc = pc;
+
+            const dc = pc.createDataChannel("p2p-hevc", {
+                ordered: true,
+            });
+            dc.binaryType = "arraybuffer";
+            this.dc = dc;
+
+            dc.onopen = () => {
+                if (this.closed || this.failed) return;
+                this.updateMeta({ state: "connected", error: null });
+                if (!this.statsTimer) {
+                    this.statsTimer = setInterval(() => {
+                        if (this.closed || this.failed || !this.pc) return;
+                        void inspectIceStats(this.pc).then(st => {
+                            if (!this.closed && !this.failed) {
+                                this.updateMeta({
+                                    tier: st.tier ?? this.meta.tier,
+                                    rttMs: st.rttMs,
+                                });
+                            }
+                        });
+                    }, 5000);
+                }
+                void inspectIceStats(pc).then(st => {
+                    if (this.closed || this.failed) return;
+                    const reportedTier = st.tier ?? this.meta.tier;
+                    this.updateMeta({ tier: reportedTier, rttMs: st.rttMs });
+                    p2pTelemetry.emit(
+                        {
+                            event: "viewer_connected",
+                            role: "viewer",
+                            tier: reportedTier,
+                            candidateLocal: st.candidateLocal,
+                            candidateRemote: st.candidateRemote,
+                            protocol: st.protocol,
+                            rttMs: st.rttMs ?? undefined,
+                            connectMs: Math.round(performance.now() - startedAt),
+                            turnEnabled: ice.turnEnabled,
+                            ok: true,
+                        },
+                        true
+                    );
+                });
+            };
+
+            dc.onmessage = ev => {
+                if (this.closed || this.failed || !(ev.data instanceof ArrayBuffer)) return;
+                this.handleFragment(new Uint8Array(ev.data));
+            };
+
+            dc.onclose = () => {
+                if (!this.closed && !this.failed) {
+                    this.fail("P2P DataChannel closed.");
+                }
+            };
+
+            dc.onerror = () => {
+                if (!this.closed && !this.failed) {
+                    this.fail("P2P DataChannel transport error.");
+                }
+            };
+
+            pc.oniceconnectionstatechange = () => {
+                if (this.closed || this.failed) return;
+                if (pc.iceConnectionState === "failed") {
+                    this.fail("ICE connection failed (firewall/CGNAT blocked P2P and TURN unreachable).");
+                }
+            };
+
+            pc.onconnectionstatechange = () => {
+                if (this.closed || this.failed) return;
+                if (pc.connectionState === "failed") {
+                    this.fail("WebRTC connection failed.");
+                }
+            };
+
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            await waitForIceGathering(pc, 2500, ice.turnEnabled);
+            if (this.closed || this.failed) return;
+            const sdpOffer = pc.localDescription?.sdp;
+            if (!sdpOffer) {
+                throw new Error("Failed to gather local ICE offer.");
+            }
+
+            const { sdpAnswer } = await this.deps.negotiateWatch({
+                signalingUrl: this.deps.signalingCtx.signalingUrl,
+                groupKey: this.deps.signalingCtx.groupKey,
+                channelId: this.deps.signalingCtx.channelId,
+                viewerId: this.deps.viewerId,
+                streamId: this.deps.streamId,
+                sdpOffer,
+            });
+            if (this.closed) return;
+
+            await pc.setRemoteDescription({ type: "answer", sdp: sdpAnswer });
+        } catch (err) {
+            if (!this.closed) {
+                const msg = err instanceof Error ? err.message : String(err);
+                this.fail(msg);
+            }
+        }
+    }
+
+    private resetAssembly(): void {
+        this.currentSeq = -1;
+        this.currentFragCount = 0;
+        this.receivedCount = 0;
+        this.fragments = [];
+    }
+
+    private handleFragment(pkt: Uint8Array): void {
+        if (pkt.byteLength < DC_FRAG_HEADER_BYTES) return;
+        const dv = new DataView(pkt.buffer, pkt.byteOffset, DC_FRAG_HEADER_BYTES);
+        if (dv.getUint16(0, true) !== DC_FRAG_MAGIC) return;
+
+        const flags = dv.getUint8(2);
+        const seq = dv.getUint32(4, true);
+        const fragIdx = dv.getUint16(8, true);
+        const fragCount = dv.getUint16(10, true);
+        const timestampUs = Number(dv.getBigUint64(12, true));
+        const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
+
+        if (fragCount === 0 || fragCount > DC_MAX_FRAGS_PER_FRAME || fragIdx >= fragCount) {
+            this.needKeyframe = true;
+            this.resetAssembly();
+            return;
+        }
+
+        const payloadSlice = pkt.subarray(DC_FRAG_HEADER_BYTES);
+
+        if (seq !== this.currentSeq) {
+            if (this.currentSeq !== -1 && this.receivedCount < this.currentFragCount) {
+                this.totalDroppedFrames++;
+                this.needKeyframe = true;
+                this.resetAssembly();
+            }
+            if (!isKey && (this.needKeyframe || (this.lastDeliveredSeq !== -1 && seq !== ((this.lastDeliveredSeq + 1) >>> 0)))) {
+                if (!this.needKeyframe) {
+                    this.totalDroppedFrames++;
+                }
+                this.needKeyframe = true;
+                this.resetAssembly();
+                return;
+            }
+            this.currentSeq = seq;
+            this.currentFragCount = fragCount;
+            this.currentIsKey = isKey;
+            this.currentTimestampUs = timestampUs;
+            this.receivedCount = 0;
+            this.fragments = new Array<Uint8Array | null>(fragCount).fill(null);
+        } else if (fragCount !== this.currentFragCount) {
+            this.totalDroppedFrames++;
+            this.needKeyframe = true;
+            this.resetAssembly();
+            return;
+        }
+
+        if (this.fragments[fragIdx] === null) {
+            this.fragments[fragIdx] = payloadSlice;
+            this.receivedCount++;
+        }
+
+        if (this.receivedCount === this.currentFragCount) {
+            let totalLen = 0;
+            for (const f of this.fragments) {
+                if (!f) return;
+                totalLen += f.byteLength;
+            }
+            if (totalLen === 0 || totalLen > MAX_FRAME_BYTES) {
+                this.totalDroppedFrames++;
+                this.needKeyframe = true;
+                this.resetAssembly();
+                return;
+            }
+            const assembled = new Uint8Array(totalLen);
+            let off = 0;
+            for (const f of this.fragments) {
+                assembled.set(f!, off);
+                off += f!.byteLength;
+            }
+            const outKey = this.currentIsKey;
+            const outTs = this.currentTimestampUs;
+            this.lastDeliveredSeq = seq;
+            this.needKeyframe = false;
+            this.resetAssembly();
+
+            for (const fn of this.frameListeners) {
+                try {
+                    fn(assembled, outKey, outTs);
+                } catch {
+                    // ignore listener failures
+                }
+            }
+        }
+    }
+
+    private fail(reason: string): void {
+        if (this.closed || this.failed) return;
+        this.failed = true;
+        this.deps.cancelWatch(this.deps.streamId);
+        if (this.statsTimer) {
+            clearInterval(this.statsTimer);
+            this.statsTimer = null;
+        }
+        try {
+            this.dc?.close();
+        } catch {
+            // ignore
+        }
+        try {
+            this.pc?.close();
+        } catch {
+            // ignore
+        }
+        this.dc = null;
+        this.pc = null;
+        logger.warn("WebRTC viewer failed:", reason);
+        p2pTelemetry.emit(
+            {
+                event: "viewer_failed",
+                role: "viewer",
+                tier: this.meta.tier,
+                error: reason,
+                ok: false,
+            },
+            true
+        );
+        this.updateMeta({ state: "error", error: reason });
+        this.deps.onFatalClose?.(reason);
+    }
+
+    close(): void {
+        if (this.closed) return;
+        this.closed = true;
+        this.deps.cancelWatch(this.deps.streamId);
+        if (this.statsTimer) {
+            clearInterval(this.statsTimer);
+            this.statsTimer = null;
+        }
+        try {
+            this.dc?.close();
+        } catch {
+            // ignore
+        }
+        try {
+            this.pc?.close();
+        } catch {
+            // ignore
+        }
+        this.dc = null;
+        this.pc = null;
+        this.lastDeliveredSeq = -1;
+        this.resetAssembly();
+        this.frameListeners.clear();
+        this.metaListeners.clear();
+    }
+}

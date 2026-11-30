@@ -1,0 +1,324 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import type { NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { definePluginSettings } from "@api/Settings";
+import { Button } from "@components/Button";
+import { Flex } from "@components/Flex";
+import { Heading } from "@components/Heading";
+import { ScreenshareIcon } from "@components/Icons";
+import { Paragraph } from "@components/Paragraph";
+import definePlugin, { OptionType, type PluginNative } from "@utils/types";
+import type { User } from "@vencord/discord-types";
+import { Menu, React, showToast, TextInput, useState } from "@webpack/common";
+import {
+    applyAppStreamingSync,
+    generateRandomGroupKey,
+    getStreamForContextMenu,
+    hasManagedStreams,
+    hideOwnStreamPreview,
+    isP2PShareActive,
+    onNativeCloseStream,
+    onNativeFetchPreview,
+    onNativeStopStream,
+    onNativeWatchStream,
+    openOwnStreamPreview,
+    openShareMethodModal,
+    type P2PNativeApi,
+    renderP2PStage,
+    type ShareMode,
+    shouldRenderStage,
+    startNativeBridge,
+    stopNativeBridge,
+    stopWatchingRemoteStream,
+    watchRemoteStream,
+} from "./p2pStore";
+import type { StreamLatencyMode, StreamQualityPreset, VideoEncoderKind } from "./protocol";
+import style from "./styles.css?managed";
+
+function GroupKeySetting({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+    const [revealed, setRevealed] = useState(false);
+
+    return (
+        <div className="vc-p2p-form-group">
+            <Heading tag="h5">Shared Group Key (Optional)</Heading>
+            <Paragraph>
+                Leave blank for automatic zero-config sharing with anyone in the same voice channel. Set a custom
+                12+ character secret only if you want extra isolation from other plugin users in a public server.
+            </Paragraph>
+            <Flex gap="8px" alignItems="center">
+                <div style={{ flex: 1 }}>
+                    <TextInput
+                        type={revealed ? "text" : "password"}
+                        value={value}
+                        placeholder="Leave blank for automatic per-channel key..."
+                        onChange={onChange}
+                    />
+                </div>
+                <Button size="small" variant="secondary" onClick={() => setRevealed(r => !r)}>
+                    {revealed ? "Hide" : "Show"}
+                </Button>
+                <Button
+                    size="small"
+                    variant="primary"
+                    onClick={() => {
+                        const key = generateRandomGroupKey();
+                        onChange(key);
+                        void navigator.clipboard?.writeText(key).catch(() => {});
+                        showToast({
+                            text: "Generated 192-bit group key and copied to clipboard.",
+                            variant: "success",
+                            position: "bottom",
+                            duration: 3000,
+                        });
+                    }}
+                >
+                    Generate
+                </Button>
+            </Flex>
+        </div>
+    );
+}
+
+/**
+ * Default signaling server URL baked into the plugin.
+ * Replace with your deployed Cloudflare Worker URL (`https://vencord-p2p-signaling.<subdomain>.workers.dev`)
+ * so friends get a 100% zero-config experience out of the box.
+ */
+const DEFAULT_SIGNALING_URL = "https://vencord-p2p-signaling.darkbbr.workers.dev";
+
+const settings = definePluginSettings({
+    shareMode: {
+        type: OptionType.SELECT,
+        description: "What happens when you click the Share Screen button in the voice panel",
+        options: [
+            { label: "Ask every time (P2P H.265 vs Discord Stream)", value: "ask", default: true },
+            { label: "Always open P2P H.265 picker", value: "always_p2p" },
+            { label: "Normal Discord Share Screen (disable P2P modal)", value: "discord" },
+        ],
+    },
+    signalingUrl: {
+        type: OptionType.STRING,
+        description: "Signaling server URL (your Cloudflare Worker https://...workers.dev or local dev http://127.0.0.1:8787)",
+        default: DEFAULT_SIGNALING_URL,
+    },
+    groupKey: {
+        type: OptionType.STRING,
+        description: "Shared secret key for your friend group (managed via masked input below).",
+        default: "",
+        hidden: true,
+    },
+    groupKeyEditor: {
+        type: OptionType.COMPONENT,
+        component: () => (
+            <GroupKeySetting
+                value={settings.store.groupKey}
+                onChange={v => {
+                    settings.store.groupKey = v;
+                }}
+            />
+        ),
+    },
+    defaultFps: {
+        type: OptionType.SELECT,
+        description: "Default capture frame rate",
+        options: [
+            { label: "30 FPS", value: 30 },
+            { label: "60 FPS", value: 60, default: true },
+        ],
+    },
+    defaultQuality: {
+        type: OptionType.SELECT,
+        description: "Default VBR quality preset & max bitrate cap",
+        options: [
+            { label: "Balanced (12 Mbps)", value: "balanced" },
+            { label: "High Fidelity (20 Mbps)", value: "high", default: true },
+            { label: "Ultra / Fiber (35 Mbps)", value: "ultra" },
+        ],
+    },
+    defaultLatencyMode: {
+        type: OptionType.SELECT,
+        description: "Default latency vs visual fidelity priority",
+        options: [
+            { label: "Low Latency (~100 ms)", value: "low_latency", default: true },
+            { label: "Max Fidelity (Higher Quality)", value: "max_fidelity" },
+        ],
+    },
+    encoder: {
+        type: OptionType.SELECT,
+        description: "Preferred HEVC/H.265 hardware encoder",
+        options: [
+            { label: "Auto (Best Hardware HEVC)", value: "auto", default: true },
+            { label: "NVIDIA NVENC", value: "hevc_nvenc" },
+            { label: "AMD AMF", value: "hevc_amf" },
+            { label: "Intel QuickSync", value: "hevc_qsv" },
+            { label: "Software (libx265)", value: "libx265" },
+        ],
+    },
+    ffmpegPath: {
+        type: OptionType.STRING,
+        description: "Optional absolute local path to ffmpeg binary (leave blank to auto-detect or auto-download on first use)",
+        default: "",
+    },
+});
+
+function getNative(): P2PNativeApi | null {
+    if (IS_WEB || typeof VencordNative === "undefined" || !VencordNative?.pluginHelpers) return null;
+    return (VencordNative.pluginHelpers.P2PStream as PluginNative<typeof import("./native")>) ?? null;
+}
+
+const getPluginSettings = () => ({
+    shareMode: (settings.store.shareMode || "ask") as ShareMode,
+    signalingUrl: settings.store.signalingUrl,
+    groupKey: settings.store.groupKey,
+    defaultFps: Number(settings.store.defaultFps) || 60,
+    defaultQuality: (settings.store.defaultQuality || "high") as StreamQualityPreset,
+    defaultLatencyMode: (settings.store.defaultLatencyMode || "low_latency") as StreamLatencyMode,
+    encoder: (settings.store.encoder || "auto") as VideoEncoderKind,
+    ffmpegPath: settings.store.ffmpegPath,
+});
+
+const userContextPatch: NavContextMenuPatchCallback = (children, props: { user?: User }) => {
+    const user = props?.user;
+    if (!user) return;
+    const info = getStreamForContextMenu(user.id);
+    if (!info) return;
+
+    const label = info.isSelf
+        ? info.active
+            ? `Hide P2P Preview (${info.sourceName})`
+            : `Show P2P Preview (${info.sourceName})`
+        : info.active
+          ? `Stop Watching P2P Stream (${info.sourceName})`
+          : `Watch P2P Stream (${info.sourceName})`;
+
+    children.push(
+        <Menu.MenuSeparator />,
+        <Menu.MenuItem
+            id="vc-p2p-watch-or-preview"
+            label={label}
+            icon={ScreenshareIcon}
+            action={() => {
+                if (info.isSelf) {
+                    if (info.active) void hideOwnStreamPreview();
+                    else void openOwnStreamPreview();
+                } else if (info.active && info.streamId) {
+                    void stopWatchingRemoteStream(info.streamId);
+                } else if (info.stream) {
+                    void watchRemoteStream(info.stream);
+                }
+            }}
+        />
+    );
+};
+
+export default definePlugin({
+    name: "P2PStream",
+    description: "Zero-config IPv6 P2P H.265 screen sharing with Discord's native Share button, LIVE badges, hover previews, and multi-stream in-room stage.",
+    authors: [{ name: "P2PStream Contributors", id: 0n }],
+    settings,
+    managedStyle: style,
+
+    contextMenus: {
+        "user-context": userContextPatch,
+    },
+
+    // Minimal, high-stability patch surface (4 targets total):
+    patches: [
+        {
+            // 1. RTC Share Screen Button: keeps the button clickable even when Discord disables streaming,
+            //    shows our Choose Method modal first (preserving Discord's exact disabled reason).
+            find: '"ManageStreamsMenu"',
+            replacement: [
+                {
+                    match: /(\{channel:(\i),canGoLive:(\i),enableActivities:\i,disabled:(\i)\}=\i)(?=.{0,600}?"RTCConnection")/,
+                    replace: "$1,_vcP2p={ch:$2,can:$3,dis:$4}",
+                },
+                {
+                    match: /((\i)=null==(\i)\?(\i)\?(\i):(\i\.\i):\(\)=>\(0,\i\.\i\)\(\3\);let \i=null!=\3\|\|\i\.length>0,(\i)=(\i)\?\i\.intl\.string\([^)]+\):(\i)\?\i\.intl\.string\([^)]+\):\i\.intl\.string\([^)]+\))(?=.{0,700}?"ManageStreamsMenu")/,
+                    replace:
+                        "$1,_vcP2pGoLive=()=>$self.openShareMethodModal(_vcP2p.ch,!$9||_vcP2p.dis||$8||!_vcP2p.can,$7,()=>(_vcP2p.can?$5:$6)()),_vcP2pWrap=(null==$3&&($2=_vcP2pGoLive),0)",
+                },
+                {
+                    match: /handleGoLive:\i\?\i:\i\.\i,(?=onInteraction:\(0,\i\.\i\)\("ManageStreamsMenu")/,
+                    replace: "handleGoLive:_vcP2pGoLive,",
+                },
+                {
+                    match: /disabled:!(\i)\|\|(\i),className:(\i)\(\)\((\i\.\i),(\i\.\i),\{\[(\i\.\i)\]:null!=(\i),\[(\i\.\i)\]:!\1\|\|\2\}\)/,
+                    replace:
+                        "disabled:(!$self.isP2PShareActive())&&(!$1||$2),className:$3()($4,$5,{[$6]:null!=$7,[$8]:(!$self.isP2PShareActive())&&(!$1||$2)})",
+                },
+            ],
+        },
+        {
+            // 2. ApplicationStreamingStore: local-only P2P_STREAM_SYNC handler driving native red LIVE badges,
+            //    hover preview popouts, and `Screen 1` + Stop bar above Voice Connected (zero Gateway traffic).
+            find: 'static displayName="ApplicationStreamingStore"',
+            replacement: [
+                {
+                    match: /OVERLAY_INITIALIZE:function\(\i\)\{let\{applicationStreamState:\i\}=\i;(\i)=\i\.streamsByUserAndGuild,(\i)=new Map\(\i\.activeStreams\),(\i)=\i\.rtcStreams,(\i)=\i\.streamerActiveStreamMetadatas,/,
+                    replace: "P2P_STREAM_SYNC:function(e){return $self.applyAppStreamingSync(e,$1,$2,$3,$4)},$&",
+                },
+                {
+                    match: /\(0,(\i\.\i)\)\((\i\.Ay)\)/g,
+                    replace: "((0,$1)($2)||$self.hasManagedStreams())",
+                },
+            ],
+        },
+        {
+            // 3. StreamActions: routes native Watch Stream, Stop/Close Stream, and Hover Preview fetch for P2P streams.
+            //    Leaves `startStream` untouched so Discord's native Go Live flow runs cleanly when chosen.
+            find: '"STREAM_WATCH",streamKey:',
+            replacement: [
+                {
+                    match: /(function \i\((\i),\i\)\{)(?=if\(null!=\i\.default\.getRemoteSessionId\(\)\)return;.{0,450}?"STREAM_WATCH",streamKey:)/,
+                    replace: "$1if($self.onNativeWatchStream($2))return;",
+                },
+                {
+                    match: /(function \i\((\i)\)\{)(?=let \i=!\(arguments\.length>1\).{0,160}?"STREAM_STOP",streamKey:\2)/,
+                    replace: "$1if($self.onNativeStopStream($2))return;",
+                },
+                {
+                    match: /(function \i\((\i)\)\{)(?=let \i=!\(arguments\.length>1\).{0,120}?"STREAM_CLOSE",streamKey:\2)/,
+                    replace: "$1if($self.onNativeCloseStream($2))return;",
+                },
+                {
+                    match: /(async function\((\i),(\i),(\i)\)\{)(?=if\(!\i\.\i\.shouldFetchPreview\(\2,\3,\4\)\)return;.{0,220}?"STREAM_PREVIEW_FETCH_START")/,
+                    replace: "$1if($self.onNativeFetchPreview($2,$3,$4))return;",
+                },
+            ],
+        },
+        {
+            // 4. ChannelCall center stage (same stable mount used by Vencord's ShowHiddenChannels):
+            //    renders our side-by-side P2P stream grid directly inside the voice channel while keeping
+            //    all native top header and bottom voice controls untouched. Composes safely via ternary `? :`.
+            find: "#{intl::EMBEDDED_ACTIVITIES_DEVELOPER_ACTIVITY_SHELF_FETCH_ERROR}",
+            replacement: {
+                match: /renderContent\(\i\){.+?this\.renderVoiceChannelEffects.+?children:/,
+                replace: "$&$self.shouldRenderStage(this)?$self.renderP2PStage(this):",
+            },
+        },
+    ],
+
+    openShareMethodModal,
+    isP2PShareActive,
+    applyAppStreamingSync,
+    hasManagedStreams,
+    onNativeWatchStream,
+    onNativeStopStream,
+    onNativeCloseStream,
+    onNativeFetchPreview,
+    shouldRenderStage,
+    renderP2PStage,
+
+    start() {
+        startNativeBridge(getNative(), getPluginSettings);
+    },
+
+    stop() {
+        stopNativeBridge();
+    },
+});

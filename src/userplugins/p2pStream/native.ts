@@ -1,0 +1,321 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { app, desktopCapturer, type IpcMainInvokeEvent, screen } from "electron";
+import { P2PStreamEngine } from "./engine";
+import type {
+    ActiveStreamInfo,
+    CaptureSource,
+    EngineStatus,
+    HardwareCapabilitiesInfo,
+    IceServersResponse,
+    LocalPlayerEndpoint,
+    PendingWebRtcJoin,
+    PollStreamOptions,
+    StartStreamOptions,
+    TelemetryEvent,
+    WatchStreamOptions,
+    WebRtcWatchOptions,
+} from "./protocol";
+
+// Singleton engine inside Electron's main process.
+// IMPORTANT: Vencord's `ipcPlugins.ts` registers every named export in `native.ts` via `ipcMain.handle()`.
+// Only export IPC handler functions from this file!
+const engine = new P2PStreamEngine();
+const watchedSenders = new WeakSet<Electron.WebContents>();
+
+function attachSenderTeardown(sender: Electron.WebContents): void {
+    if (watchedSenders.has(sender)) return;
+    watchedSenders.add(sender);
+    const cleanup = () => {
+        engine.stopSync();
+    };
+    sender.on("did-start-navigation", (navEvent, _url, isInPlace, isMainFrame) => {
+        const mainFrame = typeof isMainFrame === "boolean"
+            ? isMainFrame
+            : (navEvent as unknown as { isMainFrame?: boolean })?.isMainFrame !== false;
+        const inPlace = typeof isInPlace === "boolean"
+            ? isInPlace
+            : Boolean((navEvent as unknown as { isInPlace?: boolean })?.isInPlace);
+        if (mainFrame && !inPlace) cleanup();
+    });
+    sender.once("destroyed", cleanup);
+}
+
+app.on("before-quit", () => {
+    engine.stopSync();
+});
+
+export function getStatus(_: IpcMainInvokeEvent): EngineStatus {
+    return engine.getStatus();
+}
+
+export async function getHardwareCapabilities(
+    _: IpcMainInvokeEvent,
+    customPath?: string
+): Promise<HardwareCapabilitiesInfo> {
+    return engine.getHardwareCapabilities(customPath);
+}
+
+/**
+ * Enumerates live screens and application windows with thumbnails via Electron's `desktopCapturer`.
+ */
+async function enumerateSources(
+    thumbWidth: number,
+    thumbHeight: number,
+    quality: number,
+    fetchWindowIcons: boolean
+): Promise<CaptureSource[]> {
+    const displays = screen.getAllDisplays();
+    const primaryDisplay = screen.getPrimaryDisplay();
+    const displayById = new Map(displays.map((d, index) => [String(d.id), { d, index }]));
+
+    let rawSources: Electron.DesktopCapturerSource[] = [];
+    try {
+        rawSources = await desktopCapturer.getSources({
+            types: ["screen", "window"],
+            thumbnailSize: { width: thumbWidth, height: thumbHeight },
+            fetchWindowIcons,
+        });
+    } catch {
+        return displays.map((d, index) => ({
+            id: `screen:${index}:0`,
+            kind: "screen",
+            name: `Screen ${index + 1} (${d.size.width}x${d.size.height})${d.id === primaryDisplay.id ? " — Primary" : ""}`,
+            displayIndex: index,
+            width: d.size.width,
+            height: d.size.height,
+            primary: d.id === primaryDisplay.id,
+            thumbnailDataUrl: null,
+            appIconDataUrl: null,
+        }));
+    }
+
+    const results: CaptureSource[] = [];
+    let fallbackScreenIdx = 0;
+
+    for (const src of rawSources) {
+        const isScreen = src.id.startsWith("screen:");
+        const thumbEmpty = !src.thumbnail || src.thumbnail.isEmpty();
+        const thumbnailDataUrl = thumbEmpty
+            ? null
+            : `data:image/jpeg;base64,${src.thumbnail.toJPEG(quality).toString("base64")}`;
+
+        if (isScreen) {
+            const matched = src.display_id ? displayById.get(String(src.display_id)) : undefined;
+            const displayIndex = matched?.index ?? fallbackScreenIdx;
+            fallbackScreenIdx++;
+
+            const disp = matched?.d ?? displays[displayIndex];
+            const resText = disp ? ` (${disp.size.width}x${disp.size.height})` : "";
+            const isPrimary = disp ? disp.id === primaryDisplay.id : displayIndex === 0;
+
+            results.push({
+                id: src.id,
+                kind: "screen",
+                name: `${src.name || `Screen ${displayIndex + 1}`}${resText}${isPrimary ? " — Primary" : ""}`,
+                displayIndex,
+                width: disp?.size.width,
+                height: disp?.size.height,
+                primary: isPrimary,
+                thumbnailDataUrl,
+                appIconDataUrl: null,
+            });
+            continue;
+        }
+
+        if (process.platform === "win32") {
+            const hwndMatch = /^window:(\d{1,20}):/.exec(src.id);
+            if (!hwndMatch || !src.name.trim() || thumbEmpty) continue;
+            const iconEmpty = !src.appIcon || src.appIcon.isEmpty();
+            results.push({
+                id: src.id,
+                kind: "window",
+                name: src.name.trim(),
+                windowHwnd: `0x${BigInt(hwndMatch[1]).toString(16)}`,
+                thumbnailDataUrl,
+                appIconDataUrl: iconEmpty ? null : src.appIcon.toDataURL(),
+            });
+        }
+    }
+
+    return results;
+}
+
+export async function getCaptureSources(_: IpcMainInvokeEvent): Promise<CaptureSource[]> {
+    return enumerateSources(320, 180, 75, true);
+}
+
+export async function pollActiveStream(
+    _: IpcMainInvokeEvent,
+    opts: PollStreamOptions
+): Promise<ActiveStreamInfo | null> {
+    return engine.pollActiveStream(opts);
+}
+
+export async function pollActiveStreams(
+    _: IpcMainInvokeEvent,
+    opts: PollStreamOptions
+): Promise<ActiveStreamInfo[]> {
+    return engine.pollActiveStreams(opts);
+}
+
+/**
+ * Resolves the source selected in Discord's native Go Live picker (`sourceId` or `sourceName`)
+ * into exact capture parameters (`displayIndex` or `windowHwnd`) plus a compact 240x135 JPEG hover preview.
+ */
+export async function startStreaming(
+    event: IpcMainInvokeEvent,
+    opts: StartStreamOptions
+): Promise<EngineStatus> {
+    attachSenderTeardown(event.sender);
+    const resolved: StartStreamOptions = { ...opts };
+
+    // Avoid redundant desktopCapturer scan when the picker already supplied exact monitorIndex or windowHwnd
+    const alreadyResolved =
+        (resolved.sourceKind === "screen" && typeof resolved.monitorIndex === "number") ||
+        (resolved.sourceKind === "window" && typeof resolved.windowHwnd === "string");
+
+    if (!alreadyResolved) {
+        const sources = await enumerateSources(240, 135, 65, false).catch(() => [] as CaptureSource[]);
+        let matched: CaptureSource | undefined;
+
+        if (opts.sourceId) {
+            matched = sources.find(s => s.id === opts.sourceId);
+            if (!matched && process.platform === "win32") {
+                const hwndMatch = /^window:(\d{1,20}):/.exec(opts.sourceId);
+                if (hwndMatch) {
+                    resolved.sourceKind = "window";
+                    resolved.windowHwnd = `0x${BigInt(hwndMatch[1]).toString(16)}`;
+                }
+            }
+            if (!matched) {
+                const screenMatch = /^screen:(\d{1,2}):/.exec(opts.sourceId);
+                if (screenMatch) {
+                    resolved.sourceKind = "screen";
+                    resolved.monitorIndex = Number(screenMatch[1]);
+                }
+            }
+        }
+
+        if (!matched && opts.sourceName) {
+            const needle = opts.sourceName.trim().toLowerCase();
+            matched =
+                sources.find(s => s.name.toLowerCase() === needle) ??
+                sources.find(s => s.kind === "window" && s.name.toLowerCase().includes(needle));
+        }
+
+        if (matched) {
+            resolved.sourceKind = matched.kind;
+            resolved.sourceName = opts.sourceName || matched.name;
+            if (matched.kind === "screen") {
+                resolved.monitorIndex = matched.displayIndex ?? 0;
+                resolved.windowHwnd = undefined;
+            } else {
+                resolved.windowHwnd = matched.windowHwnd;
+                resolved.monitorIndex = undefined;
+            }
+            if (!resolved.thumbnailDataUrl && matched.thumbnailDataUrl) {
+                resolved.thumbnailDataUrl = matched.thumbnailDataUrl;
+            }
+        }
+    }
+
+    return engine.startStreaming(resolved);
+}
+
+export function setStreamThumbnail(_: IpcMainInvokeEvent, thumbnailDataUrl: string): void {
+    engine.setStreamThumbnail(thumbnailDataUrl);
+}
+
+export async function startPreview(_: IpcMainInvokeEvent): Promise<LocalPlayerEndpoint> {
+    return engine.startLocalPreview();
+}
+
+export async function stopPreview(_: IpcMainInvokeEvent): Promise<EngineStatus> {
+    return engine.stopLocalPreview();
+}
+
+export async function watchStream(
+    event: IpcMainInvokeEvent,
+    opts: WatchStreamOptions
+): Promise<EngineStatus> {
+    attachSenderTeardown(event.sender);
+    return engine.watchStream(opts);
+}
+
+export async function stopStreaming(_: IpcMainInvokeEvent): Promise<EngineStatus> {
+    return engine.stopStreaming();
+}
+
+export async function stopWatching(_: IpcMainInvokeEvent, streamId: string): Promise<EngineStatus> {
+    return engine.stopWatching(streamId);
+}
+
+export async function stop(_: IpcMainInvokeEvent): Promise<EngineStatus> {
+    return engine.stop();
+}
+
+export async function hasIpv6Connectivity(_: IpcMainInvokeEvent): Promise<boolean> {
+    return engine.hasIpv6Connectivity();
+}
+
+export async function getIceServers(
+    _: IpcMainInvokeEvent,
+    opts: PollStreamOptions
+): Promise<IceServersResponse> {
+    if (!opts || typeof opts !== "object") {
+        return { iceServers: [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }], turnEnabled: false };
+    }
+    return engine.getIceServers(opts);
+}
+
+export async function sendTelemetry(
+    _: IpcMainInvokeEvent,
+    opts: PollStreamOptions,
+    events: TelemetryEvent[]
+): Promise<void> {
+    if (!opts || typeof opts !== "object" || !Array.isArray(events)) return;
+    return engine.sendTelemetry(opts, events);
+}
+
+export function drainPendingWebRtcJoins(_: IpcMainInvokeEvent): PendingWebRtcJoin[] {
+    return engine.drainPendingWebRtcJoins();
+}
+
+export async function submitWebRtcAnswer(
+    _: IpcMainInvokeEvent,
+    opts: { streamId: string; viewerId: string; joinNonce: string; sdpAnswer: string }
+): Promise<void> {
+    if (!opts || typeof opts !== "object") {
+        throw new Error("Invalid WebRTC answer parameters.");
+    }
+    return engine.submitWebRtcAnswer(opts);
+}
+
+export async function acquireWebRtcFrameBridge(_: IpcMainInvokeEvent): Promise<LocalPlayerEndpoint> {
+    return engine.acquireWebRtcFrameBridge();
+}
+
+export async function releaseWebRtcFrameBridge(_: IpcMainInvokeEvent): Promise<void> {
+    return engine.releaseWebRtcFrameBridge();
+}
+
+export async function negotiateWebRtcWatch(
+    event: IpcMainInvokeEvent,
+    opts: WebRtcWatchOptions
+): Promise<{ sdpAnswer: string }> {
+    if (!opts || typeof opts !== "object") {
+        throw new Error("Invalid WebRTC watch parameters.");
+    }
+    attachSenderTeardown(event.sender);
+    return engine.negotiateWebRtcWatch(opts);
+}
+
+export function cancelWebRtcWatch(_: IpcMainInvokeEvent, streamId: string): void {
+    if (typeof streamId !== "string") return;
+    engine.cancelWebRtcWatch(streamId);
+}

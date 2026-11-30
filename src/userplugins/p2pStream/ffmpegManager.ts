@@ -1,0 +1,368 @@
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { unzip } from "fflate";
+import type { ConcreteEncoderKind, VideoEncoderKind } from "./protocol";
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Immutable pinned FFmpeg Windows release (GyanD/codexffmpeg 9.1 essentials with libsrt + NVENC/AMF/QSV).
+ * Download fails closed if SHA-256 verification fails or redirects leave the allowlisted HTTPS hosts.
+ */
+const FFMPEG_WIN_DOWNLOAD = {
+    url: "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+    sha256: "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+    allowedHosts: new Set([
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ]),
+    maxBytes: 250 * 1024 * 1024,
+    maxRedirects: 5,
+    timeoutMs: 120_000,
+};
+
+const UNC_OR_DEVICE_RE = /^(\\\\|\/\/|\\\\[?.]\\)/;
+const WIN32_LOCAL_DRIVE_RE = /^[A-Za-z]:\\/;
+
+export interface FfmpegCapabilities {
+    binaryPath: string;
+    hasLibsrt: boolean;
+    hasGfxcapture: boolean;
+    availableEncoders: ConcreteEncoderKind[];
+    /** Encoders verified to actually initialize on this machine's real hardware/CPU. */
+    workingEncoders: ConcreteEncoderKind[];
+    /** Hardware encoders verified to accept zero-copy `d3d11` frames directly from `gfxcapture`. */
+    directD3d11Encoders: ConcreteEncoderKind[];
+}
+
+const probeCache = new Map<string, FfmpegCapabilities>();
+
+export function getManagedBinDir(): string {
+    const base =
+        process.platform === "win32"
+            ? process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming")
+            : process.env.XDG_DATA_HOME ?? path.join(os.homedir(), ".local", "share");
+    return path.join(base, "Vencord", "p2pStream", "bin");
+}
+
+export function getManagedFfmpegPath(): string {
+    const exe = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
+    return path.join(getManagedBinDir(), exe);
+}
+
+/**
+ * Validates a renderer-supplied custom FFmpeg path to prevent arbitrary binary execution
+ * or UNC/SMB NTLM hash leakage.
+ */
+export function validateCustomFfmpegPath(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 512) return null;
+    if (UNC_OR_DEVICE_RE.test(trimmed)) return null;
+    if (!path.isAbsolute(trimmed)) return null;
+
+    // Normalize BEFORE checking UNC/drive prefix so mixed-slash UNC (`\/evil\share`) cannot bypass
+    const normalized = path.normalize(trimmed);
+    if (UNC_OR_DEVICE_RE.test(normalized)) return null;
+    if (process.platform === "win32" && !WIN32_LOCAL_DRIVE_RE.test(normalized)) return null;
+
+    const expectedBase = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
+    if (path.basename(normalized).toLowerCase() !== expectedBase) return null;
+
+    try {
+        const stat = fs.statSync(normalized);
+        if (!stat.isFile()) return null;
+    } catch {
+        return null;
+    }
+    return normalized;
+}
+
+async function testEncoderWorks(binaryPath: string, encoder: ConcreteEncoderKind): Promise<boolean> {
+    if (encoder === "libx265") return true;
+    try {
+        await execFileAsync(
+            binaryPath,
+            [
+                "-hide_banner",
+                "-loglevel", "error",
+                "-f", "lavfi",
+                "-i", "color=c=black:s=256x256:r=30:d=0.05",
+                "-frames:v", "1",
+                "-pix_fmt", "yuv420p",
+                "-c:v", encoder,
+                "-f", "null",
+                "-",
+            ],
+            { timeout: 6000, windowsHide: true }
+        );
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function testDirectD3d11Works(binaryPath: string, encoder: ConcreteEncoderKind): Promise<boolean> {
+    if (process.platform !== "win32" || (encoder !== "hevc_nvenc" && encoder !== "hevc_amf")) {
+        return false;
+    }
+    try {
+        await execFileAsync(
+            binaryPath,
+            [
+                "-hide_banner",
+                "-loglevel", "error",
+                "-filter_complex", "gfxcapture=monitor_idx=0:max_framerate=30:width=-2:height=-2",
+                "-frames:v", "1",
+                "-c:v", encoder,
+                "-profile:v", "main",
+                "-f", "null",
+                "-",
+            ],
+            { timeout: 6000, windowsHide: true }
+        );
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | null> {
+    const cached = probeCache.get(binaryPath);
+    if (cached) return cached;
+
+    try {
+        const [{ stdout: verOut }, { stdout: encOut }, { stdout: fltOut }] = await Promise.all([
+            execFileAsync(binaryPath, ["-version"], { timeout: 5000, windowsHide: true }),
+            execFileAsync(binaryPath, ["-hide_banner", "-encoders"], { timeout: 5000, windowsHide: true }),
+            execFileAsync(binaryPath, ["-hide_banner", "-filters"], { timeout: 5000, windowsHide: true }),
+        ]);
+
+        const hasLibsrt = verOut.includes("--enable-libsrt");
+        const hasGfxcapture = /\bgfxcapture\b/.test(fltOut);
+        const candidates: ConcreteEncoderKind[] = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265"];
+        const availableEncoders = candidates.filter(enc => new RegExp(`\\b${enc}\\b`).test(encOut));
+
+        if (!hasLibsrt) {
+            return {
+                binaryPath,
+                hasLibsrt,
+                hasGfxcapture,
+                availableEncoders,
+                workingEncoders: [],
+                directD3d11Encoders: [],
+            };
+        }
+
+        // Probe real GPU availability in parallel so Auto never picks a missing GPU encoder (e.g. NVENC on an AMD PC)
+        const probeResults = await Promise.all(
+            availableEncoders.map(async enc => ({ enc, ok: await testEncoderWorks(binaryPath, enc) }))
+        );
+        const workingEncoders = probeResults.filter(r => r.ok).map(r => r.enc);
+
+        let directD3d11Encoders: ConcreteEncoderKind[] = [];
+        if (hasGfxcapture && process.platform === "win32") {
+            const d3dCandidates = workingEncoders.filter(e => e === "hevc_nvenc" || e === "hevc_amf");
+            const d3dResults = await Promise.all(
+                d3dCandidates.map(async enc => ({ enc, ok: await testDirectD3d11Works(binaryPath, enc) }))
+            );
+            directD3d11Encoders = d3dResults.filter(r => r.ok).map(r => r.enc);
+        }
+
+        const caps: FfmpegCapabilities = {
+            binaryPath,
+            hasLibsrt,
+            hasGfxcapture,
+            availableEncoders,
+            workingEncoders,
+            directD3d11Encoders,
+        };
+        probeCache.set(binaryPath, caps);
+        return caps;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Resolves a working `ffmpeg` binary in priority order:
+ * 1. Validated explicit user-configured path (accepted if it has `libsrt`)
+ * 2. Managed plugin bin directory (`%APPDATA%/Vencord/p2pStream/bin/ffmpeg.exe`)
+ * 3. System PATH (`ffmpeg`) — on Windows, requires `gfxcapture` (FFmpeg 8.1+) so older system installs
+ *    don't shadow the plugin's own auto-downloaded FFmpeg 9.1 binary.
+ */
+export async function resolveFfmpeg(customPath?: string): Promise<FfmpegCapabilities | null> {
+    if (customPath && customPath.trim()) {
+        const safePath = validateCustomFfmpegPath(customPath);
+        if (!safePath) {
+            throw new Error(
+                `Invalid custom FFmpeg path: must be an absolute local path to ${process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg"}.`
+            );
+        }
+        const caps = await probeBinary(safePath);
+        if (caps?.hasLibsrt) return caps;
+    }
+
+    const requireGfx = process.platform === "win32";
+    const managed = getManagedFfmpegPath();
+    if (fs.existsSync(managed)) {
+        const caps = await probeBinary(managed);
+        if (caps?.hasLibsrt && (!requireGfx || caps.hasGfxcapture)) return caps;
+    }
+
+    const sysCaps = await probeBinary("ffmpeg");
+    if (sysCaps?.hasLibsrt && (!requireGfx || sysCaps.hasGfxcapture)) return sysCaps;
+
+    return null;
+}
+
+/** Picks the best verified working hardware HEVC encoder available (falling back to libx265). */
+export function selectBestEncoder(
+    caps: FfmpegCapabilities,
+    requested: VideoEncoderKind
+): ConcreteEncoderKind {
+    const pool = caps.workingEncoders.length > 0 ? caps.workingEncoders : caps.availableEncoders;
+    if (requested !== "auto" && pool.includes(requested)) {
+        return requested;
+    }
+    const order: ConcreteEncoderKind[] = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265"];
+    for (const enc of order) {
+        if (pool.includes(enc)) return enc;
+    }
+    return "libx265";
+}
+
+async function fetchAllowlistedHttps(initialUrl: string, signal: AbortSignal): Promise<Response> {
+    let current = initialUrl;
+    for (let hop = 0; hop <= FFMPEG_WIN_DOWNLOAD.maxRedirects; hop++) {
+        const parsed = new URL(current);
+        if (parsed.protocol !== "https:" || !FFMPEG_WIN_DOWNLOAD.allowedHosts.has(parsed.hostname)) {
+            throw new Error(`Refusing FFmpeg download from untrusted origin: ${parsed.origin}`);
+        }
+        const res = await fetch(parsed.toString(), { redirect: "manual", signal });
+        if (res.status >= 300 && res.status < 400) {
+            const loc = res.headers.get("location");
+            if (!loc) throw new Error(`Redirect response missing Location header (HTTP ${res.status}).`);
+            current = new URL(loc, parsed).toString();
+            continue;
+        }
+        return res;
+    }
+    throw new Error("Too many redirects while downloading FFmpeg.");
+}
+
+/**
+ * Auto-downloads FFmpeg into the managed plugin bin folder on Windows (zero manual setup for friends).
+ * Security guarantees:
+ * - Fail-closed mandatory pinned SHA-256 verification.
+ * - Strict HTTPS-only allowlisted redirect hops, hard 250 MiB cap, and 120s timeout.
+ * - Pure-JS `fflate` ZIP extraction of ONLY `<dir>/bin/ffmpeg.exe` (no `tar` subprocess, no Zip-Slip, no symlinks).
+ * - Probes extracted temp binary BEFORE atomically renaming into place.
+ */
+export async function downloadManagedFfmpeg(
+    onProgress?: (percent: number) => void
+): Promise<FfmpegCapabilities> {
+    if (process.platform !== "win32") {
+        throw new Error(
+            "Automatic FFmpeg download is supported on Windows only. Please install ffmpeg with libsrt via your package manager."
+        );
+    }
+    if (!/^[a-f0-9]{64}$/i.test(FFMPEG_WIN_DOWNLOAD.sha256)) {
+        throw new Error("Pinned FFmpeg SHA-256 digest is missing or invalid.");
+    }
+
+    const binDir = getManagedBinDir();
+    await fsp.mkdir(binDir, { recursive: true });
+    const tmpExe = path.join(binDir, `ffmpeg-tmp-${crypto.randomBytes(8).toString("hex")}.exe`);
+
+    try {
+        const res = await fetchAllowlistedHttps(
+            FFMPEG_WIN_DOWNLOAD.url,
+            AbortSignal.timeout(FFMPEG_WIN_DOWNLOAD.timeoutMs)
+        );
+        if (!res.ok || !res.body) {
+            throw new Error(`Failed to download FFmpeg (HTTP ${res.status}).`);
+        }
+
+        const declaredLen = Number(res.headers.get("content-length") ?? "0");
+        if (declaredLen > FFMPEG_WIN_DOWNLOAD.maxBytes) {
+            throw new Error("FFmpeg download exceeds maximum allowed size.");
+        }
+
+        const hash = crypto.createHash("sha256");
+        const chunks: Uint8Array[] = [];
+        let received = 0;
+
+        for await (const chunk of res.body) {
+            const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+            received += u8.byteLength;
+            if (received > FFMPEG_WIN_DOWNLOAD.maxBytes) {
+                throw new Error("FFmpeg download exceeded maximum allowed size.");
+            }
+            hash.update(u8);
+            chunks.push(u8);
+            if (declaredLen > 0 && onProgress) {
+                onProgress(Math.min(95, Math.round((received / declaredLen) * 95)));
+            }
+        }
+
+        const digest = hash.digest("hex").toLowerCase();
+        if (digest !== FFMPEG_WIN_DOWNLOAD.sha256.toLowerCase()) {
+            throw new Error(`FFmpeg SHA-256 verification failed (got ${digest}).`);
+        }
+
+        const zipBytes = new Uint8Array(received);
+        let offset = 0;
+        for (const c of chunks) {
+            zipBytes.set(c, offset);
+            offset += c.byteLength;
+        }
+        chunks.length = 0;
+
+        const extracted = await new Promise<Record<string, Uint8Array>>((resolve, reject) => {
+            unzip(
+                zipBytes,
+                {
+                    filter(file) {
+                        return (
+                            !file.name.includes("..") &&
+                            !file.name.startsWith("/") &&
+                            /^[A-Za-z0-9._-]+\/bin\/ffmpeg\.exe$/i.test(file.name)
+                        );
+                    },
+                },
+                (err, data) => (err ? reject(err) : resolve(data))
+            );
+        });
+
+        const entryNames = Object.keys(extracted);
+        if (entryNames.length !== 1) {
+            throw new Error("Downloaded archive did not contain the expected bin/ffmpeg.exe entry.");
+        }
+
+        await fsp.writeFile(tmpExe, extracted[entryNames[0]]);
+        onProgress?.(98);
+
+        // Verify the extracted binary BEFORE moving into final path
+        const probed = await probeBinary(tmpExe);
+        if (!probed || !probed.hasLibsrt) {
+            throw new Error("Downloaded FFmpeg binary failed verification or lacks libsrt.");
+        }
+
+        const targetPath = getManagedFfmpegPath();
+        await fsp.rename(tmpExe, targetPath);
+        probeCache.delete(tmpExe);
+        const finalCaps: FfmpegCapabilities = { ...probed, binaryPath: targetPath };
+        probeCache.set(targetPath, finalCaps);
+        onProgress?.(100);
+
+        return finalCaps;
+    } finally {
+        await fsp.rm(tmpExe, { force: true }).catch(() => {});
+    }
+}

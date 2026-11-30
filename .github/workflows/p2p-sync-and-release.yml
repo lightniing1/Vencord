@@ -1,0 +1,119 @@
+name: P2PStream Sync & Release
+
+on:
+    push:
+        branches:
+            - main
+    schedule:
+        - cron: "0 */6 * * *"
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+concurrency:
+    group: p2p-sync-and-release
+    cancel-in-progress: false
+
+env:
+    FORCE_COLOR: true
+
+jobs:
+    sync-and-release:
+        if: github.repository == 'lightniing1/Vencord'
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout fork
+              uses: actions/checkout@v4
+              with:
+                  fetch-depth: 0
+                  token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+
+            - name: Sync upstream Vendicated/Vencord
+              id: sync
+              env:
+                  HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' }}
+              run: |
+                  set -euo pipefail
+                  echo "synced=false" >> "$GITHUB_OUTPUT"
+                  if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+                      git remote add upstream https://github.com/Vendicated/Vencord.git 2>/dev/null || git remote set-url upstream https://github.com/Vendicated/Vencord.git
+                      git fetch upstream main
+                      BEHIND=$(git rev-list --count HEAD..upstream/main)
+                      echo "Commits behind upstream/main: $BEHIND"
+                      if [ "$BEHIND" -gt 0 ]; then
+                          git config user.name "github-actions[bot]"
+                          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                          git merge --no-edit upstream/main
+                          echo "synced=true" >> "$GITHUB_OUTPUT"
+                          if [ "$HAS_SYNC_PAT" != "true" ] && git diff --name-only origin/main..HEAD | grep -q '^\.github/workflows/'; then
+                              echo "::warning::Upstream updated .github/workflows/ files, which default GITHUB_TOKEN cannot push. Run 'git pull upstream main && git push' locally once or add a SYNC_PAT secret with repo+workflow scopes."
+                          fi
+                      fi
+                  fi
+
+            - name: Setup pnpm
+              uses: pnpm/action-setup@v4
+
+            - name: Use Node.js
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+                  cache: "pnpm"
+
+            - name: Install dependencies
+              run: pnpm install --frozen-lockfile
+
+            - name: Typecheck
+              run: pnpm test:ts
+
+            - name: Lint & Format Check
+              run: |
+                  pnpm lint
+                  pnpm fmt:check
+
+            - name: Build web standalone
+              run: pnpm buildWebStandalone
+
+            - name: Build desktop standalone
+              run: pnpm buildStandalone
+
+            - name: Generate plugin list
+              run: pnpm generatePluginJson dist/plugins.json dist/plugin-readmes.json
+
+            - name: Clean up obsolete build outputs
+              run: rm -rf dist/*-unpacked dist/vendor dist/Vencord.user.css dist/vencordDesktopRenderer.css dist/vencordDesktopRenderer.css.map
+
+            - name: Push synced main branch
+              if: steps.sync.outputs.synced == 'true'
+              run: git push origin HEAD:main
+
+            - name: Publish devbuild release
+              env:
+                  GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+              run: |
+                  set -euo pipefail
+                  RELEASE_TAG=$(git rev-parse --short HEAD)
+                  EXPECTED_TITLE="DevBuild $RELEASE_TAG"
+                  CURRENT_TITLE=$(gh release view devbuild --json name -q .name 2>/dev/null || echo "")
+
+                  if [ "${{ github.event_name }}" != "schedule" ] || [ "${{ steps.sync.outputs.synced }}" = "true" ] || [ "$CURRENT_TITLE" != "$EXPECTED_TITLE" ]; then
+                      git config user.name "github-actions[bot]"
+                      git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                      git tag -f devbuild HEAD
+                      git push -f origin refs/tags/devbuild
+
+                      if gh release view devbuild >/dev/null 2>&1; then
+                          gh release upload devbuild --clobber dist/*
+                          gh release edit devbuild --title "$EXPECTED_TITLE" --target main --latest
+                      else
+                          gh release create devbuild dist/* \
+                              --title "$EXPECTED_TITLE" \
+                              --target main \
+                              --latest \
+                              --notes "Automated standalone Vencord + P2PStream build synced with upstream Vendicated/Vencord."
+                      fi
+                  else
+                      echo "Release devbuild is already at $EXPECTED_TITLE; skipping upload."
+                  fi

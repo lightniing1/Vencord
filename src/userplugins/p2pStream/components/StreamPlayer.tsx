@@ -1,0 +1,746 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { Button } from "@components/Button";
+import ErrorBoundary from "@components/ErrorBoundary";
+import { ScreenshareIcon } from "@components/Icons";
+import { Text } from "@components/Text";
+import { Logger } from "@utils/Logger";
+import { React, useEffect, useRef, useState } from "@webpack/common";
+import {
+    DEFAULT_HEVC_CODEC,
+    FRAME_FLAG_KEYFRAME,
+    FRAME_HEADER_BYTES,
+    isValidHevcCodec,
+    MAX_FRAME_BYTES,
+    type ActiveStreamInfo,
+    type StreamMeta,
+    type TransportTier,
+} from "../protocol";
+import { p2pTelemetry } from "../telemetry";
+import type { WebRtcMetaSnapshot, WebRtcStreamViewer } from "../webrtcTransport";
+
+const logger = new Logger("P2PStream:Stage");
+
+export interface StageTileDescriptor {
+    id: string;
+    streamKey: string;
+    playerUrl?: string;
+    playerToken?: string;
+    webrtcViewer?: WebRtcStreamViewer;
+    tier: TransportTier;
+    meta: StreamMeta;
+    isPreview: boolean;
+    onFirstFrameTimeout?: () => void;
+}
+
+export interface P2PStageSnapshot {
+    tiles: StageTileDescriptor[];
+    unwatchedRemotes: ActiveStreamInfo[];
+}
+
+export interface P2PStageGridProps {
+    channelId: string;
+    getSnapshot: (channelId: string) => P2PStageSnapshot;
+    subscribe: (listener: () => void) => () => void;
+    onCloseTile: (tile: StageTileDescriptor) => void;
+    onWatchRemote: (stream: ActiveStreamInfo) => Promise<void>;
+    onThumbnail: (tile: StageTileDescriptor, jpegDataUrl: string) => void;
+}
+
+const MAX_DECODER_RECOVERIES = 5;
+const HEALTHY_FRAMES_TO_RESET_RECOVERIES = 30;
+const DECODE_QUEUE_DROP_THRESHOLD = 12;
+const TIER1_FIRST_FRAME_TIMEOUT_MS = 6_000;
+const HEALTH_TELEMETRY_INTERVAL_MS = 60_000;
+const THUMB_INTERVAL_MS = 8_000;
+const THUMB_W = 240;
+const THUMB_H = 135;
+
+/** Growable byte buffer avoiding O(N^2) copy per read chunk. */
+class ByteAccumulator {
+    private buf: Uint8Array = new Uint8Array(0);
+    private start = 0;
+    private end = 0;
+
+    get length(): number {
+        return this.end - this.start;
+    }
+
+    append(chunk: Uint8Array): void {
+        const needed = this.length + chunk.byteLength;
+        if (this.buf.byteLength - this.end >= chunk.byteLength) {
+            this.buf.set(chunk, this.end);
+            this.end += chunk.byteLength;
+            return;
+        }
+        if (this.start > 0 && this.buf.byteLength >= needed) {
+            this.buf.copyWithin(0, this.start, this.end);
+            this.end -= this.start;
+            this.start = 0;
+            this.buf.set(chunk, this.end);
+            this.end += chunk.byteLength;
+            return;
+        }
+        let nextCap = Math.max(65536, this.buf.byteLength * 2);
+        while (nextCap < needed) nextCap *= 2;
+        const next = new Uint8Array(nextCap);
+        if (this.length > 0) {
+            next.set(this.buf.subarray(this.start, this.end), 0);
+        }
+        next.set(chunk, this.length);
+        this.end = needed;
+        this.start = 0;
+        this.buf = next;
+    }
+
+    peekHeaderView(): DataView {
+        return new DataView(this.buf.buffer, this.buf.byteOffset + this.start, FRAME_HEADER_BYTES);
+    }
+
+    subarray(offset: number, length: number): Uint8Array {
+        return this.buf.subarray(this.start + offset, this.start + offset + length);
+    }
+
+    consume(bytes: number): void {
+        this.start += bytes;
+        if (this.start >= this.end) {
+            this.start = 0;
+            this.end = 0;
+        }
+    }
+}
+
+function formatTierLabel(tier: TransportTier, rttMs: number | null, state?: string): string {
+    const base =
+        tier === "preview"
+            ? "PREVIEW"
+            : tier === "tier1_ipv6_srt"
+              ? "IPv6 SRT"
+              : tier === "tier3_ice_turn"
+                ? "TURN"
+                : state === "connecting"
+                  ? "WebRTC"
+                  : "IPv4 P2P";
+    return rttMs !== null && tier !== "preview" ? `${base} · ${rttMs}ms` : base;
+}
+
+function tierClassName(tier: TransportTier): string {
+    if (tier === "tier1_ipv6_srt") return "vc-p2p-tier-pill vc-p2p-tier-srt";
+    if (tier === "tier3_ice_turn") return "vc-p2p-tier-pill vc-p2p-tier-turn";
+    if (tier === "tier2_ice_p2p") return "vc-p2p-tier-pill vc-p2p-tier-p2p";
+    return "vc-p2p-tier-pill";
+}
+
+interface StreamTileProps {
+    tile: StageTileDescriptor;
+    focused: boolean;
+    canToggleFocus: boolean;
+    onToggleFocus: () => void;
+    onClose: () => void;
+    onThumbnail: (jpegDataUrl: string) => void;
+}
+
+function StreamTile({
+    tile,
+    focused,
+    canToggleFocus,
+    onToggleFocus,
+    onClose,
+    onThumbnail,
+}: StreamTileProps) {
+    const tileRef = useRef<HTMLDivElement | null>(null);
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const onThumbRef = useRef(onThumbnail);
+    onThumbRef.current = onThumbnail;
+    const onTimeoutRef = useRef(tile.onFirstFrameTimeout);
+    onTimeoutRef.current = tile.onFirstFrameTimeout;
+
+    const [heightP, setHeightP] = useState<number>(0);
+    const [fps, setFps] = useState<number>(0);
+    const [connected, setConnected] = useState<boolean>(false);
+    const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+    const [error, setError] = useState<string | null>(null);
+    const [rtcMeta, setRtcMeta] = useState<WebRtcMetaSnapshot | null>(() => tile.webrtcViewer?.snapshotMeta ?? null);
+
+    useEffect(() => {
+        const onFsChange = () => {
+            setIsFullscreen(Boolean(tileRef.current && document.fullscreenElement === tileRef.current));
+        };
+        document.addEventListener("fullscreenchange", onFsChange);
+        return () => document.removeEventListener("fullscreenchange", onFsChange);
+    }, []);
+
+    useEffect(() => {
+        if (!tile.webrtcViewer) {
+            setRtcMeta(null);
+            return;
+        }
+        return tile.webrtcViewer.subscribeMeta(info => {
+            setRtcMeta(info);
+            if (info.state === "error" && info.error) {
+                setError(info.error);
+            }
+        });
+    }, [tile.webrtcViewer]);
+
+    useEffect(() => {
+        const preError =
+            tile.webrtcViewer?.snapshotMeta.state === "error"
+                ? (tile.webrtcViewer.snapshotMeta.error ?? null)
+                : null;
+        setError(preError);
+        setConnected(false);
+        setHeightP(0);
+        setFps(0);
+
+        if (typeof VideoDecoder === "undefined") {
+            const msg = "WebCodecs VideoDecoder is unavailable in this Discord build.";
+            logger.error(msg);
+            setError(msg);
+            return;
+        }
+
+        const codec = isValidHevcCodec(tile.meta.codec) ? tile.meta.codec : DEFAULT_HEVC_CODEC;
+        const abort = new AbortController();
+        let closed = false;
+        let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+        let unsubscribeRtcFrames: (() => void) | null = null;
+        let framesThisSec = 0;
+        let lastFpsTick = 0;
+        let lastFrameAt = 0;
+        let lastFpsVal = 0;
+        let lastH = 0;
+        let lastDimsStr = "";
+        let cachedCtx: CanvasRenderingContext2D | null = null;
+        let recoveries = 0;
+        let totalRecoveries = 0;
+        let healthyFramesSinceRecovery = 0;
+        let seenKeyframe = false;
+        let loggedFirstFrame = false;
+        let triggeredFallback = false;
+        let lastThumbAt = 0;
+        let decoder: VideoDecoder | null = null;
+        let firstFrameTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+        let stallTimer: ReturnType<typeof setInterval> | null = null;
+        let healthTimer: ReturnType<typeof setInterval> | null = null;
+
+        const thumbCanvas = document.createElement("canvas");
+        thumbCanvas.width = THUMB_W;
+        thumbCanvas.height = THUMB_H;
+        const thumbCtx = thumbCanvas.getContext("2d");
+
+        const clearTimers = () => {
+            if (firstFrameTimeoutTimer) {
+                clearTimeout(firstFrameTimeoutTimer);
+                firstFrameTimeoutTimer = null;
+            }
+            if (stallTimer) {
+                clearInterval(stallTimer);
+                stallTimer = null;
+            }
+            if (healthTimer) {
+                clearInterval(healthTimer);
+                healthTimer = null;
+            }
+        };
+
+        const failFatal = (msg: string) => {
+            if (closed) return;
+            closed = true;
+            clearTimers();
+            setError(msg);
+            abort.abort();
+            void reader?.cancel().catch(() => {});
+            unsubscribeRtcFrames?.();
+            unsubscribeRtcFrames = null;
+            try {
+                if (decoder && decoder.state !== "closed") decoder.close();
+            } catch {
+                // ignore
+            }
+            decoder = null;
+            thumbCanvas.width = 0;
+            thumbCanvas.height = 0;
+        };
+
+        const triggerEarlySrtFallback = () => {
+            if (
+                triggeredFallback ||
+                closed ||
+                loggedFirstFrame ||
+                tile.isPreview ||
+                tile.tier !== "tier1_ipv6_srt" ||
+                !onTimeoutRef.current
+            ) {
+                return false;
+            }
+            triggeredFallback = true;
+            clearTimers();
+            logger.warn("Tier 1 IPv6 SRT ended before first frame — switching to WebRTC DataChannel.");
+            onTimeoutRef.current();
+            return true;
+        };
+
+        // For Tier 1 IPv6 SRT, automatically trigger silent fallback to WebRTC DC if no frame arrives in 6s
+        if (!tile.isPreview && tile.tier === "tier1_ipv6_srt" && onTimeoutRef.current) {
+            firstFrameTimeoutTimer = setTimeout(() => {
+                if (!closed && !loggedFirstFrame && !triggeredFallback) {
+                    triggeredFallback = true;
+                    logger.warn("Tier 1 IPv6 SRT produced no frames within 6s — switching to WebRTC DataChannel.");
+                    onTimeoutRef.current?.();
+                }
+            }, TIER1_FIRST_FRAME_TIMEOUT_MS);
+        }
+
+        const createDecoder = (): VideoDecoder | null => {
+            try {
+                const dec = new VideoDecoder({
+                    output(frame) {
+                        try {
+                            if (closed || decoder !== dec) return;
+                            const canvas = canvasRef.current;
+                            if (canvas) {
+                                if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+                                    canvas.width = frame.displayWidth;
+                                    canvas.height = frame.displayHeight;
+                                    cachedCtx = canvas.getContext("2d");
+                                }
+                                cachedCtx ??= canvas.getContext("2d");
+                                cachedCtx?.drawImage(frame, 0, 0);
+
+                                if (frame.displayHeight !== lastH) {
+                                    lastH = frame.displayHeight;
+                                    lastDimsStr = `${frame.displayWidth}x${frame.displayHeight}`;
+                                    setHeightP(frame.displayHeight);
+                                }
+                                if (!loggedFirstFrame) {
+                                    loggedFirstFrame = true;
+                                    if (firstFrameTimeoutTimer) {
+                                        clearTimeout(firstFrameTimeoutTimer);
+                                        firstFrameTimeoutTimer = null;
+                                    }
+                                    lastFpsTick = performance.now();
+                                    setConnected(true);
+                                    logger.info(`First H.265 frame rendered (${frame.displayWidth}x${frame.displayHeight})`);
+                                }
+
+                                const nowMs = Date.now();
+                                if (thumbCtx && nowMs - lastThumbAt >= THUMB_INTERVAL_MS) {
+                                    lastThumbAt = nowMs;
+                                    thumbCtx.drawImage(canvas, 0, 0, THUMB_W, THUMB_H);
+                                    try {
+                                        const dataUrl = thumbCanvas.toDataURL("image/jpeg", 0.65);
+                                        if (dataUrl.startsWith("data:image/jpeg;base64,")) {
+                                            onThumbRef.current(dataUrl);
+                                        }
+                                    } catch {
+                                        // ignore
+                                    }
+                                }
+                            }
+
+                            healthyFramesSinceRecovery++;
+                            if (recoveries > 0 && healthyFramesSinceRecovery >= HEALTHY_FRAMES_TO_RESET_RECOVERIES) {
+                                recoveries = 0;
+                            }
+
+                            const now = performance.now();
+                            lastFrameAt = now;
+                            framesThisSec++;
+                            if (lastFpsTick === 0) lastFpsTick = now;
+                            const elapsed = now - lastFpsTick;
+                            if (elapsed >= 1000) {
+                                const measured = Math.round((framesThisSec * 1000) / elapsed);
+                                const cap = Math.max(tile.meta.fps || 60, 60) + 5;
+                                lastFpsVal = Math.min(measured, cap);
+                                setFps(lastFpsVal);
+                                framesThisSec = 0;
+                                lastFpsTick = now;
+                            }
+                        } finally {
+                            frame.close();
+                        }
+                    },
+                    error(err) {
+                        if (closed || decoder !== dec) return;
+                        logger.warn("VideoDecoder error:", err);
+                        try {
+                            if (dec.state !== "closed") dec.close();
+                        } catch {
+                            // ignore
+                        }
+                        seenKeyframe = false;
+                        healthyFramesSinceRecovery = 0;
+                        if (recoveries < MAX_DECODER_RECOVERIES) {
+                            recoveries++;
+                            totalRecoveries++;
+                            decoder = createDecoder();
+                        } else {
+                            failFatal(`Decoder error: ${err.message}`);
+                        }
+                    },
+                });
+                dec.configure({
+                    codec,
+                    hardwareAcceleration: "prefer-hardware",
+                    optimizeForLatency: true,
+                });
+                return dec;
+            } catch (err) {
+                const msg = `Failed to configure HEVC decoder: ${err instanceof Error ? err.message : String(err)}`;
+                logger.error(msg, err);
+                failFatal(msg);
+                return null;
+            }
+        };
+
+        decoder = createDecoder();
+        if (!decoder) {
+            if (firstFrameTimeoutTimer) clearTimeout(firstFrameTimeoutTimer);
+            return;
+        }
+
+        const feedEncodedFrame = (payload: Uint8Array, isKey: boolean, timestampUs: number) => {
+            if (closed) return;
+            if (!seenKeyframe) {
+                if (!isKey) return;
+                seenKeyframe = true;
+            }
+            if (!decoder || decoder.state !== "configured") {
+                seenKeyframe = false;
+                return;
+            }
+            if (!isKey && decoder.decodeQueueSize > DECODE_QUEUE_DROP_THRESHOLD) {
+                seenKeyframe = false;
+                return;
+            }
+            try {
+                decoder.decode(
+                    new EncodedVideoChunk({
+                        type: isKey ? "key" : "delta",
+                        timestamp: timestampUs,
+                        data: payload,
+                    })
+                );
+            } catch (decErr) {
+                logger.warn("Synchronous VideoDecoder.decode error:", decErr);
+                seenKeyframe = false;
+                healthyFramesSinceRecovery = 0;
+                try {
+                    decoder.close();
+                } catch {
+                    // ignore
+                }
+                if (recoveries < MAX_DECODER_RECOVERIES) {
+                    recoveries++;
+                    totalRecoveries++;
+                    decoder = createDecoder();
+                } else {
+                    failFatal(`Decoder error: ${decErr instanceof Error ? decErr.message : String(decErr)}`);
+                }
+            }
+        };
+
+        stallTimer = setInterval(() => {
+            if (closed || lastFrameAt === 0) return;
+            if (performance.now() - lastFrameAt > 2000) {
+                lastFpsVal = 0;
+                setFps(0);
+            }
+        }, 1500);
+
+        healthTimer = setInterval(() => {
+            if (closed || !loggedFirstFrame) return;
+            const liveMeta = tile.webrtcViewer?.snapshotMeta;
+            p2pTelemetry.emit({
+                event: "stream_health",
+                role: tile.isPreview ? "streamer" : "viewer",
+                tier: liveMeta?.tier ?? tile.tier,
+                resolution: lastDimsStr || undefined,
+                fps: lastFpsVal,
+                rttMs: liveMeta?.rttMs ?? undefined,
+                droppedFrames: tile.webrtcViewer?.droppedFramesCount,
+                decoderRecoveries: totalRecoveries,
+            });
+        }, HEALTH_TELEMETRY_INTERVAL_MS);
+
+        if (tile.webrtcViewer) {
+            unsubscribeRtcFrames = tile.webrtcViewer.subscribeFrames(feedEncodedFrame);
+        } else if (tile.playerUrl && tile.playerToken) {
+            const url = tile.playerUrl;
+            const token = tile.playerToken;
+            (async () => {
+                try {
+                    const res = await fetch(url, {
+                        headers: { "x-stream-token": token },
+                        signal: abort.signal,
+                    });
+                    if (!res.ok || !res.body) {
+                        throw new Error(`Local stream bridge returned HTTP ${res.status}`);
+                    }
+
+                    reader = res.body.getReader();
+                    const pending = new ByteAccumulator();
+
+                    while (!closed) {
+                        const { done, value } = await reader.read();
+                        if (done) {
+                            if (!closed && !abort.signal.aborted) {
+                                if (!triggerEarlySrtFallback()) {
+                                    failFatal("Stream disconnected.");
+                                }
+                            }
+                            break;
+                        }
+                        if (!value || value.byteLength === 0) continue;
+
+                        pending.append(value);
+
+                        while (!closed && pending.length >= FRAME_HEADER_BYTES) {
+                            const view = pending.peekHeaderView();
+                            const flags = view.getUint8(0);
+                            const timestampUs = Number(view.getBigUint64(1, true));
+                            const payloadLen = view.getUint32(9, true);
+
+                            if (payloadLen === 0 || payloadLen > MAX_FRAME_BYTES) {
+                                throw new Error("Stream framing desynchronized (invalid frame length).");
+                            }
+                            if (pending.length < FRAME_HEADER_BYTES + payloadLen) break;
+
+                            const payload = pending.subarray(FRAME_HEADER_BYTES, payloadLen);
+                            const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
+                            feedEncodedFrame(payload, isKey, timestampUs);
+                            pending.consume(FRAME_HEADER_BYTES + payloadLen);
+                        }
+                    }
+                } catch (err) {
+                    if (!closed && !abort.signal.aborted) {
+                        if (triggerEarlySrtFallback()) return;
+                        const msg = err instanceof Error ? err.message : String(err);
+                        logger.error("Tile stream error:", msg, err);
+                        failFatal(msg);
+                    }
+                }
+            })();
+        }
+
+        return () => {
+            closed = true;
+            clearTimers();
+            abort.abort();
+            void reader?.cancel().catch(() => {});
+            unsubscribeRtcFrames?.();
+            try {
+                if (decoder && decoder.state !== "closed") decoder.close();
+            } catch {
+                // ignore
+            }
+            decoder = null;
+            thumbCanvas.width = 0;
+            thumbCanvas.height = 0;
+        };
+    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, tile.meta.codec]);
+
+    const toggleFullscreen = (e: React.MouseEvent) => {
+        e.stopPropagation();
+        const el = tileRef.current;
+        if (!el) return;
+        if (document.fullscreenElement === el) {
+            void document.exitFullscreen().catch(() => {});
+        } else {
+            void el.requestFullscreen().catch(() => {});
+        }
+    };
+
+    const effectiveTier = rtcMeta?.tier ?? tile.tier;
+    const tierBadge = formatTierLabel(effectiveTier, rtcMeta?.rttMs ?? null, rtcMeta?.state);
+    const tierBadgeClass = tierClassName(effectiveTier);
+    const qualityText =
+        heightP > 0 ? `${heightP}P ${fps > 0 ? fps : tile.meta.fps}FPS` : "CONNECTING...";
+
+    return (
+        <div
+            ref={tileRef}
+            className={`vc-p2p-tile ${focused ? "vc-p2p-tile-focused" : ""}`}
+            onDoubleClick={toggleFullscreen}
+        >
+            <canvas ref={canvasRef} className="vc-p2p-tile-canvas" />
+
+            {!connected && !error && (
+                <div className="vc-p2p-tile-center">
+                    <div className="vc-p2p-spinner" />
+                    <Text size="sm" weight="medium">
+                        Connecting to {tile.meta.streamerName} ({tierBadge})...
+                    </Text>
+                </div>
+            )}
+
+            {error && (
+                <div className="vc-p2p-tile-center">
+                    <Text size="sm" weight="semibold">
+                        {error}
+                    </Text>
+                    <Button
+                        size="small"
+                        variant="secondary"
+                        onClick={e => {
+                            e.stopPropagation();
+                            onClose();
+                        }}
+                    >
+                        Dismiss
+                    </Button>
+                </div>
+            )}
+
+            <div className="vc-p2p-tile-top-right">
+                <span className={tierBadgeClass}>{tierBadge}</span>
+                <span className="vc-p2p-quality-pill">{qualityText}</span>
+                <span className="vc-p2p-badge">{tile.isPreview ? "LIVE · YOU" : "LIVE"}</span>
+            </div>
+
+            <div className="vc-p2p-tile-bottom-left">
+                <ScreenshareIcon width={16} height={16} />
+                <span className="vc-p2p-tile-name">{tile.meta.streamerName}</span>
+                {tile.meta.sourceName && (
+                    <span className="vc-p2p-tile-source">· {tile.meta.sourceName}</span>
+                )}
+            </div>
+
+            <div className="vc-p2p-tile-actions">
+                {canToggleFocus && (
+                    <Button
+                        size="small"
+                        variant="secondary"
+                        onClick={e => {
+                            e.stopPropagation();
+                            onToggleFocus();
+                        }}
+                    >
+                        {focused ? "Grid" : "Focus"}
+                    </Button>
+                )}
+                <Button size="small" variant="secondary" onClick={toggleFullscreen}>
+                    {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                </Button>
+                <Button
+                    size="small"
+                    variant={tile.isPreview ? "secondary" : "dangerPrimary"}
+                    onClick={e => {
+                        e.stopPropagation();
+                        onClose();
+                    }}
+                >
+                    {tile.isPreview ? "Hide Preview" : "Stop Watching"}
+                </Button>
+            </div>
+        </div>
+    );
+}
+
+function P2PStageGridInner({
+    channelId,
+    getSnapshot,
+    subscribe,
+    onCloseTile,
+    onWatchRemote,
+    onThumbnail,
+}: P2PStageGridProps) {
+    const [snapshot, setSnapshot] = useState<P2PStageSnapshot>(() => getSnapshot(channelId));
+    const [focusedId, setFocusedId] = useState<string | null>(null);
+    const [connectingId, setConnectingId] = useState<string | null>(null);
+
+    useEffect(() => {
+        const refresh = () => setSnapshot(getSnapshot(channelId));
+        refresh();
+        return subscribe(refresh);
+    }, [channelId, getSnapshot, subscribe]);
+
+    const { tiles, unwatchedRemotes } = snapshot;
+
+    useEffect(() => {
+        if (focusedId && (tiles.length <= 1 || !tiles.some(t => t.id === focusedId))) {
+            setFocusedId(null);
+        }
+    }, [focusedId, tiles]);
+
+    useEffect(() => {
+        if (connectingId && !unwatchedRemotes.some(s => s.streamId === connectingId)) {
+            setConnectingId(null);
+        }
+    }, [connectingId, unwatchedRemotes]);
+
+    const effectiveFocusId =
+        focusedId && tiles.length > 1 && tiles.some(t => t.id === focusedId) ? focusedId : null;
+
+    const gridClass = effectiveFocusId
+        ? "vc-p2p-stage-focused-layout"
+        : tiles.length === 1
+          ? "vc-p2p-stage-grid vc-p2p-stage-grid-1"
+          : tiles.length === 2
+            ? "vc-p2p-stage-grid vc-p2p-stage-grid-2"
+            : "vc-p2p-stage-grid vc-p2p-stage-grid-multi";
+
+    const orderedTiles = effectiveFocusId
+        ? [
+              ...tiles.filter(t => t.id === effectiveFocusId),
+              ...tiles.filter(t => t.id !== effectiveFocusId),
+          ]
+        : tiles;
+
+    return (
+        <div className="vc-p2p-stage">
+            <div className={gridClass}>
+                {orderedTiles.map(tile => (
+                    <StreamTile
+                        key={tile.id}
+                        tile={tile}
+                        focused={tile.id === effectiveFocusId}
+                        canToggleFocus={tiles.length > 1}
+                        onToggleFocus={() =>
+                            setFocusedId(cur => (cur === tile.id ? null : tile.id))
+                        }
+                        onClose={() => onCloseTile(tile)}
+                        onThumbnail={jpeg => onThumbnail(tile, jpeg)}
+                    />
+                ))}
+            </div>
+
+            {unwatchedRemotes.length > 0 && (
+                <div className="vc-p2p-stage-unwatched">
+                    {unwatchedRemotes.map(stream => {
+                        const isConnecting = connectingId === stream.streamId;
+                        return (
+                            <button
+                                key={stream.streamId}
+                                type="button"
+                                disabled={isConnecting}
+                                className="vc-p2p-watch-chip"
+                                onClick={() => {
+                                    const sid = stream.streamId;
+                                    setConnectingId(sid);
+                                    void onWatchRemote(stream).finally(() => {
+                                        setConnectingId(cur => (cur === sid ? null : cur));
+                                    });
+                                }}
+                            >
+                                <span className="vc-p2p-badge">LIVE</span>
+                                <span>
+                                    {isConnecting ? "Connecting to " : "Watch "}
+                                    {stream.meta.streamerName}
+                                    {stream.meta.sourceName ? ` · ${stream.meta.sourceName}` : ""}
+                                </span>
+                            </button>
+                        );
+                    })}
+                </div>
+            )}
+        </div>
+    );
+}
+
+export const P2PStageGrid = ErrorBoundary.wrap(P2PStageGridInner);

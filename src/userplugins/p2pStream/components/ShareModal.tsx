@@ -1,0 +1,382 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { Button } from "@components/Button";
+import { Flex } from "@components/Flex";
+import { Grid } from "@components/Grid";
+import { Heading } from "@components/Heading";
+import { Paragraph } from "@components/Paragraph";
+import { Text } from "@components/Text";
+import type { RenderModalProps } from "@vencord/discord-types";
+import { Clickable, Modal, React, Select, TabBar, Tooltip, useEffect, useMemo, useRef, useState } from "@webpack/common";
+import {
+    DEFAULT_HEVC_CODEC,
+    type CaptureSource,
+    type CaptureSourceKind,
+    type ConcreteEncoderKind,
+    type HardwareCapabilitiesInfo,
+    type StreamLatencyMode,
+    type StreamQualityPreset,
+    type VideoEncoderKind,
+} from "../protocol";
+
+export interface ShareModalProps extends RenderModalProps {
+    loadSources: () => Promise<CaptureSource[]>;
+    loadCapabilities: () => Promise<HardwareCapabilitiesInfo>;
+    onCopyGroupKey?: () => void;
+    defaultFps: number;
+    defaultEncoder: VideoEncoderKind;
+    defaultQuality: StreamQualityPreset;
+    defaultLatencyMode: StreamLatencyMode;
+    onConfirm: (
+        source: CaptureSource,
+        fps: number,
+        encoder: VideoEncoderKind,
+        quality: StreamQualityPreset,
+        latencyMode: StreamLatencyMode
+    ) => void;
+}
+
+const FPS_OPTIONS = [
+    { label: "30 FPS", value: 30 },
+    { label: "60 FPS", value: 60 },
+];
+
+const QUALITY_OPTIONS: Array<{ label: string; value: StreamQualityPreset }> = [
+    { label: "Balanced (12 Mbps)", value: "balanced" },
+    { label: "High Fidelity (20 Mbps)", value: "high" },
+    { label: "Ultra / Fiber (35 Mbps)", value: "ultra" },
+];
+
+const LATENCY_OPTIONS: Array<{ label: string; value: StreamLatencyMode }> = [
+    { label: "Low Latency (~100 ms)", value: "low_latency" },
+    { label: "Max Fidelity (Higher Quality)", value: "max_fidelity" },
+];
+
+const ENCODER_LABELS: Record<ConcreteEncoderKind, string> = {
+    hevc_nvenc: "NVIDIA NVENC",
+    hevc_amf: "AMD AMF",
+    hevc_qsv: "Intel QuickSync",
+    libx265: "CPU Software (libx265)",
+};
+
+export function ShareModal({
+    loadSources,
+    loadCapabilities,
+    onCopyGroupKey,
+    defaultFps,
+    defaultEncoder,
+    defaultQuality,
+    defaultLatencyMode,
+    onConfirm,
+    ...modalProps
+}: ShareModalProps) {
+    const [sources, setSources] = useState<CaptureSource[]>([]);
+    const [caps, setCaps] = useState<HardwareCapabilitiesInfo | null>(null);
+    const [decoderStatus, setDecoderStatus] = useState<string>("Checking...");
+    const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const [tab, setTab] = useState<CaptureSourceKind>("screen");
+    const [selectedId, setSelectedId] = useState<string | null>(null);
+    const [fps, setFps] = useState<number>(defaultFps);
+    const [encoder, setEncoder] = useState<VideoEncoderKind>(defaultEncoder);
+    const [quality, setQuality] = useState<StreamQualityPreset>(defaultQuality);
+    const [latencyMode, setLatencyMode] = useState<StreamLatencyMode>(defaultLatencyMode);
+
+    const tabRef = useRef<CaptureSourceKind>(tab);
+    tabRef.current = tab;
+    const mountedRef = useRef(true);
+
+    const fetchSources = async (isInitial: boolean) => {
+        setLoading(true);
+        setLoadError(null);
+        try {
+            const next = await loadSources();
+            if (!mountedRef.current) return;
+            setSources(next);
+            if (isInitial) {
+                const hasWindows = next.some(s => s.kind === "window");
+                const initialTab: CaptureSourceKind = hasWindows ? "window" : "screen";
+                setTab(initialTab);
+                const first =
+                    next.find(s => s.kind === initialTab && s.primary) ??
+                    next.find(s => s.kind === initialTab) ??
+                    next[0] ??
+                    null;
+                setSelectedId(first?.id ?? null);
+            } else {
+                const activeTab = tabRef.current;
+                setSelectedId(prev =>
+                    prev && next.some(s => s.id === prev && s.kind === activeTab)
+                        ? prev
+                        : next.find(s => s.kind === activeTab)?.id ?? null
+                );
+            }
+        } catch (err) {
+            if (!mountedRef.current) return;
+            setLoadError(err instanceof Error ? err.message : String(err));
+        } finally {
+            if (mountedRef.current) setLoading(false);
+        }
+    };
+
+    useEffect(() => {
+        mountedRef.current = true;
+        void fetchSources(true);
+        void loadCapabilities()
+            .then(info => {
+                if (!mountedRef.current) return;
+                setCaps(info);
+                if (info.ffmpegReady) {
+                    setEncoder(cur => (cur !== "auto" && !info.workingEncoders.includes(cur) ? "auto" : cur));
+                }
+            })
+            .catch(() => {});
+
+        if (typeof VideoDecoder !== "undefined" && typeof VideoDecoder.isConfigSupported === "function") {
+            void VideoDecoder.isConfigSupported({
+                codec: DEFAULT_HEVC_CODEC,
+                hardwareAcceleration: "prefer-hardware",
+            })
+                .then(res => {
+                    if (!mountedRef.current) return;
+                    setDecoderStatus(res.supported ? "H.265 Hardware Accelerated" : "H.265 Software / Limited");
+                })
+                .catch(() => {
+                    if (mountedRef.current) setDecoderStatus("Unknown");
+                });
+        } else {
+            setDecoderStatus("Unavailable");
+        }
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    const encoderOptions = useMemo(() => {
+        const ready = Boolean(caps?.ffmpegReady);
+        const working = new Set<ConcreteEncoderKind>(caps?.workingEncoders ?? []);
+        const d3d = new Set<ConcreteEncoderKind>(caps?.directD3d11Encoders ?? []);
+
+        const autoLabel =
+            ready && caps?.recommendedEncoder
+                ? `Auto (${ENCODER_LABELS[caps.recommendedEncoder]})`
+                : "Auto (Best Hardware HEVC)";
+
+        const concreteKinds: ConcreteEncoderKind[] = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265"];
+        return [
+            { label: autoLabel, value: "auto" as VideoEncoderKind, disabled: false },
+            ...concreteKinds.map(kind => {
+                const isWorking = !ready || working.has(kind);
+                const tag = !ready
+                    ? ""
+                    : !isWorking
+                      ? " (Not detected)"
+                      : d3d.has(kind)
+                        ? " · Zero-Copy GPU"
+                        : kind === "libx265"
+                          ? ""
+                          : " · Supported";
+                return {
+                    label: `${ENCODER_LABELS[kind]}${tag}`,
+                    value: kind as VideoEncoderKind,
+                    disabled: ready && !isWorking,
+                };
+            }),
+        ];
+    }, [caps]);
+
+    const capabilitiesTooltip = useMemo(() => {
+        if (!caps) return "Probing local GPUs and H.265 decoders...";
+        if (!caps.ffmpegReady) {
+            return `FFmpeg 9.1 will auto-download on first stream.\nDecoder: ${decoderStatus}`;
+        }
+        const encList =
+            caps.workingEncoders.length > 0
+                ? caps.workingEncoders
+                      .map(e => `${ENCODER_LABELS[e]}${caps.directD3d11Encoders.includes(e) ? " [Zero-Copy]" : ""}`)
+                      .join(", ")
+                : "None detected";
+        const captureLabel = caps.hasGfxcapture ? "Windows Graphics Capture (GPU)" : "GDI / DXGI Fallback";
+        return `Working Encoders: ${encList}\nDecoder: ${decoderStatus}\nCapture: ${captureLabel}`;
+    }, [caps, decoderStatus]);
+
+    const visibleSources = useMemo(() => sources.filter(s => s.kind === tab), [sources, tab]);
+    const selectedSource = useMemo(
+        () => visibleSources.find(s => s.id === selectedId) ?? null,
+        [visibleSources, selectedId]
+    );
+
+    const submit = (src: CaptureSource | null) => {
+        if (!src || loading) return;
+        onConfirm(src, fps, encoder, quality, latencyMode);
+        modalProps.onClose();
+    };
+
+    const tabBar = (
+        <Flex alignItems="center" justifyContent="space-between" className="vc-p2p-tabbar-row">
+            <TabBar
+                type="top"
+                look="brand"
+                className="vc-p2p-tabbar"
+                selectedItem={tab}
+                onItemSelect={(nextTab: CaptureSourceKind) => {
+                    setTab(nextTab);
+                    const firstInTab = sources.find(s => s.kind === nextTab);
+                    setSelectedId(firstInTab?.id ?? null);
+                }}
+            >
+                <TabBar.Item id="window" key="window" className="vc-p2p-tab-item">
+                    Applications ({sources.filter(s => s.kind === "window").length})
+                </TabBar.Item>
+                <TabBar.Item id="screen" key="screen" className="vc-p2p-tab-item">
+                    Screens ({sources.filter(s => s.kind === "screen").length})
+                </TabBar.Item>
+            </TabBar>
+            <Flex gap="6px" alignItems="center">
+                {onCopyGroupKey && (
+                    <Button size="xs" variant="secondary" onClick={onCopyGroupKey}>
+                        Copy Key
+                    </Button>
+                )}
+                <Button size="xs" variant="secondary" disabled={loading} onClick={() => void fetchSources(false)}>
+                    {loading ? "Loading…" : "Refresh"}
+                </Button>
+            </Flex>
+        </Flex>
+    );
+
+    return (
+        <Modal
+            {...modalProps}
+            size="lg"
+            title="P2P Screen Share"
+            subtitle="Direct H.265 IPv6 stream — pick a window or screen"
+            input={tabBar}
+            notice={loadError ? { message: loadError, type: "critical" } : undefined}
+            actions={[
+                {
+                    text: "Cancel",
+                    variant: "secondary",
+                    onClick: modalProps.onClose,
+                },
+                {
+                    text: "Go Live",
+                    variant: "primary",
+                    disabled: loading || !selectedSource,
+                    onClick: () => submit(selectedSource),
+                },
+            ]}
+        >
+            <div className="vc-p2p-picker-body">
+                {loading && sources.length === 0 ? (
+                    <div className="vc-p2p-loading-box">
+                        <div className="vc-p2p-spinner" />
+                        <Text size="sm" weight="medium">
+                            Loading screens and applications…
+                        </Text>
+                    </div>
+                ) : visibleSources.length === 0 ? (
+                    <Paragraph>
+                        {tab === "window"
+                            ? "No capturable application windows detected. Try Screens or click Refresh."
+                            : "No displays detected. Click Refresh."}
+                    </Paragraph>
+                ) : (
+                    <Grid columns={2} gap="12px" className="vc-p2p-source-grid">
+                        {visibleSources.map(src => {
+                            const isSelected = src.id === selectedId;
+                            return (
+                                <Clickable
+                                    key={src.id}
+                                    className={`vc-p2p-source-card${isSelected ? " vc-p2p-source-card-selected" : ""}`}
+                                    onClick={() => setSelectedId(src.id)}
+                                    onDoubleClick={() => submit(src)}
+                                >
+                                    <div className="vc-p2p-source-thumb-wrap">
+                                        {src.thumbnailDataUrl ? (
+                                            <img
+                                                src={src.thumbnailDataUrl}
+                                                alt={src.name}
+                                                className="vc-p2p-source-thumb"
+                                                draggable={false}
+                                            />
+                                        ) : (
+                                            <div className="vc-p2p-source-thumb-empty">
+                                                <Text size="xs">No preview</Text>
+                                            </div>
+                                        )}
+                                    </div>
+                                    <div className="vc-p2p-source-title-row">
+                                        {src.appIconDataUrl && (
+                                            <img
+                                                src={src.appIconDataUrl}
+                                                alt=""
+                                                className="vc-p2p-source-icon"
+                                                draggable={false}
+                                            />
+                                        )}
+                                        <Text size="xs" weight="semibold" className="vc-p2p-label">
+                                            {src.name}
+                                        </Text>
+                                    </div>
+                                </Clickable>
+                            );
+                        })}
+                    </Grid>
+                )}
+
+                <div className="vc-p2p-picker-options">
+                    <div className="vc-p2p-picker-option">
+                        <Heading tag="h5">Frame Rate</Heading>
+                        <Select
+                            options={FPS_OPTIONS}
+                            select={setFps}
+                            isSelected={v => v === fps}
+                            serialize={String}
+                        />
+                    </div>
+                    <div className="vc-p2p-picker-option">
+                        <Heading tag="h5">Quality / Bitrate Cap</Heading>
+                        <Select
+                            options={QUALITY_OPTIONS}
+                            select={setQuality}
+                            isSelected={v => v === quality}
+                            serialize={String}
+                        />
+                    </div>
+                    <div className="vc-p2p-picker-option">
+                        <Heading tag="h5">Priority Mode</Heading>
+                        <Select
+                            options={LATENCY_OPTIONS}
+                            select={setLatencyMode}
+                            isSelected={v => v === latencyMode}
+                            serialize={String}
+                        />
+                    </div>
+                    <div className="vc-p2p-picker-option">
+                        <div className="vc-p2p-option-label-row">
+                            <Heading tag="h5">Encoder</Heading>
+                            <Tooltip text={capabilitiesTooltip}>
+                                {tooltipProps => (
+                                    <span {...tooltipProps} className="vc-p2p-info-pill">
+                                        HW Info
+                                    </span>
+                                )}
+                            </Tooltip>
+                        </div>
+                        <Select
+                            options={encoderOptions}
+                            select={setEncoder}
+                            isSelected={v => v === encoder}
+                            serialize={String}
+                        />
+                    </div>
+                </div>
+            </div>
+        </Modal>
+    );
+}

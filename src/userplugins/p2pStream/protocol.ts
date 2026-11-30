@@ -1,0 +1,345 @@
+/**
+ * Shared protocol types, wire framing constants, and strict input validators.
+ * Pure TypeScript (no Node.js imports) so both `native.ts` and `index.tsx` can import it.
+ */
+
+export const FRAME_HEADER_BYTES = 13;
+export const FRAME_FLAG_KEYFRAME = 0x01;
+export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_HEVC_CODEC = "hev1.1.6.L153.90"; // Main Profile, Level 5.1 (up to 4K60)
+
+export type EngineRole = "idle" | "streaming" | "watching";
+
+export type CaptureSourceKind = "screen" | "window";
+
+export type VideoEncoderKind = "auto" | "hevc_nvenc" | "hevc_amf" | "hevc_qsv" | "libx265";
+
+export type ConcreteEncoderKind = Exclude<VideoEncoderKind, "auto">;
+
+export type StreamQualityPreset = "balanced" | "high" | "ultra";
+
+export type StreamLatencyMode = "low_latency" | "max_fidelity";
+
+export type TransportTier = "tier1_ipv6_srt" | "tier2_ice_p2p" | "tier3_ice_turn" | "preview";
+
+export type JoinTransportMode = "srt_ipv6" | "webrtc_dc";
+
+export interface IceServerConfig {
+    urls: string | string[];
+    username?: string;
+    credential?: string;
+}
+
+export interface IceServersResponse {
+    iceServers: IceServerConfig[];
+    turnEnabled: boolean;
+}
+
+export interface TelemetryEvent {
+    ts: number;
+    event: string;
+    role?: "streamer" | "viewer";
+    session?: string;
+    tier?: TransportTier;
+    fromTier?: TransportTier;
+    toTier?: TransportTier;
+    reason?: string;
+    error?: string;
+    candidateLocal?: string;
+    candidateRemote?: string;
+    protocol?: string;
+    encoder?: string;
+    sourceKind?: string;
+    quality?: string;
+    latencyMode?: string;
+    resolution?: string;
+    iceState?: string;
+    fps?: number;
+    rttMs?: number;
+    connectMs?: number;
+    droppedFrames?: number;
+    decoderRecoveries?: number;
+    bufferedBytes?: number;
+    viewerCount?: number;
+    durationSec?: number;
+    hasIpv6?: boolean;
+    zeroCopy?: boolean;
+    turnEnabled?: boolean;
+    ok?: boolean;
+}
+
+export interface PendingWebRtcJoin {
+    streamId: string;
+    viewerId: string;
+    joinNonce: string;
+    sdpOffer: string;
+}
+
+export interface WebRtcWatchOptions {
+    signalingUrl: string;
+    groupKey: string;
+    channelId: string;
+    viewerId: string;
+    streamId: string;
+    sdpOffer: string;
+}
+
+export interface HardwareCapabilitiesInfo {
+    ffmpegReady: boolean;
+    hasGfxcapture: boolean;
+    workingEncoders: ConcreteEncoderKind[];
+    directD3d11Encoders: ConcreteEncoderKind[];
+    recommendedEncoder: ConcreteEncoderKind;
+}
+
+export interface CaptureSource {
+    id: string;
+    kind: CaptureSourceKind;
+    name: string;
+    displayIndex?: number;
+    windowHwnd?: string;
+    width?: number;
+    height?: number;
+    primary?: boolean;
+    thumbnailDataUrl: string | null;
+    appIconDataUrl: string | null;
+}
+
+export interface StreamMeta {
+    streamerName: string;
+    streamerId: string;
+    sourceName: string;
+    sourceKind: CaptureSourceKind;
+    /** Small E2E-encrypted JPEG data URL for Discord's native hover-over-LIVE preview popout */
+    thumbnailDataUrl?: string | null;
+    codec: string;
+    width: number;
+    height: number;
+    fps: number;
+    /** True when the streamer has a global unicast IPv6 address capable of Tier 1 SRT Rendezvous. */
+    hasIpv6?: boolean;
+    issuedAt: number;
+}
+
+export interface JoinPayload {
+    mode?: JoinTransportMode;
+    viewerId: string;
+    ipv6?: string;
+    sdpOffer?: string;
+    joinNonce: string;
+    issuedAt: number;
+}
+
+export interface AcceptPayload {
+    mode?: JoinTransportMode;
+    viewerId: string;
+    ipv6?: string;
+    port?: number;
+    passphrase?: string;
+    srtMode?: "rendezvous" | "caller";
+    srtLatencyUs?: number;
+    sdpAnswer?: string;
+    joinNonce: string;
+    issuedAt: number;
+}
+
+export interface ActiveStreamInfo {
+    streamId: string;
+    streamerId: string;
+    meta: StreamMeta;
+    updatedAt: number;
+}
+
+export interface LocalPlayerEndpoint {
+    playerUrl: string;
+    playerToken: string;
+}
+
+export interface WatchedStreamStatus {
+    streamId: string;
+    streamerId: string;
+    channelId: string;
+    playerUrl: string;
+    playerToken: string;
+    streamMeta: StreamMeta;
+}
+
+export interface EngineStatus {
+    role: EngineRole;
+    streaming: boolean;
+    channelId: string | null;
+    streamId: string | null;
+    ipv6: string | null;
+    viewerCount: number;
+    playerUrl: string | null;
+    playerToken: string | null;
+    previewActive: boolean;
+    previewUrl: string | null;
+    previewToken: string | null;
+    streamMeta: StreamMeta | null;
+    watched: WatchedStreamStatus[];
+    ffmpegReady: boolean;
+    downloadingFfmpeg: boolean;
+    downloadProgress: number;
+    lastError: string | null;
+}
+
+export interface StartStreamOptions {
+    signalingUrl: string;
+    groupKey: string;
+    channelId: string;
+    streamerId: string;
+    streamerName: string;
+    sourceKind: CaptureSourceKind;
+    sourceName: string;
+    /** Optional Electron desktopCapturer source ID from Discord's native Go Live picker (`screen:...` or `window:<hwnd>:0`) */
+    sourceId?: string;
+    thumbnailDataUrl?: string | null;
+    monitorIndex?: number;
+    windowHwnd?: string;
+    fps: number;
+    encoder: VideoEncoderKind;
+    quality?: StreamQualityPreset;
+    latencyMode?: StreamLatencyMode;
+    ffmpegPath?: string;
+}
+
+export interface WatchStreamOptions {
+    signalingUrl: string;
+    groupKey: string;
+    channelId: string;
+    viewerId: string;
+    streamId: string;
+    streamMeta: StreamMeta;
+    latencyMode?: StreamLatencyMode;
+    ffmpegPath?: string;
+}
+
+export interface PollStreamOptions {
+    signalingUrl: string;
+    groupKey: string;
+    channelId: string;
+}
+
+const PASSPHRASE_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const HEVC_CODEC_RE = /^hev1\.[0-9A-Za-z.]{1,32}$/;
+const HWND_HEX_RE = /^0x[0-9a-fA-F]{1,16}$/;
+
+export function isValidId(value: unknown): value is string {
+    return typeof value === "string" && ID_RE.test(value);
+}
+
+export function isValidNonce(value: unknown): value is string {
+    return typeof value === "string" && NONCE_RE.test(value);
+}
+
+export function isValidPort(port: unknown): port is number {
+    return typeof port === "number" && Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
+export function isValidPassphrase(pass: unknown): pass is string {
+    return typeof pass === "string" && PASSPHRASE_RE.test(pass);
+}
+
+export function isValidHevcCodec(codec: unknown): codec is string {
+    return typeof codec === "string" && HEVC_CODEC_RE.test(codec);
+}
+
+export function isValidWindowHwnd(hwnd: unknown): hwnd is string {
+    return typeof hwnd === "string" && HWND_HEX_RE.test(hwnd);
+}
+
+export function isValidSdp(sdp: unknown): sdp is string {
+    return (
+        typeof sdp === "string" &&
+        sdp.length >= 32 &&
+        sdp.length <= 24_576 &&
+        !sdp.includes("\0") &&
+        sdp.startsWith("v=0") &&
+        /^m=application /m.test(sdp) &&
+        /^a=fingerprint:/m.test(sdp) &&
+        !/^m=(?:audio|video) /m.test(sdp)
+    );
+}
+
+/** Strips IPv4, IPv6, user home paths, and secret/passphrase tokens before client telemetry egress. */
+export function redactTelemetryString(raw: string, maxLen: number): string {
+    return raw
+        .replace(/(?:passphrase|credential|token|secret)(?:=|%3d)[^&\s'"\]]+/gi, "[REDACTED]")
+        .replace(/[A-Za-z]:\\Users\\[^\\\s"']+/gi, "[path]")
+        .replace(/\/(?:Users|home)\/[^/\s"']+/g, "[path]")
+        .replace(
+            /(?<![0-9a-f:])\[?(?:(?:[0-9a-f]{1,4}:){1,7}(?::?(?:\d{1,3}\.){3}\d{1,3}|:[0-9a-f]{1,4}|:(?![0-9a-f:]))+|::(?:[0-9a-f]{1,4}:){0,5}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{1,4})?)(?:%[0-9a-z_.-]+)?\]?/gi,
+            "[ipv6]"
+        )
+        .replace(/(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])/g, "[ipv4]")
+        .slice(0, maxLen);
+}
+
+export function isFreshTimestamp(issuedAt: unknown, maxSkewMs = 60_000, now = Date.now()): boolean {
+    return typeof issuedAt === "number" && Number.isFinite(issuedAt) && Math.abs(now - issuedAt) <= maxSkewMs;
+}
+
+/**
+ * Parses an IPv6 literal into its 8 16-bit groups and verifies it is strictly in Global Unicast `2000::/3`
+ * (rejecting `::`, `::1`, IPv4-mapped `::ffff:*`, link-local `fe80::/10`, ULA `fc00::/7`, multicast `ff00::/8`,
+ * and documentation/Teredo/6to4 special ranges). Only permits `::1` when `allowLoopback === true`.
+ */
+export function isGlobalUnicastIpv6(raw: unknown, allowLoopback = false): raw is string {
+    if (typeof raw !== "string" || raw.length === 0 || raw.length > 45) return false;
+    if (raw.includes("%") || raw.includes(".")) return false;
+
+    if (allowLoopback && raw === "::1") return true;
+
+    const parts = raw.split("::");
+    if (parts.length > 2) return false;
+
+    const left = parts[0] ? parts[0].split(":") : [];
+    const right = parts.length === 2 && parts[1] ? parts[1].split(":") : [];
+    if (parts.length === 1 && left.length !== 8) return false;
+    if (parts.length === 2 && left.length + right.length >= 8) return false;
+
+    const hexRe = /^[0-9a-fA-F]{1,4}$/;
+    const groups: number[] = [];
+    for (const g of left) {
+        if (!hexRe.test(g)) return false;
+        groups.push(parseInt(g, 16));
+    }
+    if (parts.length === 2) {
+        const missing = 8 - (left.length + right.length);
+        for (let i = 0; i < missing; i++) groups.push(0);
+        for (const g of right) {
+            if (!hexRe.test(g)) return false;
+            groups.push(parseInt(g, 16));
+        }
+    }
+    if (groups.length !== 8) return false;
+
+    const first = groups[0];
+    if ((first & 0xe000) !== 0x2000) return false;
+    if (first === 0x2001 && (groups[1] === 0x0000 || groups[1] === 0x0db8)) return false;
+    if (first === 0x2002) return false;
+
+    return true;
+}
+
+export function isValidSignalingUrl(raw: string): boolean {
+    if (typeof raw !== "string" || raw.includes("\\")) return false;
+    try {
+        const u = new URL(raw);
+        if (u.username || u.password || u.search || u.hash) return false;
+        if (u.pathname.startsWith("//")) return false;
+        if (u.protocol === "https:") return true;
+        if (
+            u.protocol === "http:" &&
+            (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1" || u.hostname === "[::1]")
+        ) {
+            return true;
+        }
+        return false;
+    } catch {
+        return false;
+    }
+}
