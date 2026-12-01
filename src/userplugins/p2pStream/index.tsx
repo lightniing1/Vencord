@@ -25,6 +25,7 @@ import {
     onNativeFetchPreview,
     onNativeStopStream,
     onNativeWatchStream,
+    openChangeSourcePicker,
     openOwnStreamPreview,
     openShareMethodModal,
     type P2PNativeApi,
@@ -211,13 +212,23 @@ const userContextPatch: NavContextMenuPatchCallback = (children, props: { user?:
                     void watchRemoteStream(info.stream);
                 }
             }}
-        />
+        />,
+        ...(info.isSelf
+            ? [
+                  <Menu.MenuItem
+                      id="vc-p2p-change-source"
+                      label="Change Window / Screen"
+                      icon={ScreenshareIcon}
+                      action={() => openChangeSourcePicker()}
+                  />,
+              ]
+            : [])
     );
 };
 
 export default definePlugin({
     name: "P2PStream",
-    description: "Zero-config IPv6 P2P H.265 screen sharing with Discord's native Share button, LIVE badges, hover previews, and multi-stream in-room stage.",
+    description: "Zero-config P2P H.265 screen sharing with Discord's native Share button, LIVE badges, hover previews, and multi-stream in-room stage.",
     authors: [{ name: "P2PStream Contributors", id: 0n }],
     settings,
     managedStyle: style,

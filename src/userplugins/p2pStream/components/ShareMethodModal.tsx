@@ -55,7 +55,7 @@ export function ShareMethodModal({
                             P2P H.265 Stream (Direct, No Caps)
                         </Text>
                         <Text size="xs" className="vc-p2p-sublabel">
-                            Encrypted IPv6 SRT — bypasses Discord bitrate and regional limits
+                            Encrypted P2P stream, bypasses Discord bitrate and regional limits
                         </Text>
                     </div>
                 </Clickable>

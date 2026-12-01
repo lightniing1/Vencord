@@ -106,6 +106,7 @@ interface LocalHttpBridge {
     server: http.Server;
     playerUrl: string;
     playerToken: string;
+    readonly hasSentFrame: boolean;
     close(sync?: boolean): Promise<void>;
 }
 
@@ -617,6 +618,7 @@ export class P2PStreamEngine {
             throw err;
         }
 
+        let sentAnyFrame = false;
         const framer = new HevcAuFramer();
         framer.on("error", err => {
             if (isAlive()) {
@@ -626,6 +628,7 @@ export class P2PStreamEngine {
         proc.stdout!.pipe(framer);
 
         framer.on("data", (frame: FramedHevcAccessUnit) => {
+            sentAnyFrame = true;
             for (const client of clients) {
                 const { res } = client;
                 if (res.writableEnded || res.destroyed) continue;
@@ -667,6 +670,9 @@ export class P2PStreamEngine {
             server,
             playerUrl: `http://127.0.0.1:${listenPort}/stream`,
             playerToken: token,
+            get hasSentFrame() {
+                return sentAnyFrame;
+            },
             close,
         };
     }
@@ -1021,7 +1027,9 @@ export class P2PStreamEngine {
 
             captureProc.once("exit", code => {
                 if (this.captureProc === captureProc && gen === this.broadcastGen) {
-                    this.lastError = `Capture encoder exited unexpectedly (code ${code ?? "null"}): ${getStderrTail()}`;
+                    if (code !== 0 && code !== null) {
+                        this.lastError = `Capture encoder exited unexpectedly (code ${code}): ${getStderrTail()}`;
+                    }
                     void this.stopStreaming();
                 }
             });
@@ -1610,17 +1618,18 @@ export class P2PStreamEngine {
             return;
         }
 
-        const sameHost = join.ipv6 === this.ipv6;
         const passphrase = randomSrtPassphrase();
-        const streamerSrtMode = sameHost ? "listener" : "rendezvous";
-        const viewerSrtMode = sameHost ? "caller" : "rendezvous";
+        // Always pair listener (streamer binding own IPv6) -> caller (viewer connecting out):
+        // FFmpeg libsrt rejects remote IPv6 mode=rendezvous on Windows with WSAEADDRNOTAVAIL (-10049).
+        const streamerSrtMode = "listener" as const;
+        const viewerSrtMode = "caller" as const;
 
         let srtUrl: string;
         let relayProc: ChildProcess;
         let relay: ViewerRelay | null = null;
         try {
             srtUrl = buildSrtUrl(
-                join.ipv6,
+                this.ipv6,
                 srtPort,
                 streamerSrtMode,
                 passphrase,
@@ -1812,7 +1821,7 @@ export class P2PStreamEngine {
                     const active = this.watchedStreams.get(opts.streamId);
                     if (active?.bridge === bridge) {
                         this.watchedStreams.delete(opts.streamId);
-                        if (code !== 0 && code !== null) {
+                        if (code !== 0 && code !== null && bridge.hasSentFrame) {
                             this.lastError = `SRT receiver ended (code ${code}): ${stderr}`;
                         }
                         void bridge.close(false).catch(() => {});

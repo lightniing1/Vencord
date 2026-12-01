@@ -184,6 +184,8 @@ const stageListeners = new Set<() => void>();
 const callInstances = new Map<ChannelCallInstance, boolean>();
 const webrtcViewers = new Map<string, WebRtcWatchedEntry>();
 const pendingFallbacks = new Set<string>();
+const recentFallbacks = new Map<string, number>();
+const recentlyEndedStreamers = new Map<string, { channelId: string; endedAt: number }>();
 const watchGenerations = new Map<string, number>();
 const missingPollCounts = new Map<string, number>();
 
@@ -237,9 +239,9 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
     return webrtcHost;
 }
 
-function teardownWebRtcHost() {
+function teardownWebRtcHost(reason = "host_stopped") {
     if (webrtcHost) {
-        webrtcHost.close();
+        webrtcHost.close(reason);
         webrtcHost = null;
     }
 }
@@ -632,6 +634,7 @@ export function renderP2PStage(instance: ChannelCallInstance | null | undefined)
                     void stopWatchingRemoteStream(tile.id.slice("watch:srt:".length));
                 }
             }}
+            onChangeSource={() => openChangeSourcePicker()}
             onWatchRemote={stream => watchRemoteStream(stream)}
             onThumbnail={(tile, jpeg) => {
                 dispatchPreviewThumbnail(tile.streamKey, jpeg);
@@ -749,6 +752,17 @@ function startWebRtcViewerTile(target: ActiveStreamInfo, channelId: string, view
         getIceServers: opts => nativeApi!.getIceServers(opts),
         negotiateWatch: opts => nativeApi!.negotiateWebRtcWatch(opts),
         cancelWatch: sid => void nativeApi?.cancelWebRtcWatch(sid).catch(() => {}),
+        onRemoteEnded: () => {
+            const cur = webrtcViewers.get(target.streamId);
+            if (cur?.viewer !== viewer) return;
+            webrtcViewers.delete(target.streamId);
+            missingPollCounts.delete(target.streamId);
+            recentlyEndedStreamers.set(target.streamerId, {
+                channelId,
+                endedAt: Date.now(),
+            });
+            syncDiscordStores();
+        },
     });
 
     webrtcViewers.set(target.streamId, {
@@ -787,6 +801,7 @@ async function fallbackSrtToWebRtc(
             : undefined);
 
     pendingFallbacks.add(streamId);
+    recentFallbacks.set(streamId, Date.now());
     try {
         p2pTelemetry.emit(
             {
@@ -958,6 +973,13 @@ export async function stopWatchingRemoteStream(streamId: string) {
     bumpWatchGen(streamId);
     missingPollCounts.delete(streamId);
     const rtcEntry = webrtcViewers.get(streamId);
+    const endedStreamerId =
+        rtcEntry?.streamerId ??
+        localStatus?.watched.find(w => w.streamId === streamId)?.streamerId ??
+        remoteStreams.find(r => r.streamId === streamId)?.streamerId;
+    if (endedStreamerId) {
+        recentlyEndedStreamers.delete(endedStreamerId);
+    }
     if (rtcEntry) {
         webrtcViewers.delete(streamId);
         rtcEntry.viewer.close();
@@ -992,6 +1014,8 @@ function handleVoiceChannelChange() {
             ? (() => {
                   void p2pTelemetry.flush();
                   pendingFallbacks.clear();
+                  recentFallbacks.clear();
+                  recentlyEndedStreamers.clear();
                   missingPollCounts.clear();
                   teardownWebRtcHost();
                   teardownAllWebRtcViewers();
@@ -1015,8 +1039,13 @@ function handleVoiceChannelChange() {
 
             if (s.lastError && s.lastError !== lastLoggedEngineError) {
                 lastLoggedEngineError = s.lastError;
+                const nowMs = Date.now();
+                for (const [sid, ts] of recentFallbacks.entries()) {
+                    if (nowMs - ts > 10_000) recentFallbacks.delete(sid);
+                }
                 const suppressSrtFallbackToast =
-                    pendingFallbacks.size > 0 && s.lastError.startsWith("SRT receiver ended");
+                    (pendingFallbacks.size > 0 || recentFallbacks.size > 0) &&
+                    s.lastError.startsWith("SRT receiver ended");
                 logger.error("Engine reported error:", s.lastError);
                 p2pTelemetry.emit(
                     {
@@ -1076,6 +1105,24 @@ function handleVoiceChannelChange() {
                         } else {
                             missingPollCounts.set(sid, misses);
                         }
+                    }
+                }
+                const nowMs = Date.now();
+                for (const [streamerId, info] of Array.from(recentlyEndedStreamers.entries())) {
+                    if (nowMs - info.endedAt > 8_000) {
+                        recentlyEndedStreamers.delete(streamerId);
+                        continue;
+                    }
+                    if (info.channelId !== nextChannelId) continue;
+                    const match = found.find(
+                        r =>
+                            r.streamerId === streamerId &&
+                            !webrtcViewers.has(r.streamId) &&
+                            !(localStatus?.watched.some(w => w.streamId === r.streamId))
+                    );
+                    if (match) {
+                        recentlyEndedStreamers.delete(streamerId);
+                        void watchRemoteStream(match);
                     }
                 }
                 lastLoggedPollError = null;
@@ -1143,6 +1190,8 @@ export function stopNativeBridge() {
     }
 
     pendingFallbacks.clear();
+    recentFallbacks.clear();
+    recentlyEndedStreamers.clear();
     missingPollCounts.clear();
     teardownWebRtcHost();
     teardownAllWebRtcViewers();
@@ -1169,7 +1218,7 @@ export function stopNativeBridge() {
     }
 }
 
-function openP2PSourcePicker(channel: Channel) {
+function openP2PSourcePicker(channel: Channel, isSwitching = false) {
     if (!nativeApi || !settingsGetter || busy) return;
     const cfg = settingsGetter();
     const currentUser = UserStore.getCurrentUser();
@@ -1180,6 +1229,7 @@ function openP2PSourcePicker(channel: Channel) {
     openModal(modalProps => (
         <ShareModal
             {...modalProps}
+            isSwitching={isSwitching}
             loadSources={async () => {
                 try {
                     return await nativeApi!.getCaptureSources();
@@ -1206,7 +1256,7 @@ function openP2PSourcePicker(channel: Channel) {
                               })
                               .catch(() => {
                                   showToast({
-                                      text: "Could not access clipboard — copy key from P2PStream settings.",
+                                      text: "Could not access clipboard. Copy the key from P2PStream settings.",
                                       variant: "critical",
                                       position: "bottom",
                                       duration: 3500,
@@ -1246,6 +1296,9 @@ function openP2PSourcePicker(channel: Channel) {
                         });
                     }
                     broadcastActionGen++;
+                    if (localStatus?.streaming) {
+                        teardownWebRtcHost("source_switched");
+                    }
                     localSourceIcon = source.appIconDataUrl ?? undefined;
                     await nativeApi.startStreaming({
                         signalingUrl: latestCfg.signalingUrl,
@@ -1313,7 +1366,7 @@ function openP2PSourcePicker(channel: Channel) {
 
                     logger.info("P2P stream live:", { streamId: localStatus.streamId, hasIpv6: Boolean(localStatus.ipv6) });
                     showToast({
-                        text: `Live via P2P H.265: ${localStatus.streamMeta?.sourceName ?? source.name}`,
+                        text: `${isSwitching ? "Switched P2P stream" : "Live via P2P H.265"}: ${localStatus.streamMeta?.sourceName ?? source.name}`,
                         variant: "success",
                         position: "bottom",
                         duration: 3000,
@@ -1346,6 +1399,14 @@ function openP2PSourcePicker(channel: Channel) {
     ));
 }
 
+export function openChangeSourcePicker() {
+    if (!currentVoiceChannelId) return;
+    const ch = ChannelStore.getChannel(currentVoiceChannelId);
+    if (ch) {
+        openP2PSourcePicker(ch, true);
+    }
+}
+
 export function openShareMethodModal(
     channel: Channel | undefined,
     discordDisabled: boolean,
@@ -1359,6 +1420,10 @@ export function openShareMethodModal(
     const cfg = settingsGetter?.();
     if (!nativeApi || cfg?.shareMode === "discord") {
         if (!discordDisabled) onChooseDiscord();
+        return;
+    }
+    if (localStatus?.streaming && localStatus.channelId === channel.id) {
+        openP2PSourcePicker(channel, true);
         return;
     }
     if (cfg?.shareMode === "always_p2p") {

@@ -24,6 +24,7 @@ import {
 } from "../protocol";
 
 export interface ShareModalProps extends RenderModalProps {
+    isSwitching?: boolean;
     loadSources: () => Promise<CaptureSource[]>;
     loadCapabilities: () => Promise<HardwareCapabilitiesInfo>;
     onCopyGroupKey?: () => void;
@@ -64,6 +65,7 @@ const ENCODER_LABELS: Record<ConcreteEncoderKind, string> = {
 };
 
 export function ShareModal({
+    isSwitching = false,
     loadSources,
     loadCapabilities,
     onCopyGroupKey,
@@ -253,8 +255,8 @@ export function ShareModal({
         <Modal
             {...modalProps}
             size="lg"
-            title="P2P Screen Share"
-            subtitle="Direct H.265 IPv6 stream — pick a window or screen"
+            title={isSwitching ? "Change Window or Screen" : "P2P Screen Share"}
+            subtitle={isSwitching ? "Pick a new window or screen to switch to" : "Direct H.265 stream, pick a window or screen"}
             input={tabBar}
             notice={loadError ? { message: loadError, type: "critical" } : undefined}
             actions={[
@@ -264,7 +266,7 @@ export function ShareModal({
                     onClick: modalProps.onClose,
                 },
                 {
-                    text: "Go Live",
+                    text: isSwitching ? "Switch Stream" : "Go Live",
                     variant: "primary",
                     disabled: loading || !selectedSource,
                     onClick: () => submit(selectedSource),

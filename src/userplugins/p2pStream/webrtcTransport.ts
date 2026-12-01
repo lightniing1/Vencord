@@ -23,13 +23,16 @@ const logger = new Logger("P2PStream:WebRTC");
 // 20-byte DataChannel fragment header:
 //   [0..1]   uint16 magic 0x5032 ("P2")
 //   [2]      uint8  flags (bit 0 = keyframe)
-//   [3]      uint8  reserved (0)
+//   [3]      uint8  msgType (0 = HEVC video fragment, 1 = clean end-of-stream)
 //   [4..7]   uint32LE frameSeq
 //   [8..9]   uint16LE fragIdx
 //   [10..11] uint16LE fragCount (1..525)
 //   [12..19] BigUInt64LE timestampUs
 const DC_FRAG_MAGIC = 0x5032;
 const DC_FRAG_HEADER_BYTES = 20;
+const DC_MSG_TYPE_VIDEO = 0;
+const DC_MSG_TYPE_EOS = 1;
+const DC_EOS_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_EOS]);
 const DC_MAX_PAYLOAD_BYTES = 16_000;
 const DC_MAX_FRAGS_PER_FRAME = Math.ceil(MAX_FRAME_BYTES / DC_MAX_PAYLOAD_BYTES);
 const DC_BACKPRESSURE_LIMIT_BYTES = 1_048_576;
@@ -439,15 +442,35 @@ export class WebRtcStreamHost {
             clearTimeout(existing.disconnectTimer);
             existing.disconnectTimer = null;
         }
+        const gracefulStop =
+            (reason === "host_stopped" || reason === "source_switched") &&
+            existing.dc?.readyState === "open";
+        if (gracefulStop) {
+            try {
+                existing.dc!.send(DC_EOS_PACKET);
+            } catch {
+                // ignore
+            }
+        }
         try {
             existing.dc?.close();
         } catch {
             // ignore
         }
-        try {
-            existing.pc.close();
-        } catch {
-            // ignore
+        if (gracefulStop) {
+            setTimeout(() => {
+                try {
+                    existing.pc.close();
+                } catch {
+                    // ignore
+                }
+            }, 60);
+        } else {
+            try {
+                existing.pc.close();
+            } catch {
+                // ignore
+            }
         }
         if (existing.statsLogged) {
             p2pTelemetry.emit({
@@ -592,7 +615,7 @@ export class WebRtcStreamHost {
             const dv = new DataView(pkt.buffer, pkt.byteOffset, DC_FRAG_HEADER_BYTES);
             dv.setUint16(0, DC_FRAG_MAGIC, true);
             dv.setUint8(2, isKey ? FRAME_FLAG_KEYFRAME : 0);
-            dv.setUint8(3, 0);
+            dv.setUint8(3, DC_MSG_TYPE_VIDEO);
             dv.setUint32(4, 0, true);
             dv.setUint16(8, idx, true);
             dv.setUint16(10, fragCount, true);
@@ -625,11 +648,11 @@ export class WebRtcStreamHost {
         }
     }
 
-    close(): void {
+    close(reason = "host_stopped"): void {
         if (this.closed) return;
         this.closed = true;
         for (const viewerId of Array.from(this.peers.keys())) {
-            this.removePeer(viewerId, "host_stopped");
+            this.removePeer(viewerId, reason);
         }
         this.stopFrameLoop();
     }
@@ -642,6 +665,7 @@ export interface WebRtcViewerDeps {
     getIceServers: (opts: PollStreamOptions) => Promise<IceServersResponse>;
     negotiateWatch: (opts: WebRtcWatchOptions) => Promise<{ sdpAnswer: string }>;
     cancelWatch: (streamId: string) => void;
+    onRemoteEnded?: () => void;
     onFatalClose?: (reason: string) => void;
 }
 
@@ -833,6 +857,14 @@ export class WebRtcStreamViewer implements FrameSource {
     }
 
     private handleFragment(pkt: Uint8Array): void {
+        if (pkt.byteLength >= 4) {
+            const hdr = new DataView(pkt.buffer, pkt.byteOffset, 4);
+            if (hdr.getUint16(0, true) === DC_FRAG_MAGIC && hdr.getUint8(3) === DC_MSG_TYPE_EOS) {
+                this.close();
+                this.deps.onRemoteEnded?.();
+                return;
+            }
+        }
         if (pkt.byteLength < DC_FRAG_HEADER_BYTES) return;
         const dv = new DataView(pkt.buffer, pkt.byteOffset, DC_FRAG_HEADER_BYTES);
         if (dv.getUint16(0, true) !== DC_FRAG_MAGIC) return;

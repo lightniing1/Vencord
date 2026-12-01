@@ -47,6 +47,7 @@ export interface P2PStageGridProps {
     getSnapshot: (channelId: string) => P2PStageSnapshot;
     subscribe: (listener: () => void) => () => void;
     onCloseTile: (tile: StageTileDescriptor) => void;
+    onChangeSource?: () => void;
     onWatchRemote: (stream: ActiveStreamInfo) => Promise<void>;
     onThumbnail: (tile: StageTileDescriptor, jpegDataUrl: string) => void;
 }
@@ -140,6 +141,7 @@ interface StreamTileProps {
     focused: boolean;
     canToggleFocus: boolean;
     onToggleFocus: () => void;
+    onChangeSource?: () => void;
     onClose: () => void;
     onThumbnail: (jpegDataUrl: string) => void;
 }
@@ -149,6 +151,7 @@ function StreamTile({
     focused,
     canToggleFocus,
     onToggleFocus,
+    onChangeSource,
     onClose,
     onThumbnail,
 }: StreamTileProps) {
@@ -612,6 +615,18 @@ function StreamTile({
             </div>
 
             <div className="vc-p2p-tile-actions">
+                {tile.isPreview && onChangeSource && (
+                    <Button
+                        size="small"
+                        variant="secondary"
+                        onClick={e => {
+                            e.stopPropagation();
+                            onChangeSource();
+                        }}
+                    >
+                        Change Window
+                    </Button>
+                )}
                 {canToggleFocus && (
                     <Button
                         size="small"
@@ -647,6 +662,7 @@ function P2PStageGridInner({
     getSnapshot,
     subscribe,
     onCloseTile,
+    onChangeSource,
     onWatchRemote,
     onThumbnail,
 }: P2PStageGridProps) {
@@ -704,6 +720,7 @@ function P2PStageGridInner({
                         onToggleFocus={() =>
                             setFocusedId(cur => (cur === tile.id ? null : tile.id))
                         }
+                        onChangeSource={tile.isPreview ? onChangeSource : undefined}
                         onClose={() => onCloseTile(tile)}
                         onThumbnail={jpeg => onThumbnail(tile, jpeg)}
                     />
