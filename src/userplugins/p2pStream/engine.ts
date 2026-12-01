@@ -566,6 +566,7 @@ export class P2PStreamEngine {
                 return;
             }
 
+            res.socket?.setNoDelay(true);
             res.writeHead(200, {
                 "content-type": "application/octet-stream",
                 "cache-control": "no-store",
@@ -633,6 +634,7 @@ export class P2PStreamEngine {
                         "-map", "0:v",
                         "-map", "0:a?",
                         "-c", "copy",
+                        "-flush_packets", "1",
                         "-f", "mpegts",
                         "pipe:1",
                     ],
@@ -1585,30 +1587,28 @@ export class P2PStreamEngine {
         if (this.callbacks.captureInputOverride) {
             inputArgs = this.callbacks.captureInputOverride;
         } else if (process.platform === "win32" && caps.hasGfxcapture) {
-            // Windows Graphics Capture (FFmpeg 8.1+): zero-copy GPU when display GPU == encoder GPU,
-            // cross-GPU native BGRA download for NVENC/AMF, NV12 for QSV, or YUV420p for software libx265.
+            // Windows Graphics Capture (FFmpeg 8.1+): capture at >=2x target fps so WGC's MinUpdateInterval
+            // does not drop 60 fps frames on 60/120/144/239 Hz displays, then resample on GPU with round=near
+            // before hwdownload (zero-copy GPU when display GPU == encoder GPU).
             const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
-            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${fps}:width=-2:height=-2:resize_mode=scale_aspect`;
+            const captureMaxFps = Math.min(240, fps * 2 + 30);
+            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${captureMaxFps}:width=-2:height=-2:resize_mode=scale_aspect,fps=${fps}:round=near`;
             if (useDirectD3d11) {
-                inputArgs = ["-filter_complex", baseFilter, "-r", String(fps)];
+                inputArgs = ["-filter_complex", baseFilter];
                 needYuv420pFlag = false;
             } else if (acceptsBgraDirectly) {
-                inputArgs = ["-filter_complex", `${baseFilter},hwdownload,format=bgra`, "-r", String(fps)];
+                inputArgs = ["-filter_complex", `${baseFilter},hwdownload,format=bgra`];
                 needYuv420pFlag = false;
             } else if (encoder === "hevc_qsv") {
                 inputArgs = [
                     "-filter_complex",
                     `${baseFilter},hwdownload,format=bgra,format=nv12`,
-                    "-r",
-                    String(fps),
                 ];
                 needYuv420pFlag = false;
             } else {
                 inputArgs = [
                     "-filter_complex",
                     `${baseFilter},hwdownload,format=bgra,format=yuv420p`,
-                    "-r",
-                    String(fps),
                 ];
             }
         } else if (process.platform === "win32") {
@@ -1718,6 +1718,7 @@ export class P2PStreamEngine {
             ...encoderArgs,
             "-an",
             "-mpegts_flags", "+resend_headers",
+            "-flush_packets", "1",
             "-f", "mpegts",
             "pipe:1",
         ];
@@ -1888,6 +1889,7 @@ export class P2PStreamEngine {
                     "-map", "0:v",
                     "-map", "0:a?",
                     "-c", "copy",
+                    "-flush_packets", "1",
                     "-f", "mpegts",
                     srtUrl,
                 ],

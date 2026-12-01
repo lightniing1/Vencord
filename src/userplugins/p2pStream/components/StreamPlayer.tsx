@@ -16,6 +16,7 @@ import {
     setDiscordStreamVolume,
     toggleDiscordStreamMute,
 } from "../audioPlayer";
+import { FramePacer } from "../framePacer";
 import {
     DEFAULT_HEVC_CODEC,
     FRAME_FLAG_AUDIO,
@@ -253,7 +254,13 @@ function StreamTile({
         let loggedFirstFrame = false;
         let triggeredFallback = false;
         let lastThumbAt = 0;
+        const pacer = new FramePacer<VideoFrame>({
+            targetFps: tile.meta.fps || 60,
+            isPreview: tile.isPreview,
+        });
         let decoder: VideoDecoder | null = null;
+        let rafId: number | null = null;
+        let thumbInFlight = false;
         let firstFrameTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
         let stallTimer: ReturnType<typeof setInterval> | null = null;
         let healthTimer: ReturnType<typeof setInterval> | null = null;
@@ -261,9 +268,13 @@ function StreamTile({
         const thumbCanvas = document.createElement("canvas");
         thumbCanvas.width = THUMB_W;
         thumbCanvas.height = THUMB_H;
-        const thumbCtx = thumbCanvas.getContext("2d");
+        const thumbCtx = thumbCanvas.getContext("2d", { alpha: false });
 
         const clearTimers = () => {
+            if (rafId !== null) {
+                cancelAnimationFrame(rafId);
+                rafId = null;
+            }
             if (firstFrameTimeoutTimer) {
                 clearTimeout(firstFrameTimeoutTimer);
                 firstFrameTimeoutTimer = null;
@@ -282,6 +293,7 @@ function StreamTile({
             if (closed) return;
             closed = true;
             clearTimers();
+            pacer.clear();
             setError(msg);
             abort.abort();
             void reader?.cancel().catch(() => {});
@@ -314,6 +326,7 @@ function StreamTile({
             }
             triggeredFallback = true;
             clearTimers();
+            pacer.clear();
             logger.warn("Tier 1 SRT ended before first frame; switching to WebRTC DataChannel.");
             onTimeoutRef.current();
             return true;
@@ -330,78 +343,122 @@ function StreamTile({
             }, TIER1_FIRST_FRAME_TIMEOUT_MS);
         }
 
+        const renderLoop = (rafNow: number) => {
+            if (closed) return;
+            rafId = requestAnimationFrame(renderLoop);
+
+            const frame = pacer.popFrameForVsync(rafNow);
+            if (!frame) return;
+
+            try {
+                const canvas = canvasRef.current;
+                if (canvas) {
+                    if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+                        canvas.width = frame.displayWidth;
+                        canvas.height = frame.displayHeight;
+                        cachedCtx = canvas.getContext("2d", { alpha: false });
+                    }
+                    cachedCtx ??= canvas.getContext("2d", { alpha: false });
+                    cachedCtx?.drawImage(frame, 0, 0);
+
+                    if (frame.displayHeight !== lastH) {
+                        lastH = frame.displayHeight;
+                        lastDimsStr = `${frame.displayWidth}x${frame.displayHeight}`;
+                        setHeightP(frame.displayHeight);
+                    }
+                    if (!loggedFirstFrame) {
+                        loggedFirstFrame = true;
+                        if (firstFrameTimeoutTimer) {
+                            clearTimeout(firstFrameTimeoutTimer);
+                            firstFrameTimeoutTimer = null;
+                        }
+                        lastFpsTick = rafNow;
+                        setConnected(true);
+                        logger.info(`First H.265 frame rendered (${frame.displayWidth}x${frame.displayHeight})`);
+                    }
+
+                    const nowMs = Date.now();
+                    if (thumbCtx && !thumbInFlight && nowMs - lastThumbAt >= THUMB_INTERVAL_MS) {
+                        lastThumbAt = nowMs;
+                        thumbCtx.drawImage(frame, 0, 0, THUMB_W, THUMB_H);
+                        thumbInFlight = true;
+                        thumbCanvas.toBlob(
+                            blob => {
+                                if (!blob || closed) {
+                                    thumbInFlight = false;
+                                    return;
+                                }
+                                const fr = new FileReader();
+                                fr.onloadend = () => {
+                                    thumbInFlight = false;
+                                    if (closed || typeof fr.result !== "string") return;
+                                    if (fr.result.startsWith("data:image/jpeg;base64,")) {
+                                        onThumbRef.current(fr.result);
+                                    }
+                                };
+                                fr.onerror = () => {
+                                    thumbInFlight = false;
+                                };
+                                fr.readAsDataURL(blob);
+                            },
+                            "image/jpeg",
+                            0.65
+                        );
+                    }
+                }
+
+                lastFrameAt = rafNow;
+                framesThisSec++;
+                if (lastFpsTick === 0) lastFpsTick = rafNow;
+                const elapsed = rafNow - lastFpsTick;
+                if (elapsed >= 1000) {
+                    const measured = Math.round((framesThisSec * 1000) / elapsed);
+                    const cap = Math.max(tile.meta.fps || 60, 60) + 2;
+                    lastFpsVal = Math.min(measured, cap);
+                    setFps(lastFpsVal);
+                    framesThisSec = 0;
+                    lastFpsTick = rafNow;
+                }
+            } finally {
+                frame.close();
+            }
+        };
+
         const createDecoder = (): VideoDecoder | null => {
             try {
                 const dec = new VideoDecoder({
                     output(frame) {
-                        try {
-                            if (closed || decoder !== dec) return;
-                            const canvas = canvasRef.current;
-                            if (canvas) {
-                                if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-                                    canvas.width = frame.displayWidth;
-                                    canvas.height = frame.displayHeight;
-                                    cachedCtx = canvas.getContext("2d");
-                                }
-                                cachedCtx ??= canvas.getContext("2d");
-                                cachedCtx?.drawImage(frame, 0, 0);
-
-                                if (frame.displayHeight !== lastH) {
-                                    lastH = frame.displayHeight;
-                                    lastDimsStr = `${frame.displayWidth}x${frame.displayHeight}`;
-                                    setHeightP(frame.displayHeight);
-                                }
-                                if (!loggedFirstFrame) {
-                                    loggedFirstFrame = true;
-                                    if (firstFrameTimeoutTimer) {
-                                        clearTimeout(firstFrameTimeoutTimer);
-                                        firstFrameTimeoutTimer = null;
-                                    }
-                                    lastFpsTick = performance.now();
-                                    setConnected(true);
-                                    logger.info(`First H.265 frame rendered (${frame.displayWidth}x${frame.displayHeight})`);
-                                }
-
-                                const nowMs = Date.now();
-                                if (thumbCtx && nowMs - lastThumbAt >= THUMB_INTERVAL_MS) {
-                                    lastThumbAt = nowMs;
-                                    thumbCtx.drawImage(canvas, 0, 0, THUMB_W, THUMB_H);
-                                    try {
-                                        const dataUrl = thumbCanvas.toDataURL("image/jpeg", 0.65);
-                                        if (dataUrl.startsWith("data:image/jpeg;base64,")) {
-                                            onThumbRef.current(dataUrl);
-                                        }
-                                    } catch {
-                                        // ignore
-                                    }
-                                }
-                            }
-
-                            healthyFramesSinceRecovery++;
-                            if (recoveries > 0 && healthyFramesSinceRecovery >= HEALTHY_FRAMES_TO_RESET_RECOVERIES) {
-                                recoveries = 0;
-                            }
-
-                            const now = performance.now();
-                            lastFrameAt = now;
-                            framesThisSec++;
-                            if (lastFpsTick === 0) lastFpsTick = now;
-                            const elapsed = now - lastFpsTick;
-                            if (elapsed >= 1000) {
-                                const measured = Math.round((framesThisSec * 1000) / elapsed);
-                                const cap = Math.max(tile.meta.fps || 60, 60) + 5;
-                                lastFpsVal = Math.min(measured, cap);
-                                setFps(lastFpsVal);
-                                framesThisSec = 0;
-                                lastFpsTick = now;
-                            }
-                        } finally {
+                        if (closed || decoder !== dec) {
                             frame.close();
+                            return;
+                        }
+                        if (firstFrameTimeoutTimer) {
+                            clearTimeout(firstFrameTimeoutTimer);
+                            firstFrameTimeoutTimer = null;
+                        }
+                        healthyFramesSinceRecovery++;
+                        if (recoveries > 0 && healthyFramesSinceRecovery >= HEALTHY_FRAMES_TO_RESET_RECOVERIES) {
+                            recoveries = 0;
+                        }
+                        const hidden = document.hidden;
+                        const now = performance.now();
+                        if (hidden) {
+                            lastFrameAt = now;
+                        }
+                        try {
+                            pacer.enqueue(frame, now, hidden);
+                        } catch {
+                            try {
+                                frame.close();
+                            } catch {
+                                // ignore
+                            }
                         }
                     },
                     error(err) {
                         if (closed || decoder !== dec) return;
                         logger.warn("VideoDecoder error:", err);
+                        pacer.clear();
                         try {
                             if (dec.state !== "closed") dec.close();
                         } catch {
@@ -434,9 +491,11 @@ function StreamTile({
 
         decoder = createDecoder();
         if (!decoder) {
-            if (firstFrameTimeoutTimer) clearTimeout(firstFrameTimeoutTimer);
+            clearTimers();
+            pacer.clear();
             return;
         }
+        rafId = requestAnimationFrame(renderLoop);
 
         const feedEncodedFrame = (payload: Uint8Array, isKey: boolean, timestampUs: number) => {
             if (closed) return;
@@ -462,6 +521,7 @@ function StreamTile({
                 );
             } catch (decErr) {
                 logger.warn("Synchronous VideoDecoder.decode error:", decErr);
+                pacer.clear();
                 seenKeyframe = false;
                 healthyFramesSinceRecovery = 0;
                 try {
@@ -577,6 +637,7 @@ function StreamTile({
         return () => {
             closed = true;
             clearTimers();
+            pacer.clear();
             abort.abort();
             void reader?.cancel().catch(() => {});
             unsubscribeRtcFrames?.();
@@ -592,7 +653,7 @@ function StreamTile({
             thumbCanvas.width = 0;
             thumbCanvas.height = 0;
         };
-    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, tile.meta.codec, tile.isPreview, tile.meta.streamerId]);
+    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, tile.meta.codec, tile.meta.fps, tile.isPreview, tile.meta.streamerId]);
 
     const toggleFullscreen = (e: React.MouseEvent) => {
         e.stopPropagation();
