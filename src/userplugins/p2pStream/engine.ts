@@ -786,8 +786,18 @@ export class P2PStreamEngine {
                 signal,
             });
         } catch (err) {
+            if (abortSignal?.aborted) {
+                throw new Error("Signaling request cancelled.");
+            }
             const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`Signaling server unreachable at ${base.origin} (${detail}). Is local-server.ts running?`);
+            const isLocal =
+                base.hostname === "127.0.0.1" ||
+                base.hostname === "localhost" ||
+                base.hostname === "::1" ||
+                base.hostname === "[::1]";
+            throw new Error(
+                `Signaling server unreachable at ${base.origin} (${detail}).${isLocal ? " Is local-server.ts running?" : ""}`
+            );
         }
     }
 
@@ -1208,7 +1218,16 @@ export class P2PStreamEngine {
                 }
             };
 
-            await announce();
+            try {
+                await announce();
+            } catch (announceErr) {
+                if (captureProc.exitCode !== null || captureProc.signalCode !== null) {
+                    throw new Error(
+                        `Capture encoder failed during startup (code ${captureProc.exitCode ?? "null"}): ${getStderrTail()}`
+                    );
+                }
+                throw announceErr;
+            }
             if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
             if (captureProc.exitCode !== null || captureProc.signalCode !== null) {
                 throw new Error(
@@ -1486,7 +1505,7 @@ export class P2PStreamEngine {
             ? []
             : this.callbacks.audioInputOverride
               ? this.callbacks.audioInputOverride
-              : ["-thread_queue_size", "512", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"];
+              : ["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"];
 
         let inputArgs: string[];
         let needYuv420pFlag = true;
