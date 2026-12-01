@@ -29,7 +29,7 @@ import {
     type TransportTier,
 } from "../protocol";
 import { p2pTelemetry } from "../telemetry";
-import { SharpVideoRenderer } from "../videoRenderer";
+import { SharpVideoRenderer, type VideoScaleMode } from "../videoRenderer";
 import type { WebRtcMetaSnapshot, WebRtcStreamViewer } from "../webrtcTransport";
 
 const logger = new Logger("P2PStream:Stage");
@@ -187,6 +187,10 @@ function StreamTile({
     const [fps, setFps] = useState<number>(0);
     const [connected, setConnected] = useState<boolean>(false);
     const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+    const [scaleMode, setScaleMode] = useState<VideoScaleMode>("fit");
+    const scaleModeRef = useRef<VideoScaleMode>(scaleMode);
+    scaleModeRef.current = scaleMode;
+    const rendererRef = useRef<SharpVideoRenderer | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [rtcMeta, setRtcMeta] = useState<WebRtcMetaSnapshot | null>(() => tile.webrtcViewer?.snapshotMeta ?? null);
     const audioState = useStateFromStores(
@@ -298,6 +302,7 @@ function StreamTile({
             pacer.clear();
             renderer?.dispose();
             renderer = null;
+            rendererRef.current = null;
             rendererCanvas = null;
             setError(msg);
             abort.abort();
@@ -361,9 +366,10 @@ function StreamTile({
                     if (!renderer || rendererCanvas !== canvas) {
                         renderer?.dispose();
                         renderer = new SharpVideoRenderer(canvas);
+                        rendererRef.current = renderer;
                         rendererCanvas = canvas;
                     }
-                    renderer.draw(frame);
+                    renderer.draw(frame, scaleModeRef.current);
 
                     if (frame.displayHeight !== lastH) {
                         lastH = frame.displayHeight;
@@ -644,6 +650,7 @@ function StreamTile({
             pacer.clear();
             renderer?.dispose();
             renderer = null;
+            rendererRef.current = null;
             rendererCanvas = null;
             abort.abort();
             void reader?.cancel().catch(() => {});
@@ -789,6 +796,20 @@ function StreamTile({
                         {focused ? "Grid" : "Focus"}
                     </Button>
                 )}
+                <Button
+                    size="small"
+                    variant={scaleMode === "native" ? "primary" : "secondary"}
+                    onClick={e => {
+                        e.stopPropagation();
+                        setScaleMode(cur => {
+                            const next: VideoScaleMode = cur === "native" ? "fit" : "native";
+                            rendererRef.current?.redraw(next);
+                            return next;
+                        });
+                    }}
+                >
+                    {scaleMode === "native" ? "1:1 Pixels" : "Fit"}
+                </Button>
                 <Button size="small" variant="secondary" onClick={toggleFullscreen}>
                     {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
                 </Button>

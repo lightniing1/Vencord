@@ -16,6 +16,8 @@ export interface FitViewport {
     height: number;
 }
 
+export type VideoScaleMode = "fit" | "native";
+
 const DEFAULT_MAX_TEXTURE_SIZE = 16384;
 
 /**
@@ -39,14 +41,29 @@ export function computePhysicalCanvasSize(
 }
 
 /**
- * Computes an aspect-preserving integer viewport centered inside `(dstW, dstH)`
- * matching `object-fit: contain`.
+ * Computes a centered aspect-preserving integer viewport inside `(dstW, dstH)`.
+ * In `"native"` mode when the source fits inside the canvas, returns exact `1:1`
+ * physical pixel dimensions centered inside `(dstW, dstH)` with zero rescaling.
  */
-export function computeFitViewport(srcW: number, srcH: number, dstW: number, dstH: number): FitViewport {
+export function computeFitViewport(
+    srcW: number,
+    srcH: number,
+    dstW: number,
+    dstH: number,
+    mode: VideoScaleMode = "fit"
+): FitViewport {
     const sw = Number.isFinite(srcW) && srcW > 0 ? srcW : 1;
     const sh = Number.isFinite(srcH) && srcH > 0 ? srcH : 1;
     const dw = Number.isFinite(dstW) && dstW >= 1 ? Math.trunc(dstW) : 1;
     const dh = Number.isFinite(dstH) && dstH >= 1 ? Math.trunc(dstH) : 1;
+
+    if (mode === "native" && sw <= dw && sh <= dh) {
+        const width = Math.max(1, Math.trunc(sw));
+        const height = Math.max(1, Math.trunc(sh));
+        const x = Math.max(0, Math.floor((dw - width) / 2));
+        const y = Math.max(0, Math.floor((dh - height) / 2));
+        return { x, y, width, height };
+    }
 
     const srcAspect = sw / sh;
     const dstAspect = dw / dh;
@@ -75,73 +92,92 @@ export function isExactPixelMatch(srcW: number, srcH: number, vpW: number, vpH: 
 }
 
 const VERTEX_SHADER_SRC = `#version 300 es
+uniform int uFlipY;
 out vec2 vUv;
 void main() {
     vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
-    vUv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
+    float u = pos.x * 0.5 + 0.5;
+    float v = (uFlipY == 1) ? (0.5 - pos.y * 0.5) : (pos.y * 0.5 + 0.5);
+    vUv = vec2(u, v);
     gl_Position = vec4(pos, 0.0, 1.0);
 }
 `;
 
-const FRAGMENT_SHADER_SRC = `#version 300 es
+const LANCZOS_FRAG_SRC = `#version 300 es
 precision highp float;
 in vec2 vUv;
 uniform sampler2D uTex;
 uniform vec2 uSrcSize;
-uniform int uExact;
+uniform ivec2 uAxis;
+uniform float uFilterScale;
 out vec4 fragColor;
 
-vec4 catmullWeights(float f) {
-    float f2 = f * f;
-    float f3 = f2 * f;
-    return vec4(
-        -0.5 * f + f2 - 0.5 * f3,
-        1.0 - 2.5 * f2 + 1.5 * f3,
-        0.5 * f + 2.0 * f2 - 1.5 * f3,
-        -0.5 * f2 + 0.5 * f3
-    );
+const float PI = 3.14159265358979323846;
+
+float lanczos3(float x) {
+    float ax = abs(x);
+    if (ax < 1e-5) return 1.0;
+    if (ax >= 3.0) return 0.0;
+    float pix = PI * ax;
+    return (sin(pix) * sin(pix / 3.0)) / ((pix * pix) / 3.0);
 }
 
 void main() {
     ivec2 maxCoord = max(ivec2(0), ivec2(uSrcSize) - 1);
-    if (uExact == 1) {
-        ivec2 tc = clamp(ivec2(floor(vUv * uSrcSize)), ivec2(0), maxCoord);
-        fragColor = vec4(texelFetch(uTex, tc, 0).rgb, 1.0);
-        return;
-    }
+    float coord = ((uAxis.x == 1) ? (vUv.x * uSrcSize.x) : (vUv.y * uSrcSize.y)) - 0.5;
+    int base = int(floor(coord));
+    float f = coord - float(base);
+    int fixedCoord = (uAxis.x == 1)
+        ? clamp(int(floor(vUv.y * uSrcSize.y)), 0, maxCoord.y)
+        : clamp(int(floor(vUv.x * uSrcSize.x)), 0, maxCoord.x);
 
-    vec2 texPos = vUv * uSrcSize - 0.5;
-    ivec2 base = ivec2(floor(texPos));
-    vec2 f = fract(texPos);
-    vec4 wx = catmullWeights(f.x);
-    vec4 wy = catmullWeights(f.y);
+    float s = clamp(uFilterScale, 0.25, 1.0);
+    int radius = int(ceil(3.0 / s));
 
-    vec3 cMin = vec3(1.0);
-    vec3 cMax = vec3(0.0);
     vec3 accum = vec3(0.0);
-
-    for (int j = 0; j < 4; j++) {
-        int y = clamp(base.y + j - 1, 0, maxCoord.y);
-        vec3 row = vec3(0.0);
-        for (int i = 0; i < 4; i++) {
-            int x = clamp(base.x + i - 1, 0, maxCoord.x);
-            vec3 s = texelFetch(uTex, ivec2(x, y), 0).rgb;
-            if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
-                cMin = min(cMin, s);
-                cMax = max(cMax, s);
-            }
-            float w = (i == 0) ? wx.x : ((i == 1) ? wx.y : ((i == 2) ? wx.z : wx.w));
-            row += s * w;
-        }
-        float wyj = (j == 0) ? wy.x : ((j == 1) ? wy.y : ((j == 2) ? wy.z : wy.w));
-        accum += row * wyj;
+    float weightSum = 0.0;
+    for (int i = -12; i <= 12; i++) {
+        if (i < (1 - radius) || i > radius) continue;
+        float w = lanczos3((float(i) - f) * s);
+        int sampleCoord = clamp(base + i, 0, (uAxis.x == 1) ? maxCoord.x : maxCoord.y);
+        ivec2 tc = (uAxis.x == 1) ? ivec2(sampleCoord, fixedCoord) : ivec2(fixedCoord, sampleCoord);
+        accum += texelFetch(uTex, tc, 0).rgb * w;
+        weightSum += w;
     }
 
-    // Damp Catmull-Rom negative-lobe ringing against the inner 2x2 texel range
-    // so thin dark-on-light UI text remains crisp without bright halos.
-    vec3 clamped = clamp(accum, cMin, cMax);
-    vec3 finalRgb = clamp(mix(accum, clamped, 0.75), 0.0, 1.0);
-    fragColor = vec4(finalRgb, 1.0);
+    vec3 fallback = (uAxis.x == 1)
+        ? texelFetch(uTex, ivec2(clamp(base, 0, maxCoord.x), fixedCoord), 0).rgb
+        : texelFetch(uTex, ivec2(fixedCoord, clamp(base, 0, maxCoord.y)), 0).rgb;
+    vec3 rgb = (abs(weightSum) > 1e-6) ? clamp(accum / weightSum, 0.0, 1.0) : fallback;
+    fragColor = vec4(rgb, 1.0);
+}
+`;
+
+const CAS_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uTexSize;
+uniform float uSharpness;
+out vec4 fragColor;
+
+void main() {
+    ivec2 maxCoord = max(ivec2(0), ivec2(uTexSize) - 1);
+    ivec2 p = clamp(ivec2(floor(vUv * uTexSize)), ivec2(0), maxCoord);
+
+    vec3 c = texelFetch(uTex, p, 0).rgb;
+    vec3 a = texelFetch(uTex, clamp(p + ivec2(0, -1), ivec2(0), maxCoord), 0).rgb;
+    vec3 b = texelFetch(uTex, clamp(p + ivec2(-1, 0), ivec2(0), maxCoord), 0).rgb;
+    vec3 d = texelFetch(uTex, clamp(p + ivec2(1, 0), ivec2(0), maxCoord), 0).rgb;
+    vec3 e = texelFetch(uTex, clamp(p + ivec2(0, 1), ivec2(0), maxCoord), 0).rgb;
+
+    vec3 mn = min(min(min(a, b), min(d, e)), c);
+    vec3 mx = max(max(max(a, b), max(d, e)), c);
+    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0));
+    float peak = -1.0 / mix(8.0, 5.0, clamp(uSharpness, 0.0, 1.0));
+    vec3 w = amp * peak;
+    vec3 outRgb = (c + (a + b + d + e) * w) / (1.0 + 4.0 * w);
+    fragColor = vec4(clamp(outRgb, 0.0, 1.0), 1.0);
 }
 `;
 
@@ -157,8 +193,40 @@ function compileShader(gl: WebGL2RenderingContext, type: number, src: string): W
     return shader;
 }
 
+function linkProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram | null {
+    const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) {
+        if (vs) gl.deleteShader(vs);
+        if (fs) gl.deleteShader(fs);
+        return null;
+    }
+    const prog = gl.createProgram();
+    if (!prog) {
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        return null;
+    }
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        gl.deleteProgram(prog);
+        return null;
+    }
+    return prog;
+}
+
+let cachedWebGl2Support: boolean | null = null;
+
 function canInitializeWebGl2(): boolean {
-    if (typeof document === "undefined") return false;
+    if (cachedWebGl2Support !== null) return cachedWebGl2Support;
+    if (typeof document === "undefined") {
+        cachedWebGl2Support = false;
+        return false;
+    }
     try {
         const probe = document.createElement("canvas");
         probe.width = 1;
@@ -169,34 +237,67 @@ function canInitializeWebGl2(): boolean {
             depth: false,
             stencil: false,
         });
-        if (!gl) return false;
-        const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
-        const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
-        const ok = Boolean(vs && fs);
-        if (vs) gl.deleteShader(vs);
-        if (fs) gl.deleteShader(fs);
+        if (!gl) {
+            cachedWebGl2Support = false;
+            return false;
+        }
+        const lanczosProg = linkProgram(gl, VERTEX_SHADER_SRC, LANCZOS_FRAG_SRC);
+        const casProg = linkProgram(gl, VERTEX_SHADER_SRC, CAS_FRAG_SRC);
+        const vao = gl.createVertexArray();
+        const tex = gl.createTexture();
+        const ok = Boolean(lanczosProg && casProg && vao && tex);
+        if (lanczosProg) gl.deleteProgram(lanczosProg);
+        if (casProg) gl.deleteProgram(casProg);
+        if (vao) gl.deleteVertexArray(vao);
+        if (tex) gl.deleteTexture(tex);
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+        cachedWebGl2Support = ok;
         return ok;
     } catch {
+        cachedWebGl2Support = false;
         return false;
     }
 }
 
+interface RenderTarget {
+    fbo: WebGLFramebuffer;
+    tex: WebGLTexture;
+    width: number;
+    height: number;
+}
+
 /**
- * Renders WebCodecs `VideoFrame`s at 1:1 physical pixels using a WebGL2 Catmull-Rom
- * bicubic shader with anti-ringing (and 1:1 texel passthrough when sizes match),
+ * Renders WebCodecs `VideoFrame`s at 1:1 physical pixels using a 2-pass WebGL2
+ * Separable Lanczos-3 + FidelityFX CAS shader pipeline (or direct CAS at 1:1),
  * falling back cleanly to 2D `<canvas>` if WebGL2 is unavailable.
  */
 export class SharpVideoRenderer {
     private readonly canvas: HTMLCanvasElement;
     private gl: WebGL2RenderingContext | null = null;
     private ctx2d: CanvasRenderingContext2D | null = null;
-    private program: WebGLProgram | null = null;
+
+    private lanczosProg: WebGLProgram | null = null;
+    private casProg: WebGLProgram | null = null;
     private vao: WebGLVertexArrayObject | null = null;
     private tex: WebGLTexture | null = null;
-    private uTexLoc: WebGLUniformLocation | null = null;
-    private uSrcSizeLoc: WebGLUniformLocation | null = null;
-    private uExactLoc: WebGLUniformLocation | null = null;
+
+    private lanczosFlipYLoc: WebGLUniformLocation | null = null;
+    private lanczosTexLoc: WebGLUniformLocation | null = null;
+    private lanczosSrcSizeLoc: WebGLUniformLocation | null = null;
+    private lanczosAxisLoc: WebGLUniformLocation | null = null;
+    private lanczosFilterScaleLoc: WebGLUniformLocation | null = null;
+
+    private casFlipYLoc: WebGLUniformLocation | null = null;
+    private casTexLoc: WebGLUniformLocation | null = null;
+    private casTexSizeLoc: WebGLUniformLocation | null = null;
+    private casSharpnessLoc: WebGLUniformLocation | null = null;
+
+    private targetH: RenderTarget | null = null;
+    private targetV: RenderTarget | null = null;
+
     private maxTexSize = DEFAULT_MAX_TEXTURE_SIZE;
+    private lastSrcW = 0;
+    private lastSrcH = 0;
     private contextLost = false;
     private glFailed = false;
     private disposed = false;
@@ -281,9 +382,60 @@ export class SharpVideoRenderer {
         }
     }
 
+    private deleteTarget(target: RenderTarget | null): void {
+        const gl = this.gl;
+        if (!gl || !target) return;
+        gl.deleteFramebuffer(target.fbo);
+        gl.deleteTexture(target.tex);
+    }
+
+    private ensureTarget(existing: RenderTarget | null, width: number, height: number): RenderTarget | null {
+        const gl = this.gl;
+        if (!gl) return null;
+        if (existing && existing.width === width && existing.height === height) {
+            return existing;
+        }
+        this.deleteTarget(existing);
+        if (width < 1 || height < 1 || width > this.maxTexSize || height > this.maxTexSize) {
+            return null;
+        }
+
+        const tex = gl.createTexture();
+        const fbo = gl.createFramebuffer();
+        if (!tex || !fbo) {
+            if (tex) gl.deleteTexture(tex);
+            if (fbo) gl.deleteFramebuffer(fbo);
+            return null;
+        }
+
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+        if (status !== gl.FRAMEBUFFER_COMPLETE) {
+            gl.deleteFramebuffer(fbo);
+            gl.deleteTexture(tex);
+            return null;
+        }
+
+        return { fbo, tex, width, height };
+    }
+
     private releaseGlObjects(): void {
         const gl = this.gl;
         if (!gl) return;
+        this.deleteTarget(this.targetH);
+        this.targetH = null;
+        this.deleteTarget(this.targetV);
+        this.targetV = null;
         if (this.tex) {
             gl.deleteTexture(this.tex);
             this.tex = null;
@@ -292,13 +444,25 @@ export class SharpVideoRenderer {
             gl.deleteVertexArray(this.vao);
             this.vao = null;
         }
-        if (this.program) {
-            gl.deleteProgram(this.program);
-            this.program = null;
+        if (this.lanczosProg) {
+            gl.deleteProgram(this.lanczosProg);
+            this.lanczosProg = null;
         }
-        this.uTexLoc = null;
-        this.uSrcSizeLoc = null;
-        this.uExactLoc = null;
+        if (this.casProg) {
+            gl.deleteProgram(this.casProg);
+            this.casProg = null;
+        }
+        this.lanczosFlipYLoc = null;
+        this.lanczosTexLoc = null;
+        this.lanczosSrcSizeLoc = null;
+        this.lanczosAxisLoc = null;
+        this.lanczosFilterScaleLoc = null;
+        this.casFlipYLoc = null;
+        this.casTexLoc = null;
+        this.casTexSizeLoc = null;
+        this.casSharpnessLoc = null;
+        this.lastSrcW = 0;
+        this.lastSrcH = 0;
     }
 
     private initGlPipeline(): void {
@@ -310,40 +474,15 @@ export class SharpVideoRenderer {
             this.maxTexSize = maxParam;
         }
 
-        const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
-        const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
-        if (!vs || !fs) {
-            if (vs) gl.deleteShader(vs);
-            if (fs) gl.deleteShader(fs);
-            this.glFailed = true;
-            return;
-        }
-
-        const prog = gl.createProgram();
-        if (!prog) {
-            gl.deleteShader(vs);
-            gl.deleteShader(fs);
-            this.glFailed = true;
-            return;
-        }
-        gl.attachShader(prog, vs);
-        gl.attachShader(prog, fs);
-        gl.linkProgram(prog);
-        gl.deleteShader(vs);
-        gl.deleteShader(fs);
-
-        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-            gl.deleteProgram(prog);
-            this.glFailed = true;
-            return;
-        }
-
+        const lanczosProg = linkProgram(gl, VERTEX_SHADER_SRC, LANCZOS_FRAG_SRC);
+        const casProg = linkProgram(gl, VERTEX_SHADER_SRC, CAS_FRAG_SRC);
         const vao = gl.createVertexArray();
         const tex = gl.createTexture();
-        if (!vao || !tex) {
+        if (!lanczosProg || !casProg || !vao || !tex) {
+            if (lanczosProg) gl.deleteProgram(lanczosProg);
+            if (casProg) gl.deleteProgram(casProg);
             if (vao) gl.deleteVertexArray(vao);
             if (tex) gl.deleteTexture(tex);
-            gl.deleteProgram(prog);
             this.glFailed = true;
             return;
         }
@@ -351,25 +490,29 @@ export class SharpVideoRenderer {
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
-        this.program = prog;
+        this.lanczosProg = lanczosProg;
+        this.casProg = casProg;
         this.vao = vao;
         this.tex = tex;
-        this.uTexLoc = gl.getUniformLocation(prog, "uTex");
-        this.uSrcSizeLoc = gl.getUniformLocation(prog, "uSrcSize");
-        this.uExactLoc = gl.getUniformLocation(prog, "uExact");
+
+        this.lanczosFlipYLoc = gl.getUniformLocation(lanczosProg, "uFlipY");
+        this.lanczosTexLoc = gl.getUniformLocation(lanczosProg, "uTex");
+        this.lanczosSrcSizeLoc = gl.getUniformLocation(lanczosProg, "uSrcSize");
+        this.lanczosAxisLoc = gl.getUniformLocation(lanczosProg, "uAxis");
+        this.lanczosFilterScaleLoc = gl.getUniformLocation(lanczosProg, "uFilterScale");
+
+        this.casFlipYLoc = gl.getUniformLocation(casProg, "uFlipY");
+        this.casTexLoc = gl.getUniformLocation(casProg, "uTex");
+        this.casTexSizeLoc = gl.getUniformLocation(casProg, "uTexSize");
+        this.casSharpnessLoc = gl.getUniformLocation(casProg, "uSharpness");
         this.glFailed = false;
     }
 
-    draw(frame: VideoFrame): void {
-        if (this.disposed) return;
-        const srcW = frame.displayWidth;
-        const srcH = frame.displayHeight;
-        if (srcW <= 0 || srcH <= 0) return;
-
+    private computeRenderDimensions(srcW: number, srcH: number, mode: VideoScaleMode) {
         if (this.cssW <= 0 || this.cssH <= 0) {
             this.measureCssSize();
         }
@@ -382,28 +525,97 @@ export class SharpVideoRenderer {
             this.canvas.width = target.width;
             this.canvas.height = target.height;
         }
+        const vp = computeFitViewport(srcW, srcH, target.width, target.height, mode);
+        return { target, vp };
+    }
 
-        const vp = computeFitViewport(srcW, srcH, target.width, target.height);
+    private drawCasPass(
+        srcTex: WebGLTexture,
+        srcW: number,
+        srcH: number,
+        vp: FitViewport,
+        fullW: number,
+        fullH: number,
+        sharpness: number
+    ): void {
+        const gl = this.gl!;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        if (vp.x > 0 || vp.y > 0 || vp.width < fullW || vp.height < fullH) {
+            gl.viewport(0, 0, fullW, fullH);
+            gl.clearColor(0, 0, 0, 1);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+        }
+        gl.viewport(vp.x, vp.y, vp.width, vp.height);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, srcTex);
+        gl.useProgram(this.casProg);
+        gl.bindVertexArray(this.vao);
+        gl.uniform1i(this.casFlipYLoc, 1);
+        gl.uniform1i(this.casTexLoc, 0);
+        gl.uniform2f(this.casTexSizeLoc, srcW, srcH);
+        gl.uniform1f(this.casSharpnessLoc, sharpness);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
 
-        if (this.gl && !this.contextLost && !this.glFailed && this.program && this.vao && this.tex) {
+    private renderGlPasses(srcW: number, srcH: number, vp: FitViewport, fullW: number, fullH: number): void {
+        const gl = this.gl!;
+        if (isExactPixelMatch(srcW, srcH, vp.width, vp.height)) {
+            this.drawCasPass(this.tex!, srcW, srcH, vp, fullW, fullH, 0.2);
+            return;
+        }
+
+        this.targetH = this.ensureTarget(this.targetH, vp.width, srcH);
+        this.targetV = this.ensureTarget(this.targetV, vp.width, vp.height);
+        if (!this.targetH || !this.targetV) {
+            this.drawCasPass(this.tex!, srcW, srcH, vp, fullW, fullH, 0.4);
+            return;
+        }
+
+        // Re-bind source texture after ensureTarget (which binds newly allocated FBO textures)
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.tex);
+
+        // Pass 1H: Horizontal Lanczos-3 (srcW x srcH -> vp.width x srcH)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.targetH.fbo);
+        gl.viewport(0, 0, vp.width, srcH);
+        gl.useProgram(this.lanczosProg);
+        gl.bindVertexArray(this.vao);
+        gl.uniform1i(this.lanczosFlipYLoc, 0);
+        gl.uniform1i(this.lanczosTexLoc, 0);
+        gl.uniform2f(this.lanczosSrcSizeLoc, srcW, srcH);
+        gl.uniform2i(this.lanczosAxisLoc, 1, 0);
+        gl.uniform1f(this.lanczosFilterScaleLoc, Math.min(1, vp.width / srcW));
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        // Pass 1V: Vertical Lanczos-3 (vp.width x srcH -> vp.width x vp.height)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.targetV.fbo);
+        gl.viewport(0, 0, vp.width, vp.height);
+        gl.bindTexture(gl.TEXTURE_2D, this.targetH.tex);
+        gl.uniform2f(this.lanczosSrcSizeLoc, vp.width, srcH);
+        gl.uniform2i(this.lanczosAxisLoc, 0, 1);
+        gl.uniform1f(this.lanczosFilterScaleLoc, Math.min(1, vp.height / srcH));
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        // Pass 2: FidelityFX CAS directly onto the physical canvas viewport
+        this.drawCasPass(this.targetV.tex, vp.width, vp.height, vp, fullW, fullH, 0.6);
+    }
+
+    draw(frame: VideoFrame, mode: VideoScaleMode = "fit"): void {
+        if (this.disposed) return;
+        const srcW = frame.displayWidth;
+        const srcH = frame.displayHeight;
+        if (srcW <= 0 || srcH <= 0) return;
+
+        const { target, vp } = this.computeRenderDimensions(srcW, srcH, mode);
+
+        if (this.gl && !this.contextLost && !this.glFailed && this.lanczosProg && this.casProg && this.vao && this.tex) {
             const gl = this.gl;
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, this.tex);
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
-
-            if (vp.x > 0 || vp.y > 0 || vp.width < target.width || vp.height < target.height) {
-                gl.viewport(0, 0, target.width, target.height);
-                gl.clearColor(0, 0, 0, 1);
-                gl.clear(gl.COLOR_BUFFER_BIT);
-            }
-
-            gl.viewport(vp.x, vp.y, vp.width, vp.height);
-            gl.useProgram(this.program);
-            gl.bindVertexArray(this.vao);
-            gl.uniform1i(this.uTexLoc, 0);
-            gl.uniform2f(this.uSrcSizeLoc, srcW, srcH);
-            gl.uniform1i(this.uExactLoc, isExactPixelMatch(srcW, srcH, vp.width, vp.height) ? 1 : 0);
-            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            this.lastSrcW = srcW;
+            this.lastSrcH = srcH;
+            this.renderGlPasses(srcW, srcH, vp, target.width, target.height);
             return;
         }
 
@@ -415,6 +627,26 @@ export class SharpVideoRenderer {
             }
             ctx.drawImage(frame, vp.x, vp.y, vp.width, vp.height);
         }
+    }
+
+    /** Re-renders the already uploaded GPU texture (used when toggling `Fit` / `1:1 Pixels` while paused). */
+    redraw(mode: VideoScaleMode): void {
+        if (
+            this.disposed ||
+            !this.gl ||
+            this.contextLost ||
+            this.glFailed ||
+            !this.lanczosProg ||
+            !this.casProg ||
+            !this.vao ||
+            !this.tex ||
+            this.lastSrcW <= 0 ||
+            this.lastSrcH <= 0
+        ) {
+            return;
+        }
+        const { target, vp } = this.computeRenderDimensions(this.lastSrcW, this.lastSrcH, mode);
+        this.renderGlPasses(this.lastSrcW, this.lastSrcH, vp, target.width, target.height);
     }
 
     dispose(): void {

@@ -1596,19 +1596,16 @@ export class P2PStreamEngine {
             if (useDirectD3d11) {
                 inputArgs = ["-filter_complex", baseFilter];
                 needYuv420pFlag = false;
-            } else if (acceptsBgraDirectly) {
-                inputArgs = ["-filter_complex", `${baseFilter},hwdownload,format=bgra`];
-                needYuv420pFlag = false;
-            } else if (encoder === "hevc_qsv") {
+            } else if (acceptsBgraDirectly || encoder === "hevc_qsv") {
                 inputArgs = [
                     "-filter_complex",
-                    `${baseFilter},hwdownload,format=bgra,format=nv12`,
+                    `${baseFilter},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=nv12`,
                 ];
                 needYuv420pFlag = false;
             } else {
                 inputArgs = [
                     "-filter_complex",
-                    `${baseFilter},hwdownload,format=bgra,format=yuv420p`,
+                    `${baseFilter},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p`,
                 ];
             }
         } else if (process.platform === "win32") {
@@ -1618,12 +1615,12 @@ export class P2PStreamEngine {
                     "-framerate", String(fps),
                     "-draw_mouse", "1",
                     "-i", `hwnd=${windowHwnd}`,
-                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p",
                 ];
             } else {
                 inputArgs = [
                     "-filter_complex",
-                    `ddagrab=output_idx=${monitorIdx}:framerate=${fps},hwdownload,format=bgra,format=yuv420p`,
+                    `ddagrab=output_idx=${monitorIdx}:framerate=${fps},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p`,
                 ];
             }
         } else {
@@ -1639,6 +1636,7 @@ export class P2PStreamEngine {
             "-profile:v", "main",
             "-bf", "0",
             "-g", String(gop),
+            "-color_range", "tv",
             "-colorspace", "bt709",
             "-color_primaries", "bt709",
             "-color_trc", "bt709"
