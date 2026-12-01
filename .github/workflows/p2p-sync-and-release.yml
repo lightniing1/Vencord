@@ -17,6 +17,7 @@ concurrency:
 
 env:
     FORCE_COLOR: true
+    GH_REPO: ${{ github.repository }}
 
 jobs:
     sync-and-release:
@@ -54,6 +55,7 @@ jobs:
                               echo "::warning::Upstream updated .github/workflows/ files, which default GITHUB_TOKEN cannot push. Run 'git pull upstream main && git push' locally once or add a SYNC_PAT secret with repo+workflow scopes."
                           fi
                       fi
+                      git remote remove upstream 2>/dev/null || true
                   fi
 
             - name: Setup pnpm
@@ -99,7 +101,7 @@ jobs:
                   set -euo pipefail
                   RELEASE_TAG=$(git rev-parse --short HEAD)
                   EXPECTED_TITLE="DevBuild $RELEASE_TAG"
-                  CURRENT_TITLE=$(gh release view devbuild --json name -q .name 2>/dev/null || echo "")
+                  CURRENT_TITLE=$(gh release view devbuild --repo "${{ github.repository }}" --json name -q .name 2>/dev/null || echo "")
 
                   if [ "${{ github.event_name }}" != "schedule" ] || [ "${{ steps.sync.outputs.synced }}" = "true" ] || [ "$CURRENT_TITLE" != "$EXPECTED_TITLE" ]; then
                       git config user.name "github-actions[bot]"
@@ -107,11 +109,12 @@ jobs:
                       git tag -f devbuild HEAD
                       git push -f origin refs/tags/devbuild
 
-                      if gh release view devbuild >/dev/null 2>&1; then
-                          gh release upload devbuild --clobber dist/*
-                          gh release edit devbuild --title "$EXPECTED_TITLE" --target main --latest
+                      if gh release view devbuild --repo "${{ github.repository }}" >/dev/null 2>&1; then
+                          gh release upload devbuild --repo "${{ github.repository }}" --clobber dist/*
+                          gh release edit devbuild --repo "${{ github.repository }}" --title "$EXPECTED_TITLE" --target main --latest
                       else
                           gh release create devbuild dist/* \
+                              --repo "${{ github.repository }}" \
                               --title "$EXPECTED_TITLE" \
                               --target main \
                               --latest \
@@ -127,7 +130,7 @@ jobs:
                   GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
               run: |
                   set -euo pipefail
-                  ASSETS=$(gh release view devbuild --json assets -q '.assets[].name' 2>/dev/null || echo "")
+                  ASSETS=$(gh release view devbuild --repo "${{ github.repository }}" --json assets -q '.assets[].name' 2>/dev/null || echo "")
                   if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! echo "$ASSETS" | grep -qx "VencordP2PInstaller.exe" || ! echo "$ASSETS" | grep -qx "VencordP2PInstallerCli.exe"; then
                       echo "needs_installer=true" >> "$GITHUB_OUTPUT"
                   else
@@ -140,7 +143,7 @@ jobs:
                   GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
               run: |
                   set -euo pipefail
-                  ASSETS=$(gh release view devbuild --json assets -q '.assets[].name' 2>/dev/null || echo "")
+                  ASSETS=$(gh release view devbuild --repo "${{ github.repository }}" --json assets -q '.assets[].name' 2>/dev/null || echo "")
                   CPP_CHANGED=false
                   if [ "${{ github.event_name }}" = "push" ]; then
                       BEFORE_SHA="${{ github.event.before }}"
