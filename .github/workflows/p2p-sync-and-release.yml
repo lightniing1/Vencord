@@ -179,7 +179,7 @@ jobs:
             - name: Build WASAPI process loopback audio helper
               shell: cmd
               run: |
-                  cl /nologo /std:c++17 /O2 /MT /EHsc /W4 /DUNICODE /D_UNICODE src\userplugins\p2pStream\audioCapture\p2p-audio-capture.cpp /Fe:p2p-audio-capture.exe ole32.lib user32.lib mmdevapi.lib avrt.lib
+                  cl /nologo /std:c++17 /O2 /MT /EHsc /W4 /DUNICODE /D_UNICODE src\userplugins\p2pStream\audioCapture\p2p-audio-capture.cpp /Fe:p2p-audio-capture.exe ole32.lib user32.lib mmdevapi.lib avrt.lib winmm.lib
 
             - name: Verify helper and compute SHA-256
               shell: pwsh

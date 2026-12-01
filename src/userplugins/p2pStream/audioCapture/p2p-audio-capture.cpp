@@ -15,7 +15,12 @@
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <propidl.h>
+#include <timeapi.h>
 #include <wrl/implements.h>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "winmm.lib")
+#endif
 #include <fcntl.h>
 #include <io.h>
 
@@ -422,6 +427,7 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         std::vector<uint8_t> silenceBuf(static_cast<size_t>(kSilenceChunkFrames) * kBytesPerFrame, 0);
+        const bool timerBoosted = (timeBeginPeriod(1) == TIMERR_NOERROR);
         LARGE_INTEGER qpcFreq{};
         LARGE_INTEGER qpcStart{};
         QueryPerformanceFrequency(&qpcFreq);
@@ -480,13 +486,13 @@ int wmain(int argc, wchar_t** argv) {
                 break;
             }
 
-            // Pace continuous real-time silence only once behind by >= 40 ms, keeping a 20 ms headroom
-            // so normal 10-20 ms WASAPI callback jitter never gets preempted by mid-stream silence.
+            // Pace continuous real-time silence only once behind by >= 60 ms, keeping a 20 ms headroom
+            // so normal WASAPI callback jitter under heavy game load never gets preempted by silence.
             LARGE_INTEGER qpcNow{};
             QueryPerformanceCounter(&qpcNow);
             const uint64_t elapsedTicks = static_cast<uint64_t>(qpcNow.QuadPart - qpcStart.QuadPart);
             const uint64_t expectedFrames = (elapsedTicks * kSampleRate) / static_cast<uint64_t>(qpcFreq.QuadPart);
-            constexpr uint64_t kSilenceTriggerLagFrames = kSilenceChunkFrames * 4;  // 40 ms
+            constexpr uint64_t kSilenceTriggerLagFrames = kSilenceChunkFrames * 6;  // 60 ms
             constexpr uint64_t kSilenceHeadroomFrames = kSilenceChunkFrames * 2;    // 20 ms
 
             if (expectedFrames > totalFramesWritten + kSilenceTriggerLagFrames) {
@@ -511,6 +517,9 @@ int wmain(int argc, wchar_t** argv) {
                                     static_cast<LONGLONG>((totalFramesWritten * static_cast<uint64_t>(qpcFreq.QuadPart)) /
                                                           kSampleRate);
             }
+        }
+        if (timerBoosted) {
+            timeEndPeriod(1);
         }
     } while (false);
 

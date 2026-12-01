@@ -70,6 +70,7 @@ export interface TelemetryEvent {
     viewerCount?: number;
     durationSec?: number;
     hasIpv6?: boolean;
+    hasAudio?: boolean;
     zeroCopy?: boolean;
     turnEnabled?: boolean;
     ok?: boolean;

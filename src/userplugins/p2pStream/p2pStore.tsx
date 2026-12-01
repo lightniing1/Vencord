@@ -1368,6 +1368,7 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                             quality,
                             latencyMode,
                             hasIpv6: localStatus.streamMeta?.hasIpv6 ?? Boolean(localStatus.ipv6),
+                            hasAudio: Boolean(localStatus.streamMeta?.hasAudio),
                             ok: true,
                         },
                         true
