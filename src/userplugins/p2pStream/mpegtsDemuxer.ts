@@ -100,6 +100,7 @@ export class MpegTsMediaDemuxer extends Transform {
 
     private videoPesChunks: Buffer[] = [];
     private videoPesBytes = 0;
+    private videoFlushTimer: ReturnType<typeof setTimeout> | null = null;
     private audioPesChunks: Buffer[] = [];
     private audioPesBytes = 0;
 
@@ -150,7 +151,27 @@ export class MpegTsMediaDemuxer extends Transform {
         this.push(frame);
     }
 
+    private clearVideoFlushTimer(): void {
+        if (this.videoFlushTimer !== null) {
+            clearTimeout(this.videoFlushTimer);
+            this.videoFlushTimer = null;
+        }
+    }
+
+    private armVideoFlushTimer(): void {
+        this.clearVideoFlushTimer();
+        if (this.destroyed || this.readableEnded || this.videoPesChunks.length === 0) return;
+        this.videoFlushTimer = setTimeout(() => {
+            this.videoFlushTimer = null;
+            if (!this.destroyed && !this.readableEnded && this.videoPesChunks.length > 0) {
+                this.flushVideoPes();
+            }
+        }, 75);
+        this.videoFlushTimer.unref?.();
+    }
+
     private flushVideoPes(): void {
+        this.clearVideoFlushTimer();
         if (this.videoPesChunks.length === 0) return;
         const pes = this.videoPesChunks.length === 1 ? this.videoPesChunks[0] : Buffer.concat(this.videoPesChunks);
         this.videoPesChunks = [];
@@ -291,10 +312,12 @@ export class MpegTsMediaDemuxer extends Transform {
             if (pusi || this.videoPesChunks.length > 0) {
                 this.videoPesBytes += payload.length;
                 if (this.videoPesBytes > MAX_FRAME_BYTES + 1024) {
+                    this.clearVideoFlushTimer();
                     this.videoPesChunks = [];
                     this.videoPesBytes = 0;
                 } else {
                     this.videoPesChunks.push(Buffer.from(payload));
+                    this.armVideoFlushTimer();
                 }
             }
             return;
@@ -346,9 +369,18 @@ export class MpegTsMediaDemuxer extends Transform {
     }
 
     override _flush(callback: TransformCallback): void {
+        this.clearVideoFlushTimer();
         this.flushVideoPes();
         this.flushAudioPes();
         this.pending = Buffer.alloc(0);
         callback();
+    }
+
+    override _destroy(err: Error | null, callback: (error?: Error | null) => void): void {
+        this.clearVideoFlushTimer();
+        this.videoPesChunks = [];
+        this.audioPesChunks = [];
+        this.pending = Buffer.alloc(0);
+        super._destroy(err, callback);
     }
 }

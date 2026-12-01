@@ -1569,7 +1569,7 @@ export class P2PStreamEngine {
     ): string[] {
         const isFidelity = latencyMode === "max_fidelity";
         const profile = QUALITY_PROFILES[quality] ?? QUALITY_PROFILES.high;
-        const gop = isFidelity ? fps * 3 : fps * 2;
+        const gop = isFidelity ? fps * 2 : fps;
         const maxrateKbps = profile.maxrateKbps;
         const bufsizeKbps = Math.max(2000, Math.round(maxrateKbps / (isFidelity ? 1 : 2)));
 
@@ -1583,16 +1583,18 @@ export class P2PStreamEngine {
 
         let inputArgs: string[];
         let needYuv420pFlag = true;
+        let useVfrOutput = false;
 
         if (this.callbacks.captureInputOverride) {
             inputArgs = this.callbacks.captureInputOverride;
         } else if (process.platform === "win32" && caps.hasGfxcapture) {
-            // Windows Graphics Capture (FFmpeg 8.1+): capture at >=2x target fps so WGC's MinUpdateInterval
-            // does not drop 60 fps frames on 60/120/144/239 Hz displays, then resample on GPU with round=near
-            // before hwdownload (zero-copy GPU when display GPU == encoder GPU).
+            // Windows Graphics Capture (FFmpeg 8.1+): capture VFR (only encoding changed frames)
+            // with max_framerate=300 (3.33ms < 240Hz vsync) so WGC never beat-drops frames before select().
             const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
-            const captureMaxFps = Math.min(240, fps * 2 + 30);
-            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${captureMaxFps}:width=-2:height=-2:resize_mode=scale_aspect:scale_mode=bicubic,fps=${fps}:round=near`;
+            const captureMaxFps = 300;
+            const minFrameIntervalSec = (0.76 / fps).toFixed(5);
+            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${captureMaxFps}:width=-2:height=-2:resize_mode=scale_aspect:scale_mode=bicubic,select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,${minFrameIntervalSec})`;
+            useVfrOutput = true;
             if (useDirectD3d11) {
                 inputArgs = ["-filter_complex", baseFilter];
                 needYuv420pFlag = false;
@@ -1630,6 +1632,9 @@ export class P2PStreamEngine {
         const encoderArgs: string[] = [];
         if (needYuv420pFlag) {
             encoderArgs.push("-pix_fmt", "yuv420p");
+        }
+        if (useVfrOutput) {
+            encoderArgs.push("-fps_mode", "vfr");
         }
         encoderArgs.push(
             "-c:v", encoder,

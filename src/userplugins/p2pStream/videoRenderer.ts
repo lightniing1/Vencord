@@ -132,12 +132,12 @@ void main() {
         : clamp(int(floor(vUv.x * uSrcSize.x)), 0, maxCoord.x);
 
     float s = clamp(uFilterScale, 0.25, 1.0);
-    int radius = int(ceil(3.0 / s));
+    int radius = min(12, int(ceil(3.0 / s)));
+    int startIdx = 1 - radius;
 
     vec3 accum = vec3(0.0);
     float weightSum = 0.0;
-    for (int i = -12; i <= 12; i++) {
-        if (i < (1 - radius) || i > radius) continue;
+    for (int i = startIdx; i <= radius; i++) {
         float w = lanczos3((float(i) - f) * s);
         int sampleCoord = clamp(base + i, 0, (uAxis.x == 1) ? maxCoord.x : maxCoord.y);
         ivec2 tc = (uAxis.x == 1) ? ivec2(sampleCoord, fixedCoord) : ivec2(fixedCoord, sampleCoord);
