@@ -6,8 +6,10 @@
 
 import { Logger } from "@utils/Logger";
 import {
+    FRAME_FLAG_AUDIO,
     FRAME_FLAG_KEYFRAME,
     FRAME_HEADER_BYTES,
+    MAX_AUDIO_PACKET_BYTES,
     MAX_FRAME_BYTES,
     type IceServerConfig,
     type IceServersResponse,
@@ -30,12 +32,15 @@ const logger = new Logger("P2PStream:WebRTC");
 //   [12..19] BigUInt64LE timestampUs
 const DC_FRAG_MAGIC = 0x5032;
 const DC_FRAG_HEADER_BYTES = 20;
+const DC_AUDIO_HEADER_BYTES = 12;
 const DC_MSG_TYPE_VIDEO = 0;
 const DC_MSG_TYPE_EOS = 1;
+const DC_MSG_TYPE_AUDIO = 2;
 const DC_EOS_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_EOS]);
 const DC_MAX_PAYLOAD_BYTES = 16_000;
 const DC_MAX_FRAGS_PER_FRAME = Math.ceil(MAX_FRAME_BYTES / DC_MAX_PAYLOAD_BYTES);
 const DC_BACKPRESSURE_LIMIT_BYTES = 1_048_576;
+const DC_AUDIO_BACKPRESSURE_LIMIT_BYTES = 65_536;
 const MAX_HOST_WEBRTC_VIEWERS = 8;
 
 export interface WebRtcMetaSnapshot {
@@ -47,6 +52,7 @@ export interface WebRtcMetaSnapshot {
 
 export interface FrameSource {
     subscribeFrames(onFrame: (payload: Uint8Array, isKeyframe: boolean, timestampUs: number) => void): () => void;
+    subscribeAudio?(onAudio: (payload: Uint8Array, timestampUs: number) => void): () => void;
     subscribeMeta(onMeta: (info: WebRtcMetaSnapshot) => void): () => void;
     close(): void;
 }
@@ -229,6 +235,7 @@ interface HostPeerEntry {
     viewerId: string;
     pc: RTCPeerConnection;
     dc: RTCDataChannel | null;
+    audioDc: RTCDataChannel | null;
     needsKeyframe: boolean;
     frameSeq: number;
     connectedAt: number;
@@ -293,6 +300,7 @@ export class WebRtcStreamHost {
             viewerId: join.viewerId,
             pc,
             dc: null,
+            audioDc: null,
             needsKeyframe: true,
             frameSeq: 0,
             connectedAt: startedAt,
@@ -318,6 +326,39 @@ export class WebRtcStreamHost {
             }
             const dc = ev.channel;
             dc.binaryType = "arraybuffer";
+
+            if (dc.label === "p2p-audio") {
+                if (entry.audioDc) {
+                    try {
+                        dc.close();
+                    } catch {
+                        // ignore
+                    }
+                    return;
+                }
+                entry.audioDc = dc;
+                dc.onclose = () => {
+                    if (this.peers.get(join.viewerId) === entry && entry.audioDc === dc) {
+                        entry.audioDc = null;
+                    }
+                };
+                dc.onerror = () => {
+                    if (this.peers.get(join.viewerId) === entry && entry.audioDc === dc) {
+                        entry.audioDc = null;
+                    }
+                };
+                return;
+            }
+
+            if (dc.label !== "p2p-hevc" || entry.dc) {
+                try {
+                    dc.close();
+                } catch {
+                    // ignore
+                }
+                return;
+            }
+
             entry.dc = dc;
             entry.needsKeyframe = true;
 
@@ -457,6 +498,11 @@ export class WebRtcStreamHost {
         } catch {
             // ignore
         }
+        try {
+            existing.audioDc?.close();
+        } catch {
+            // ignore
+        }
         if (gracefulStop) {
             setTimeout(() => {
                 try {
@@ -552,8 +598,12 @@ export class WebRtcStreamHost {
                     if (pending.length < FRAME_HEADER_BYTES + payloadLen) break;
 
                     const payload = pending.subarray(FRAME_HEADER_BYTES, payloadLen);
-                    const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
-                    this.broadcastFrame(payload, isKey, timestampUs);
+                    if ((flags & FRAME_FLAG_AUDIO) !== 0) {
+                        this.broadcastAudio(payload, timestampUs);
+                    } else {
+                        const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
+                        this.broadcastFrame(payload, isKey, timestampUs);
+                    }
                     pending.consume(FRAME_HEADER_BYTES + payloadLen);
                 }
             }
@@ -648,6 +698,49 @@ export class WebRtcStreamHost {
         }
     }
 
+    private broadcastAudio(payload: Uint8Array, timestampUs: number): void {
+        if (payload.byteLength === 0 || payload.byteLength > MAX_AUDIO_PACKET_BYTES) return;
+        let hasOpenAudio = false;
+        for (const entry of this.peers.values()) {
+            const adc = entry.audioDc;
+            if (
+                adc &&
+                adc.readyState === "open" &&
+                adc.bufferedAmount < DC_AUDIO_BACKPRESSURE_LIMIT_BYTES &&
+                !entry.needsKeyframe
+            ) {
+                hasOpenAudio = true;
+                break;
+            }
+        }
+        if (!hasOpenAudio) return;
+
+        const pkt = new Uint8Array(DC_AUDIO_HEADER_BYTES + payload.byteLength);
+        const dv = new DataView(pkt.buffer, pkt.byteOffset, DC_AUDIO_HEADER_BYTES);
+        dv.setUint16(0, DC_FRAG_MAGIC, true);
+        dv.setUint8(2, 0);
+        dv.setUint8(3, DC_MSG_TYPE_AUDIO);
+        dv.setBigUint64(4, BigInt(Math.max(0, Math.trunc(timestampUs))), true);
+        pkt.set(payload, DC_AUDIO_HEADER_BYTES);
+
+        for (const entry of this.peers.values()) {
+            const adc = entry.audioDc;
+            if (
+                !adc ||
+                adc.readyState !== "open" ||
+                adc.bufferedAmount >= DC_AUDIO_BACKPRESSURE_LIMIT_BYTES ||
+                entry.needsKeyframe
+            ) {
+                continue;
+            }
+            try {
+                adc.send(pkt);
+            } catch {
+                // ignore transient unordered audio DC drop
+            }
+        }
+    }
+
     close(reason = "host_stopped"): void {
         if (this.closed) return;
         this.closed = true;
@@ -675,11 +768,13 @@ export interface WebRtcViewerDeps {
  */
 export class WebRtcStreamViewer implements FrameSource {
     private readonly frameListeners = new Set<(payload: Uint8Array, isKeyframe: boolean, timestampUs: number) => void>();
+    private readonly audioListeners = new Set<(payload: Uint8Array, timestampUs: number) => void>();
     private readonly metaListeners = new Set<(info: WebRtcMetaSnapshot) => void>();
     private readonly deps: WebRtcViewerDeps;
 
     private pc: RTCPeerConnection | null = null;
     private dc: RTCDataChannel | null = null;
+    private audioDc: RTCDataChannel | null = null;
     private statsTimer: ReturnType<typeof setInterval> | null = null;
     private closed = false;
     private failed = false;
@@ -719,6 +814,11 @@ export class WebRtcStreamViewer implements FrameSource {
         return () => this.frameListeners.delete(onFrame);
     }
 
+    subscribeAudio(onAudio: (payload: Uint8Array, timestampUs: number) => void): () => void {
+        this.audioListeners.add(onAudio);
+        return () => this.audioListeners.delete(onAudio);
+    }
+
     subscribeMeta(onMeta: (info: WebRtcMetaSnapshot) => void): () => void {
         this.metaListeners.add(onMeta);
         onMeta(this.meta);
@@ -751,6 +851,18 @@ export class WebRtcStreamViewer implements FrameSource {
             });
             dc.binaryType = "arraybuffer";
             this.dc = dc;
+
+            const audioDc = pc.createDataChannel("p2p-audio", {
+                ordered: false,
+                maxRetransmits: 1,
+            });
+            audioDc.binaryType = "arraybuffer";
+            this.audioDc = audioDc;
+
+            audioDc.onmessage = ev => {
+                if (this.closed || this.failed || !(ev.data instanceof ArrayBuffer)) return;
+                this.handleAudioPacket(new Uint8Array(ev.data));
+            };
 
             dc.onopen = () => {
                 if (this.closed || this.failed) return;
@@ -856,6 +968,23 @@ export class WebRtcStreamViewer implements FrameSource {
         this.fragments = [];
     }
 
+    private handleAudioPacket(pkt: Uint8Array): void {
+        if (pkt.byteLength <= DC_AUDIO_HEADER_BYTES || pkt.byteLength > DC_AUDIO_HEADER_BYTES + MAX_AUDIO_PACKET_BYTES) {
+            return;
+        }
+        const dv = new DataView(pkt.buffer, pkt.byteOffset, DC_AUDIO_HEADER_BYTES);
+        if (dv.getUint16(0, true) !== DC_FRAG_MAGIC || dv.getUint8(3) !== DC_MSG_TYPE_AUDIO) return;
+        const timestampUs = Number(dv.getBigUint64(4, true));
+        const opusPayload = pkt.slice(DC_AUDIO_HEADER_BYTES);
+        for (const fn of this.audioListeners) {
+            try {
+                fn(opusPayload, timestampUs);
+            } catch {
+                // ignore listener failures
+            }
+        }
+    }
+
     private handleFragment(pkt: Uint8Array): void {
         if (pkt.byteLength >= 4) {
             const hdr = new DataView(pkt.buffer, pkt.byteOffset, 4);
@@ -867,7 +996,7 @@ export class WebRtcStreamViewer implements FrameSource {
         }
         if (pkt.byteLength < DC_FRAG_HEADER_BYTES) return;
         const dv = new DataView(pkt.buffer, pkt.byteOffset, DC_FRAG_HEADER_BYTES);
-        if (dv.getUint16(0, true) !== DC_FRAG_MAGIC) return;
+        if (dv.getUint16(0, true) !== DC_FRAG_MAGIC || dv.getUint8(3) !== DC_MSG_TYPE_VIDEO) return;
 
         const flags = dv.getUint8(2);
         const seq = dv.getUint32(4, true);
@@ -964,11 +1093,17 @@ export class WebRtcStreamViewer implements FrameSource {
             // ignore
         }
         try {
+            this.audioDc?.close();
+        } catch {
+            // ignore
+        }
+        try {
             this.pc?.close();
         } catch {
             // ignore
         }
         this.dc = null;
+        this.audioDc = null;
         this.pc = null;
         logger.warn("WebRTC viewer failed:", reason);
         p2pTelemetry.emit(
@@ -999,15 +1134,22 @@ export class WebRtcStreamViewer implements FrameSource {
             // ignore
         }
         try {
+            this.audioDc?.close();
+        } catch {
+            // ignore
+        }
+        try {
             this.pc?.close();
         } catch {
             // ignore
         }
         this.dc = null;
+        this.audioDc = null;
         this.pc = null;
         this.lastDeliveredSeq = -1;
         this.resetAssembly();
         this.frameListeners.clear();
+        this.audioListeners.clear();
         this.metaListeners.clear();
     }
 }

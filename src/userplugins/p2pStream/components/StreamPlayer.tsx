@@ -9,9 +9,16 @@ import ErrorBoundary from "@components/ErrorBoundary";
 import { ScreenshareIcon } from "@components/Icons";
 import { Text } from "@components/Text";
 import { Logger } from "@utils/Logger";
-import { React, useEffect, useRef, useState } from "@webpack/common";
+import { MediaEngineStore, React, useEffect, useRef, useState, useStateFromStores } from "@webpack/common";
+import {
+    getDiscordStreamAudioState,
+    P2PAudioPlayer,
+    setDiscordStreamVolume,
+    toggleDiscordStreamMute,
+} from "../audioPlayer";
 import {
     DEFAULT_HEVC_CODEC,
+    FRAME_FLAG_AUDIO,
     FRAME_FLAG_KEYFRAME,
     FRAME_HEADER_BYTES,
     isValidHevcCodec,
@@ -120,12 +127,12 @@ function formatTierLabel(tier: TransportTier, rttMs: number | null, state?: stri
         tier === "preview"
             ? "PREVIEW"
             : tier === "tier1_ipv6_srt"
-              ? "IPv6 SRT"
+              ? "Direct P2P"
               : tier === "tier3_ice_turn"
                 ? "TURN"
                 : state === "connecting"
                   ? "WebRTC"
-                  : "IPv4 P2P";
+                  : "P2P";
     return rttMs !== null && tier !== "preview" ? `${base} · ${rttMs}ms` : base;
 }
 
@@ -134,6 +141,18 @@ function tierClassName(tier: TransportTier): string {
     if (tier === "tier3_ice_turn") return "vc-p2p-tier-pill vc-p2p-tier-turn";
     if (tier === "tier2_ice_p2p") return "vc-p2p-tier-pill vc-p2p-tier-p2p";
     return "vc-p2p-tier-pill";
+}
+
+function SpeakerIcon({ muted }: { muted: boolean }) {
+    return (
+        <svg width={16} height={16} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            {muted ? (
+                <path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z" />
+            ) : (
+                <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z" />
+            )}
+        </svg>
+    );
 }
 
 interface StreamTileProps {
@@ -168,6 +187,12 @@ function StreamTile({
     const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
     const [error, setError] = useState<string | null>(null);
     const [rtcMeta, setRtcMeta] = useState<WebRtcMetaSnapshot | null>(() => tile.webrtcViewer?.snapshotMeta ?? null);
+    const audioState = useStateFromStores(
+        [MediaEngineStore],
+        () => getDiscordStreamAudioState(tile.meta.streamerId),
+        [tile.meta.streamerId],
+        (a, b) => a.volume === b.volume && a.muted === b.muted && a.deaf === b.deaf
+    );
 
     useEffect(() => {
         const onFsChange = () => {
@@ -212,6 +237,8 @@ function StreamTile({
         let closed = false;
         let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
         let unsubscribeRtcFrames: (() => void) | null = null;
+        let unsubscribeRtcAudio: (() => void) | null = null;
+        let audioPlayer: P2PAudioPlayer | null = tile.isPreview ? null : new P2PAudioPlayer(tile.meta.streamerId);
         let framesThisSec = 0;
         let lastFpsTick = 0;
         let lastFrameAt = 0;
@@ -260,6 +287,10 @@ function StreamTile({
             void reader?.cancel().catch(() => {});
             unsubscribeRtcFrames?.();
             unsubscribeRtcFrames = null;
+            unsubscribeRtcAudio?.();
+            unsubscribeRtcAudio = null;
+            audioPlayer?.close();
+            audioPlayer = null;
             try {
                 if (decoder && decoder.state !== "closed") decoder.close();
             } catch {
@@ -283,17 +314,17 @@ function StreamTile({
             }
             triggeredFallback = true;
             clearTimers();
-            logger.warn("Tier 1 IPv6 SRT ended before first frame — switching to WebRTC DataChannel.");
+            logger.warn("Tier 1 SRT ended before first frame; switching to WebRTC DataChannel.");
             onTimeoutRef.current();
             return true;
         };
 
-        // For Tier 1 IPv6 SRT, automatically trigger silent fallback to WebRTC DC if no frame arrives in 6s
+        // For Tier 1 SRT, automatically trigger silent fallback to WebRTC DC if no frame arrives in 6s
         if (!tile.isPreview && tile.tier === "tier1_ipv6_srt" && onTimeoutRef.current) {
             firstFrameTimeoutTimer = setTimeout(() => {
                 if (!closed && !loggedFirstFrame && !triggeredFallback) {
                     triggeredFallback = true;
-                    logger.warn("Tier 1 IPv6 SRT produced no frames within 6s — switching to WebRTC DataChannel.");
+                    logger.warn("Tier 1 SRT produced no frames within 6s; switching to WebRTC DataChannel.");
                     onTimeoutRef.current?.();
                 }
             }, TIER1_FIRST_FRAME_TIMEOUT_MS);
@@ -473,6 +504,11 @@ function StreamTile({
 
         if (tile.webrtcViewer) {
             unsubscribeRtcFrames = tile.webrtcViewer.subscribeFrames(feedEncodedFrame);
+            if (!tile.isPreview && audioPlayer && tile.webrtcViewer.subscribeAudio) {
+                unsubscribeRtcAudio = tile.webrtcViewer.subscribeAudio((payload, tsUs) => {
+                    audioPlayer?.feedOpusPacket(payload, tsUs);
+                });
+            }
         } else if (tile.playerUrl && tile.playerToken) {
             const url = tile.playerUrl;
             const token = tile.playerToken;
@@ -515,6 +551,13 @@ function StreamTile({
                             if (pending.length < FRAME_HEADER_BYTES + payloadLen) break;
 
                             const payload = pending.subarray(FRAME_HEADER_BYTES, payloadLen);
+                            if ((flags & FRAME_FLAG_AUDIO) !== 0) {
+                                if (!tile.isPreview && audioPlayer) {
+                                    audioPlayer.feedOpusPacket(payload.slice(), timestampUs);
+                                }
+                                pending.consume(FRAME_HEADER_BYTES + payloadLen);
+                                continue;
+                            }
                             const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
                             feedEncodedFrame(payload, isKey, timestampUs);
                             pending.consume(FRAME_HEADER_BYTES + payloadLen);
@@ -537,6 +580,9 @@ function StreamTile({
             abort.abort();
             void reader?.cancel().catch(() => {});
             unsubscribeRtcFrames?.();
+            unsubscribeRtcAudio?.();
+            audioPlayer?.close();
+            audioPlayer = null;
             try {
                 if (decoder && decoder.state !== "closed") decoder.close();
             } catch {
@@ -546,7 +592,7 @@ function StreamTile({
             thumbCanvas.width = 0;
             thumbCanvas.height = 0;
         };
-    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, tile.meta.codec]);
+    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, tile.meta.codec, tile.isPreview, tile.meta.streamerId]);
 
     const toggleFullscreen = (e: React.MouseEvent) => {
         e.stopPropagation();
@@ -615,6 +661,42 @@ function StreamTile({
             </div>
 
             <div className="vc-p2p-tile-actions">
+                {!tile.isPreview && (
+                    <div
+                        className="vc-p2p-volume-control"
+                        onClick={e => e.stopPropagation()}
+                        onDoubleClick={e => e.stopPropagation()}
+                    >
+                        <button
+                            type="button"
+                            className={`vc-p2p-volume-btn${audioState.muted || audioState.deaf ? " vc-p2p-volume-muted" : ""}`}
+                            title={audioState.muted ? "Unmute Stream" : "Mute Stream"}
+                            aria-label={audioState.muted ? "Unmute Stream" : "Mute Stream"}
+                            onClick={() => toggleDiscordStreamMute(tile.meta.streamerId)}
+                        >
+                            <SpeakerIcon muted={audioState.muted || audioState.deaf || audioState.volume === 0} />
+                        </button>
+                        <input
+                            type="range"
+                            className="vc-p2p-volume-slider"
+                            aria-label="Stream Volume"
+                            min={0}
+                            max={Math.max(200, Math.ceil(audioState.volume / 50) * 50)}
+                            step={1}
+                            value={audioState.muted ? 0 : audioState.volume}
+                            onChange={e => {
+                                const next = Number(e.currentTarget.value);
+                                if (audioState.muted && next > 0) {
+                                    toggleDiscordStreamMute(tile.meta.streamerId);
+                                }
+                                setDiscordStreamVolume(tile.meta.streamerId, next);
+                            }}
+                        />
+                        <span className="vc-p2p-volume-pct">
+                            {audioState.muted ? "0%" : `${Math.round(audioState.volume)}%`}
+                        </span>
+                    </div>
+                )}
                 {tile.isPreview && onChangeSource && (
                     <Button
                         size="small"

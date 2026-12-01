@@ -24,6 +24,7 @@ import {
 } from "./components/StreamPlayer";
 import type {
     ActiveStreamInfo,
+    AudioBitrateKbps,
     CaptureSource,
     EngineStatus,
     HardwareCapabilitiesInfo,
@@ -98,6 +99,8 @@ export interface P2PSettingsSnapshot {
     defaultQuality: StreamQualityPreset;
     defaultLatencyMode: StreamLatencyMode;
     encoder: VideoEncoderKind;
+    defaultShareAudio: boolean;
+    audioBitrateKbps: AudioBitrateKbps;
     ffmpegPath: string;
 }
 
@@ -1269,7 +1272,9 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
             defaultEncoder={cfg.encoder}
             defaultQuality={cfg.defaultQuality}
             defaultLatencyMode={cfg.defaultLatencyMode}
-            onConfirm={async (source, fps, encoder, quality, latencyMode) => {
+            defaultShareAudio={cfg.defaultShareAudio}
+            audioBitrateKbps={cfg.audioBitrateKbps}
+            onConfirm={async (source, fps, encoder, quality, latencyMode, shareAudio) => {
                 if (!nativeApi || busy || currentVoiceChannelId !== targetChannelId) return;
                 const latestCfg = settingsGetter?.() ?? cfg;
                 busy = true;
@@ -1284,6 +1289,8 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                     encoder,
                     quality,
                     latencyMode,
+                    shareAudio,
+                    audioBitrateKbps: latestCfg.audioBitrateKbps,
                     signalingUrl: latestCfg.signalingUrl,
                 });
                 try {
@@ -1316,6 +1323,8 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                         encoder,
                         quality,
                         latencyMode,
+                        enableAudio: shareAudio,
+                        audioBitrateKbps: latestCfg.audioBitrateKbps,
                         ffmpegPath: latestCfg.ffmpegPath || undefined,
                     });
 

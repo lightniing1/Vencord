@@ -24,6 +24,7 @@ jobs:
         runs-on: ubuntu-latest
         outputs:
             needs_installer: ${{ steps.check_installer.outputs.needs_installer }}
+            needs_audio_helper: ${{ steps.check_audio_helper.outputs.needs_audio_helper }}
 
         steps:
             - name: Checkout fork
@@ -132,6 +133,72 @@ jobs:
                   else
                       echo "needs_installer=false" >> "$GITHUB_OUTPUT"
                   fi
+
+            - name: Check whether Windows audio helper needs building
+              id: check_audio_helper
+              env:
+                  GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+              run: |
+                  set -euo pipefail
+                  ASSETS=$(gh release view devbuild --json assets -q '.assets[].name' 2>/dev/null || echo "")
+                  CPP_CHANGED=false
+                  if [ "${{ github.event_name }}" = "push" ]; then
+                      BEFORE_SHA="${{ github.event.before }}"
+                      if [ -n "$BEFORE_SHA" ] && [[ ! "$BEFORE_SHA" =~ ^0+$ ]] && git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+                          if git diff --name-only "$BEFORE_SHA" HEAD | grep -qx "src/userplugins/p2pStream/audioCapture/p2p-audio-capture.cpp"; then
+                              CPP_CHANGED=true
+                          fi
+                      elif git rev-parse HEAD^ >/dev/null 2>&1; then
+                          if git diff --name-only HEAD^ HEAD | grep -qx "src/userplugins/p2pStream/audioCapture/p2p-audio-capture.cpp"; then
+                              CPP_CHANGED=true
+                          fi
+                      fi
+                  fi
+                  if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$CPP_CHANGED" = "true" ] || ! echo "$ASSETS" | grep -qx "p2p-audio-capture.exe" || ! echo "$ASSETS" | grep -qx "p2p-audio-capture.sha256"; then
+                      echo "needs_audio_helper=true" >> "$GITHUB_OUTPUT"
+                  else
+                      echo "needs_audio_helper=false" >> "$GITHUB_OUTPUT"
+                  fi
+
+    build-audio-helper-windows:
+        needs: [sync-and-release]
+        if: github.repository == 'lightniing1/Vencord' && needs.sync-and-release.outputs.needs_audio_helper == 'true'
+        runs-on: windows-latest
+        permissions:
+            contents: write
+
+        steps:
+            - name: Checkout fork
+              uses: actions/checkout@v4
+
+            - name: Setup MSVC x64
+              uses: ilammy/msvc-dev-cmd@v1
+              with:
+                  arch: amd64
+
+            - name: Build WASAPI process loopback audio helper
+              shell: cmd
+              run: |
+                  cl /nologo /std:c++17 /O2 /MT /EHsc /W4 /DUNICODE /D_UNICODE src\userplugins\p2pStream\audioCapture\p2p-audio-capture.cpp /Fe:p2p-audio-capture.exe ole32.lib user32.lib mmdevapi.lib avrt.lib
+
+            - name: Verify helper and compute SHA-256
+              shell: pwsh
+              run: |
+                  $ver = .\p2p-audio-capture.exe --version
+                  if ($LASTEXITCODE -ne 0 -or $ver.Trim() -ne "p2p-audio-capture 1.0.0") {
+                      throw "Unexpected helper version output: $ver"
+                  }
+                  $hash = (Get-FileHash -Path p2p-audio-capture.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+                  "$hash *p2p-audio-capture.exe" | Out-File -FilePath p2p-audio-capture.sha256 -Encoding ascii -NoNewline
+
+            - name: Upload audio helper binaries to devbuild release
+              shell: pwsh
+              env:
+                  GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+              run: |
+                  gh release upload devbuild --clobber --repo lightniing1/Vencord `
+                      p2p-audio-capture.exe `
+                      p2p-audio-capture.sha256
 
     build-installer-windows:
         needs: [sync-and-release]

@@ -2,6 +2,7 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import dgram from "node:dgram";
 import http from "node:http";
 import path from "node:path";
+import { ensureAudioHelper, resolveAudioHelper } from "./audioHelperManager";
 import {
     decryptPayload,
     deriveRoomKeys,
@@ -17,9 +18,12 @@ import {
     selectBestEncoder,
     type FfmpegCapabilities,
 } from "./ffmpegManager";
-import { HevcAuFramer, type FramedHevcAccessUnit } from "./hevcFramer";
+import { MpegTsMediaDemuxer, type FramedMediaPacket } from "./mpegtsDemuxer";
 import {
+    DEFAULT_AUDIO_BITRATE_KBPS,
     DEFAULT_HEVC_CODEC,
+    DEFAULT_OPUS_CHANNELS,
+    DEFAULT_OPUS_SAMPLE_RATE,
     isFreshTimestamp,
     isGlobalUnicastIpv6,
     isValidHevcCodec,
@@ -33,6 +37,7 @@ import {
     redactTelemetryString,
     type AcceptPayload,
     type ActiveStreamInfo,
+    type AudioBitrateKbps,
     type CaptureSourceKind,
     type ConcreteEncoderKind,
     type EngineRole,
@@ -102,11 +107,12 @@ interface HttpClientState {
 }
 
 interface LocalHttpBridge {
-    proc: ChildProcess;
+    proc: ChildProcess | null;
     server: http.Server;
     playerUrl: string;
     playerToken: string;
     readonly hasSentFrame: boolean;
+    writeMpegTs(chunk: Buffer): void;
     close(sync?: boolean): Promise<void>;
 }
 
@@ -121,6 +127,8 @@ interface WatchedStreamSession {
 export interface EngineCallbacks {
     /** Optional override for capture input args (used in automated tests when desktop duplication is unavailable). */
     captureInputOverride?: string[];
+    /** Optional override for audio capture input args (used in automated E2E audio tests). */
+    audioInputOverride?: string[];
     /** Force loopback `::1` for local self-tests on a single machine. */
     forceLoopbackIpv6?: boolean;
 }
@@ -335,6 +343,8 @@ export class P2PStreamEngine {
 
     // Streamer resources (lossless OS pipe fan-out — zero localhost UDP drops)
     private captureProc: ChildProcess | null = null;
+    private audioCaptureProc: ChildProcess | null = null;
+    private audioSilenceTimer: ReturnType<typeof setInterval> | null = null;
     private readonly viewerRelays = new Map<string, ViewerRelay>();
     private readonly reservedPorts = new Set<number>();
     private readonly seenJoinNonces = new Set<string>();
@@ -429,10 +439,15 @@ export class P2PStreamEngine {
 
     /** Returns cached real hardware encoder capabilities for the Share modal tooltip and dropdown. */
     async getHardwareCapabilities(customPath?: string): Promise<HardwareCapabilitiesInfo> {
-        const caps = this.ffmpegCaps ?? (await resolveFfmpeg(customPath));
+        const [caps, helperPath] = await Promise.all([
+            this.ffmpegCaps ? Promise.resolve(this.ffmpegCaps) : resolveFfmpeg(customPath),
+            resolveAudioHelper(),
+        ]);
+        const audioHelperReady = Boolean(helperPath);
         if (!caps) {
             return {
                 ffmpegReady: false,
+                audioHelperReady,
                 hasGfxcapture: false,
                 workingEncoders: [],
                 directD3d11Encoders: [],
@@ -442,6 +457,7 @@ export class P2PStreamEngine {
         this.ffmpegCaps = caps;
         return {
             ffmpegReady: true,
+            audioHelperReady,
             hasGfxcapture: caps.hasGfxcapture,
             workingEncoders: caps.workingEncoders,
             directD3d11Encoders: caps.directD3d11Encoders,
@@ -585,53 +601,64 @@ export class P2PStreamEngine {
             return new Promise<void>(resolve => server.close(() => resolve()));
         };
 
-        let proc: ChildProcess;
-        let getStderrTail: () => string;
-        try {
-            const spawned = this.spawnFfmpeg(
-                ffmpegPath,
-                [
-                    "-hide_banner",
-                    "-loglevel", "warning",
-                    "-fflags", "nobuffer",
-                    "-flags", "low_delay",
-                    "-probesize", "5000000",
-                    "-analyzeduration", "2500000",
-                    "-f", "mpegts",
-                    "-i", mpegtsInputUrl,
-                    "-c:v", "copy",
-                    "-bsf:v", "hevc_metadata=aud=insert",
-                    "-f", "hevc",
-                    "pipe:1",
-                ],
-                { pipeStdin, captureStdout: true },
-                err => {
-                    if (isAlive()) {
-                        onUnexpectedExit(-1, err.message);
+        let proc: ChildProcess | null = null;
+        let getStderrTail = () => "";
+        const demuxer = new MpegTsMediaDemuxer();
+        demuxer.on("error", err => {
+            if (isAlive()) {
+                this.lastError = `MPEG-TS demuxer error: ${err.message}`;
+            }
+        });
+
+        if (!pipeStdin) {
+            try {
+                const spawned = this.spawnFfmpeg(
+                    ffmpegPath,
+                    [
+                        "-hide_banner",
+                        "-loglevel", "warning",
+                        "-fflags", "nobuffer",
+                        "-flags", "low_delay",
+                        "-probesize", "5000000",
+                        "-analyzeduration", "2500000",
+                        "-f", "mpegts",
+                        "-i", mpegtsInputUrl,
+                        "-map", "0:v",
+                        "-map", "0:a?",
+                        "-c", "copy",
+                        "-f", "mpegts",
+                        "pipe:1",
+                    ],
+                    { pipeStdin: false, captureStdout: true },
+                    err => {
+                        if (isAlive()) {
+                            onUnexpectedExit(-1, err.message);
+                        }
                     }
-                }
-            );
-            proc = spawned.proc;
-            getStderrTail = spawned.getStderrTail;
-        } catch (err) {
-            await closeServer(false);
-            throw err;
+                );
+                proc = spawned.proc;
+                getStderrTail = spawned.getStderrTail;
+                proc.stdout!.pipe(demuxer);
+            } catch (err) {
+                demuxer.destroy();
+                await closeServer(false);
+                throw err;
+            }
         }
 
         let sentAnyFrame = false;
-        const framer = new HevcAuFramer();
-        framer.on("error", err => {
-            if (isAlive()) {
-                this.lastError = `HEVC framing error: ${err.message}`;
-            }
-        });
-        proc.stdout!.pipe(framer);
-
-        framer.on("data", (frame: FramedHevcAccessUnit) => {
+        demuxer.on("data", (frame: FramedMediaPacket) => {
             sentAnyFrame = true;
             for (const client of clients) {
                 const { res } = client;
                 if (res.writableEnded || res.destroyed) continue;
+
+                if (frame.isAudio) {
+                    if (!client.needsKeyframe && res.writableLength < 512 * 1024) {
+                        res.write(frame.data);
+                    }
+                    continue;
+                }
 
                 if (res.writableLength >= 2 * 1024 * 1024) {
                     client.needsKeyframe = true;
@@ -647,23 +674,25 @@ export class P2PStreamEngine {
 
         const close = async (sync = false) => {
             try {
-                proc.stdin?.end();
+                demuxer.destroy();
             } catch {
                 // ignore
             }
-            const killPromise = killProcessTree(proc, sync);
+            const killPromise = proc ? killProcessTree(proc, sync) : Promise.resolve();
             const serverPromise = closeServer(sync);
             if (!sync) {
                 await Promise.all([killPromise, serverPromise]);
             }
         };
 
-        proc.once("exit", code => {
-            void closeServer(false);
-            if (isAlive()) {
-                onUnexpectedExit(code, getStderrTail());
-            }
-        });
+        if (proc) {
+            proc.once("exit", code => {
+                void closeServer(false);
+                if (isAlive()) {
+                    onUnexpectedExit(code, getStderrTail());
+                }
+            });
+        }
 
         return {
             proc,
@@ -672,6 +701,11 @@ export class P2PStreamEngine {
             playerToken: token,
             get hasSentFrame() {
                 return sentAnyFrame;
+            },
+            writeMpegTs(chunk: Buffer) {
+                if (!demuxer.destroyed && !demuxer.writableEnded) {
+                    demuxer.write(chunk);
+                }
             },
             close,
         };
@@ -950,11 +984,52 @@ export class P2PStreamEngine {
                 opts.latencyMode === "max_fidelity" ? "max_fidelity" : "low_latency";
             const srtLatencyUs = latencyMode === "max_fidelity" ? SRT_LATENCY_FIDELITY_US : SRT_LATENCY_LOW_US;
 
+            const audioBitrateKbps: AudioBitrateKbps =
+                opts.audioBitrateKbps === 128 ||
+                opts.audioBitrateKbps === 192 ||
+                opts.audioBitrateKbps === 256 ||
+                opts.audioBitrateKbps === 320
+                    ? opts.audioBitrateKbps
+                    : DEFAULT_AUDIO_BITRATE_KBPS;
+
+            const wantAudio =
+                this.callbacks.captureInputOverride && !this.callbacks.audioInputOverride
+                    ? opts.enableAudio === true
+                    : opts.enableAudio !== false &&
+                      (Boolean(this.callbacks.audioInputOverride) || process.platform === "win32");
+            let audioEnabled = false;
+            let audioProc: ChildProcess | null = null;
+
+            if (wantAudio && this.callbacks.audioInputOverride) {
+                audioEnabled = true;
+            } else if (wantAudio && process.platform === "win32") {
+                const helperPath = await ensureAudioHelper();
+                if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
+                if (helperPath) {
+                    const helperArgs =
+                        sourceKind === "window" && windowHwnd
+                            ? ["--hwnd", windowHwnd]
+                            : ["--exclude-pid", String(process.pid)];
+                    try {
+                        audioProc = spawn(helperPath, helperArgs, {
+                            stdio: ["pipe", "pipe", "pipe"],
+                            windowsHide: true,
+                            shell: false,
+                        });
+                        this.audioCaptureProc = audioProc;
+                        audioEnabled = true;
+                    } catch {
+                        audioProc = null;
+                        audioEnabled = false;
+                    }
+                }
+            }
+
             const keys = deriveRoomKeys(opts.groupKey, opts.channelId);
             const streamId = randomToken(16);
             const streamerSecret = randomToken(32);
 
-            // 1. Spawn single capture + HEVC encode process writing lossless MPEG-TS to stdout (`pipe:1`)
+            // 1. Spawn single capture + HEVC (+ optional Opus) encode process writing MPEG-TS to stdout (`pipe:1`)
             const captureArgs = this.buildCaptureArgs(
                 sourceKind,
                 monitorIdx,
@@ -963,12 +1038,14 @@ export class P2PStreamEngine {
                 encoder,
                 quality,
                 latencyMode,
-                caps
+                caps,
+                audioEnabled,
+                audioBitrateKbps
             );
             const { proc: captureProc, getStderrTail } = this.spawnFfmpeg(
                 caps.binaryPath,
                 captureArgs,
-                { captureStdout: true },
+                { pipeStdin: Boolean(audioProc), captureStdout: true },
                 err => {
                     if (gen === this.broadcastGen) {
                         this.lastError = `Failed to spawn capture FFmpeg: ${err.message}`;
@@ -977,6 +1054,70 @@ export class P2PStreamEngine {
                 }
             );
             this.captureProc = captureProc;
+
+            if (audioProc && captureProc.stdin) {
+                const silenceFrame = Buffer.alloc(3840); // 20 ms @ 48 kHz stereo s16le
+                let pcmResidual = 0;
+                const startSilenceFallback = () => {
+                    if (this.audioSilenceTimer || gen !== this.broadcastGen || this.captureProc !== captureProc) return;
+                    const stdinInit = captureProc.stdin;
+                    if (pcmResidual !== 0 && stdinInit && !stdinInit.destroyed && stdinInit.writable) {
+                        stdinInit.write(Buffer.alloc((4 - pcmResidual) % 4));
+                        pcmResidual = 0;
+                    }
+                    const fallbackStartUs = process.hrtime.bigint() / 1000n;
+                    let sentFrames = 0n;
+                    this.audioSilenceTimer = setInterval(() => {
+                        const stdin = captureProc.stdin;
+                        if (gen !== this.broadcastGen || !stdin || stdin.destroyed || !stdin.writable) {
+                            if (this.audioSilenceTimer) {
+                                clearInterval(this.audioSilenceTimer);
+                                this.audioSilenceTimer = null;
+                            }
+                            return;
+                        }
+                        const elapsedUs = process.hrtime.bigint() / 1000n - fallbackStartUs;
+                        const targetFrames = elapsedUs / 20_000n;
+                        const deficit = Number(targetFrames - sentFrames);
+                        const batchCount = Math.min(5, Math.max(0, deficit));
+                        for (let i = 0; i < batchCount && stdin.writableLength < 65_536; i++) {
+                            stdin.write(silenceFrame);
+                            sentFrames++;
+                        }
+                        if (deficit > 10) {
+                            sentFrames = targetFrames;
+                        }
+                    }, 15);
+                    this.audioSilenceTimer.unref?.();
+                };
+
+                audioProc.stdin?.on("error", () => {});
+                audioProc.stdout?.on("error", () => {});
+                audioProc.stderr?.on("data", () => {});
+                audioProc.stdout?.on("data", (pcm: Buffer) => {
+                    const stdin = captureProc.stdin;
+                    if (stdin && !stdin.destroyed && stdin.writable && stdin.writableLength < 262_144) {
+                        pcmResidual = (pcmResidual + pcm.length) % 4;
+                        stdin.write(pcm);
+                    }
+                });
+                audioProc.once("error", () => {
+                    if (this.audioCaptureProc === audioProc) {
+                        this.audioCaptureProc = null;
+                    }
+                    startSilenceFallback();
+                });
+                audioProc.once("exit", () => {
+                    if (this.audioCaptureProc === audioProc) {
+                        this.audioCaptureProc = null;
+                        startSilenceFallback();
+                    }
+                });
+                if (audioProc.exitCode !== null && this.audioCaptureProc === audioProc) {
+                    this.audioCaptureProc = null;
+                    startSilenceFallback();
+                }
+            }
 
             // 2. Lossless 188-byte-aligned MPEG-TS fan-out directly into local preview & viewer SRT relay stdin pipes
             let tsResidual: Buffer = Buffer.alloc(0);
@@ -1014,15 +1155,7 @@ export class P2PStreamEngine {
                         stdin.write(toSend);
                     }
                 }
-                const previewStdin = this.previewBridge?.proc.stdin;
-                if (
-                    previewStdin &&
-                    !previewStdin.destroyed &&
-                    previewStdin.writable &&
-                    previewStdin.writableLength < PIPE_BACKPRESSURE_LIMIT_BYTES
-                ) {
-                    previewStdin.write(toSend);
-                }
+                this.previewBridge?.writeMpegTs(toSend);
             });
 
             captureProc.once("exit", code => {
@@ -1047,6 +1180,10 @@ export class P2PStreamEngine {
                 height: 0,
                 fps,
                 hasIpv6: ipv6 !== null,
+                hasAudio: audioEnabled,
+                audioCodec: audioEnabled ? "opus" : undefined,
+                audioSampleRate: audioEnabled ? DEFAULT_OPUS_SAMPLE_RATE : undefined,
+                audioChannels: audioEnabled ? DEFAULT_OPUS_CHANNELS : undefined,
                 issuedAt: Date.now(),
             });
 
@@ -1174,7 +1311,7 @@ export class P2PStreamEngine {
             if (
                 gen !== this.broadcastGen ||
                 !this.broadcastActive ||
-                bridge.proc.exitCode !== null ||
+                (bridge.proc && bridge.proc.exitCode !== null) ||
                 (!this.previewUiActive && this.webrtcHostRefCount <= 0)
             ) {
                 await bridge.close();
@@ -1327,7 +1464,9 @@ export class P2PStreamEngine {
         encoder: ConcreteEncoderKind,
         quality: StreamQualityPreset,
         latencyMode: StreamLatencyMode,
-        caps: FfmpegCapabilities
+        caps: FfmpegCapabilities,
+        audioEnabled: boolean,
+        audioBitrateKbps: AudioBitrateKbps
     ): string[] {
         const isFidelity = latencyMode === "max_fidelity";
         const profile = QUALITY_PROFILES[quality] ?? QUALITY_PROFILES.high;
@@ -1343,34 +1482,45 @@ export class P2PStreamEngine {
         // QSV maps BGRA to 4:4:4 (RGB4) which conflicts with `-profile:v main`; feed NV12 to QSV instead.
         const acceptsBgraDirectly = encoder === "hevc_nvenc" || encoder === "hevc_amf";
 
+        const audioInputArgs = !audioEnabled
+            ? []
+            : this.callbacks.audioInputOverride
+              ? this.callbacks.audioInputOverride
+              : ["-thread_queue_size", "512", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"];
+
         let inputArgs: string[];
         let needYuv420pFlag = true;
+        let usesFilterComplex = false;
 
         if (this.callbacks.captureInputOverride) {
-            inputArgs = this.callbacks.captureInputOverride;
+            inputArgs = [...this.callbacks.captureInputOverride, ...audioInputArgs];
         } else if (process.platform === "win32" && caps.hasGfxcapture) {
+            usesFilterComplex = true;
             // Windows Graphics Capture (FFmpeg 8.1+): zero-copy GPU when display GPU == encoder GPU,
             // cross-GPU native BGRA download for NVENC/AMF, NV12 for QSV, or YUV420p for software libx265.
             const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
             const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${fps}:width=-2:height=-2:resize_mode=scale_aspect`;
+            const vLabel = audioEnabled ? "[vout]" : "";
             if (useDirectD3d11) {
-                inputArgs = ["-filter_complex", baseFilter, "-r", String(fps)];
+                inputArgs = [...audioInputArgs, "-filter_complex", `${baseFilter}${vLabel}`, "-r", String(fps)];
                 needYuv420pFlag = false;
             } else if (acceptsBgraDirectly) {
-                inputArgs = ["-filter_complex", `${baseFilter},hwdownload,format=bgra`, "-r", String(fps)];
+                inputArgs = [...audioInputArgs, "-filter_complex", `${baseFilter},hwdownload,format=bgra${vLabel}`, "-r", String(fps)];
                 needYuv420pFlag = false;
             } else if (encoder === "hevc_qsv") {
                 inputArgs = [
+                    ...audioInputArgs,
                     "-filter_complex",
-                    `${baseFilter},hwdownload,format=bgra,format=nv12`,
+                    `${baseFilter},hwdownload,format=bgra,format=nv12${vLabel}`,
                     "-r",
                     String(fps),
                 ];
                 needYuv420pFlag = false;
             } else {
                 inputArgs = [
+                    ...audioInputArgs,
                     "-filter_complex",
-                    `${baseFilter},hwdownload,format=bgra,format=yuv420p`,
+                    `${baseFilter},hwdownload,format=bgra,format=yuv420p${vLabel}`,
                     "-r",
                     String(fps),
                 ];
@@ -1382,17 +1532,40 @@ export class P2PStreamEngine {
                     "-framerate", String(fps),
                     "-draw_mouse", "1",
                     "-i", `hwnd=${windowHwnd}`,
+                    ...audioInputArgs,
                     "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
                 ];
             } else {
+                usesFilterComplex = true;
+                const vLabel = audioEnabled ? "[vout]" : "";
                 inputArgs = [
+                    ...audioInputArgs,
                     "-filter_complex",
-                    `ddagrab=output_idx=${monitorIdx}:framerate=${fps},hwdownload,format=bgra,format=yuv420p`,
+                    `ddagrab=output_idx=${monitorIdx}:framerate=${fps},hwdownload,format=bgra,format=yuv420p${vLabel}`,
                 ];
             }
         } else {
-            inputArgs = ["-f", "x11grab", "-framerate", String(fps), "-i", process.env.DISPLAY || ":0.0"];
+            inputArgs = ["-f", "x11grab", "-framerate", String(fps), "-i", process.env.DISPLAY || ":0.0", ...audioInputArgs];
         }
+
+        const mapArgs: string[] = audioEnabled
+            ? usesFilterComplex
+                ? ["-map", "[vout]", "-map", "0:a:0"]
+                : ["-map", "0:v:0", "-map", "1:a:0"]
+            : [];
+
+        const audioEncoderArgs: string[] = audioEnabled
+            ? [
+                  "-c:a", "libopus",
+                  "-b:a", `${audioBitrateKbps}k`,
+                  "-vbr", "on",
+                  "-compression_level", "5",
+                  "-application", "audio",
+                  "-frame_duration", "20",
+                  "-ar", "48000",
+                  "-ac", "2",
+              ]
+            : ["-an"];
 
         const encoderArgs: string[] = [];
         if (needYuv420pFlag) {
@@ -1479,7 +1652,11 @@ export class P2PStreamEngine {
             "-hide_banner",
             "-loglevel", "warning",
             ...inputArgs,
+            ...mapArgs,
             ...encoderArgs,
+            ...audioEncoderArgs,
+            "-pes_payload_size", "0",
+            "-flush_packets", "1",
             "-mpegts_flags", "+resend_headers",
             "-f", "mpegts",
             "pipe:1",
@@ -1648,6 +1825,8 @@ export class P2PStreamEngine {
                     "-analyzeduration", "2500000",
                     "-f", "mpegts",
                     "-i", "pipe:0",
+                    "-map", "0:v",
+                    "-map", "0:a?",
                     "-c", "copy",
                     "-f", "mpegts",
                     srtUrl,
@@ -1833,7 +2012,7 @@ export class P2PStreamEngine {
                 watchClosed = true;
                 return rawCloseBridge(sync);
             };
-            if (abort.signal.aborted || bridge.proc.exitCode !== null || this.watchedStreams.size >= MAX_WATCHED_STREAMS) {
+            if (abort.signal.aborted || (bridge.proc && bridge.proc.exitCode !== null) || this.watchedStreams.size >= MAX_WATCHED_STREAMS) {
                 await bridge.close();
                 throw new Error("Watch request cancelled.");
             }
@@ -2039,6 +2218,21 @@ export class P2PStreamEngine {
         this.reservedPorts.clear();
         this.seenJoinNonces.clear();
         this.pendingWebRtcJoins.length = 0;
+
+        if (this.audioSilenceTimer) {
+            clearInterval(this.audioSilenceTimer);
+            this.audioSilenceTimer = null;
+        }
+        if (this.audioCaptureProc) {
+            const audioProc = this.audioCaptureProc;
+            this.audioCaptureProc = null;
+            try {
+                audioProc.stdin?.end();
+            } catch {
+                // ignore
+            }
+            kills.push(killProcessTree(audioProc, syncKill));
+        }
 
         if (this.captureProc) {
             const proc = this.captureProc;

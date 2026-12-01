@@ -5,8 +5,15 @@
 
 export const FRAME_HEADER_BYTES = 13;
 export const FRAME_FLAG_KEYFRAME = 0x01;
+export const FRAME_FLAG_AUDIO = 0x02;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+export const MAX_AUDIO_PACKET_BYTES = 4096;
 export const DEFAULT_HEVC_CODEC = "hev1.1.6.L153.90"; // Main Profile, Level 5.1 (up to 4K60)
+export const DEFAULT_OPUS_SAMPLE_RATE = 48_000;
+export const DEFAULT_OPUS_CHANNELS = 2;
+export const DEFAULT_AUDIO_BITRATE_KBPS = 192;
+
+export type AudioBitrateKbps = 128 | 192 | 256 | 320;
 
 export type EngineRole = "idle" | "streaming" | "watching";
 
@@ -86,6 +93,7 @@ export interface WebRtcWatchOptions {
 
 export interface HardwareCapabilitiesInfo {
     ffmpegReady: boolean;
+    audioHelperReady?: boolean;
     hasGfxcapture: boolean;
     workingEncoders: ConcreteEncoderKind[];
     directD3d11Encoders: ConcreteEncoderKind[];
@@ -118,6 +126,10 @@ export interface StreamMeta {
     fps: number;
     /** True when the streamer has a global unicast IPv6 address capable of Tier 1 SRT Rendezvous. */
     hasIpv6?: boolean;
+    hasAudio?: boolean;
+    audioCodec?: string;
+    audioSampleRate?: number;
+    audioChannels?: number;
     issuedAt: number;
 }
 
@@ -201,6 +213,8 @@ export interface StartStreamOptions {
     encoder: VideoEncoderKind;
     quality?: StreamQualityPreset;
     latencyMode?: StreamLatencyMode;
+    enableAudio?: boolean;
+    audioBitrateKbps?: AudioBitrateKbps;
     ffmpegPath?: string;
 }
 

@@ -84,7 +84,7 @@ async function enumerateSources(
         return displays.map((d, index) => ({
             id: `screen:${index}:0`,
             kind: "screen",
-            name: `Screen ${index + 1} (${d.size.width}x${d.size.height})${d.id === primaryDisplay.id ? " — Primary" : ""}`,
+            name: `Screen ${index + 1} (${d.size.width}x${d.size.height})${d.id === primaryDisplay.id ? " (Primary)" : ""}`,
             displayIndex: index,
             width: d.size.width,
             height: d.size.height,
@@ -116,7 +116,7 @@ async function enumerateSources(
             results.push({
                 id: src.id,
                 kind: "screen",
-                name: `${src.name || `Screen ${displayIndex + 1}`}${resText}${isPrimary ? " — Primary" : ""}`,
+                name: `${src.name || `Screen ${displayIndex + 1}`}${resText}${isPrimary ? " (Primary)" : ""}`,
                 displayIndex,
                 width: disp?.size.width,
                 height: disp?.size.height,

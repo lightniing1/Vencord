@@ -13,7 +13,12 @@ import { ScreenshareIcon } from "@components/Icons";
 import { Paragraph } from "@components/Paragraph";
 import definePlugin, { OptionType, type PluginNative } from "@utils/types";
 import type { User } from "@vencord/discord-types";
-import { Menu, React, showToast, TextInput, useState } from "@webpack/common";
+import { MediaEngineStore, Menu, React, showToast, TextInput, useState, useStateFromStores } from "@webpack/common";
+import {
+    getDiscordStreamAudioState,
+    setDiscordStreamVolume,
+    toggleDiscordStreamMute,
+} from "./audioPlayer";
 import {
     applyAppStreamingSync,
     generateRandomGroupKey,
@@ -37,7 +42,7 @@ import {
     stopWatchingRemoteStream,
     watchRemoteStream,
 } from "./p2pStore";
-import type { StreamLatencyMode, StreamQualityPreset, VideoEncoderKind } from "./protocol";
+import type { AudioBitrateKbps, StreamLatencyMode, StreamQualityPreset, VideoEncoderKind } from "./protocol";
 import style from "./styles.css?managed";
 
 function GroupKeySetting({ value, onChange }: { value: string; onChange: (v: string) => void }) {
@@ -159,6 +164,21 @@ const settings = definePluginSettings({
             { label: "Software (libx265)", value: "libx265" },
         ],
     },
+    defaultShareAudio: {
+        type: OptionType.BOOLEAN,
+        description: "Share application or system audio by default when starting a P2P stream",
+        default: true,
+    },
+    audioBitrateKbps: {
+        type: OptionType.SELECT,
+        description: "Opus stereo audio bitrate for shared streams",
+        options: [
+            { label: "128 kbps (Standard)", value: 128 },
+            { label: "192 kbps (Recommended)", value: 192, default: true },
+            { label: "256 kbps (High Fidelity)", value: 256 },
+            { label: "320 kbps (Studio)", value: 320 },
+        ],
+    },
     ffmpegPath: {
         type: OptionType.STRING,
         description: "Optional absolute local path to ffmpeg binary (leave blank to auto-detect or auto-download on first use)",
@@ -171,20 +191,76 @@ function getNative(): P2PNativeApi | null {
     return (VencordNative.pluginHelpers.P2PStream as PluginNative<typeof import("./native")>) ?? null;
 }
 
-const getPluginSettings = () => ({
-    shareMode: (settings.store.shareMode || "ask") as ShareMode,
-    signalingUrl: settings.store.signalingUrl,
-    groupKey: settings.store.groupKey,
-    defaultFps: Number(settings.store.defaultFps) || 60,
-    defaultQuality: (settings.store.defaultQuality || "high") as StreamQualityPreset,
-    defaultLatencyMode: (settings.store.defaultLatencyMode || "low_latency") as StreamLatencyMode,
-    encoder: (settings.store.encoder || "auto") as VideoEncoderKind,
-    ffmpegPath: settings.store.ffmpegPath,
-});
+const getPluginSettings = () => {
+    const rawBitrate = Number(settings.store.audioBitrateKbps);
+    const audioBitrateKbps: AudioBitrateKbps =
+        rawBitrate === 128 || rawBitrate === 192 || rawBitrate === 256 || rawBitrate === 320 ? rawBitrate : 192;
+    return {
+        shareMode: (settings.store.shareMode || "ask") as ShareMode,
+        signalingUrl: settings.store.signalingUrl,
+        groupKey: settings.store.groupKey,
+        defaultFps: Number(settings.store.defaultFps) || 60,
+        defaultQuality: (settings.store.defaultQuality || "high") as StreamQualityPreset,
+        defaultLatencyMode: (settings.store.defaultLatencyMode || "low_latency") as StreamLatencyMode,
+        encoder: (settings.store.encoder || "auto") as VideoEncoderKind,
+        defaultShareAudio: settings.store.defaultShareAudio !== false,
+        audioBitrateKbps,
+        ffmpegPath: settings.store.ffmpegPath,
+    };
+};
+
+function hasMenuItemId(nodes: React.ReactNode[], targetIds: Set<string>): boolean {
+    for (const node of nodes) {
+        if (Array.isArray(node)) {
+            if (hasMenuItemId(node, targetIds)) return true;
+            continue;
+        }
+        if (React.isValidElement(node)) {
+            const props = node.props as { id?: unknown; children?: React.ReactNode } | null;
+            if (typeof props?.id === "string" && targetIds.has(props.id)) return true;
+            const nested = props?.children;
+            const nestedArr = Array.isArray(nested) ? nested : nested != null ? [nested] : [];
+            if (nestedArr.length > 0 && hasMenuItemId(nestedArr, targetIds)) return true;
+        }
+    }
+    return false;
+}
+
+function P2PMenuStreamVolumeSlider({
+    userId,
+    sliderProps,
+    sliderRef,
+}: {
+    userId: string;
+    sliderProps: Record<string, unknown>;
+    sliderRef: React.Ref<unknown>;
+}) {
+    const audioState = useStateFromStores(
+        [MediaEngineStore],
+        () => getDiscordStreamAudioState(userId),
+        [userId],
+        (a, b) => a.volume === b.volume && a.muted === b.muted && a.deaf === b.deaf
+    );
+    const maxVol = Math.max(200, Math.ceil(audioState.volume / 50) * 50);
+    return (
+        <Menu.MenuSliderControl
+            {...sliderProps}
+            ref={sliderRef}
+            value={audioState.muted ? 0 : audioState.volume}
+            minValue={0}
+            maxValue={maxVol}
+            onChange={(val: number) => {
+                if (audioState.muted && val > 0) toggleDiscordStreamMute(userId);
+                setDiscordStreamVolume(userId, val);
+            }}
+        />
+    );
+}
 
 const userContextPatch: NavContextMenuPatchCallback = (children, props: { user?: User }) => {
     const user = props?.user;
     if (!user) return;
+    if (hasMenuItemId(children, new Set(["vc-p2p-watch-or-preview"]))) return;
     const info = getStreamForContextMenu(user.id);
     if (!info) return;
 
@@ -196,9 +272,14 @@ const userContextPatch: NavContextMenuPatchCallback = (children, props: { user?:
           ? `Stop Watching P2P Stream (${info.sourceName})`
           : `Watch P2P Stream (${info.sourceName})`;
 
+    const showStreamAudioItems =
+        !info.isSelf && !hasMenuItemId(children, new Set(["stream-volume", "mute-stream", "vc-p2p-stream-volume"]));
+    const isMuted = showStreamAudioItems ? getDiscordStreamAudioState(user.id).muted : false;
+
     children.push(
-        <Menu.MenuSeparator />,
+        <Menu.MenuSeparator key="vc-p2p-menu-sep" />,
         <Menu.MenuItem
+            key="vc-p2p-watch-or-preview"
             id="vc-p2p-watch-or-preview"
             label={label}
             icon={ScreenshareIcon}
@@ -216,10 +297,34 @@ const userContextPatch: NavContextMenuPatchCallback = (children, props: { user?:
         ...(info.isSelf
             ? [
                   <Menu.MenuItem
+                      key="vc-p2p-change-source"
                       id="vc-p2p-change-source"
                       label="Change Window / Screen"
                       icon={ScreenshareIcon}
                       action={() => openChangeSourcePicker()}
+                  />,
+              ]
+            : []),
+        ...(showStreamAudioItems
+            ? [
+                  <Menu.MenuCheckboxItem
+                      key="vc-p2p-mute-stream"
+                      id="vc-p2p-mute-stream"
+                      label="Mute Stream"
+                      checked={isMuted}
+                      action={() => toggleDiscordStreamMute(user.id)}
+                  />,
+                  <Menu.MenuControlItem
+                      id="vc-p2p-stream-volume"
+                      key="vc-p2p-stream-volume"
+                      label="Stream Volume"
+                      control={(controlProps, ref) => (
+                          <P2PMenuStreamVolumeSlider
+                              userId={user.id}
+                              sliderProps={controlProps as Record<string, unknown>}
+                              sliderRef={ref}
+                          />
+                      )}
                   />,
               ]
             : [])

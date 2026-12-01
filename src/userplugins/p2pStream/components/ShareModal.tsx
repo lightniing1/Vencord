@@ -6,6 +6,7 @@
 
 import { Button } from "@components/Button";
 import { Flex } from "@components/Flex";
+import { FormSwitch } from "@components/FormSwitch";
 import { Grid } from "@components/Grid";
 import { Heading } from "@components/Heading";
 import { Paragraph } from "@components/Paragraph";
@@ -13,6 +14,7 @@ import { Text } from "@components/Text";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { Clickable, Modal, React, Select, TabBar, Tooltip, useEffect, useMemo, useRef, useState } from "@webpack/common";
 import {
+    type AudioBitrateKbps,
     DEFAULT_HEVC_CODEC,
     type CaptureSource,
     type CaptureSourceKind,
@@ -32,12 +34,15 @@ export interface ShareModalProps extends RenderModalProps {
     defaultEncoder: VideoEncoderKind;
     defaultQuality: StreamQualityPreset;
     defaultLatencyMode: StreamLatencyMode;
+    defaultShareAudio: boolean;
+    audioBitrateKbps: AudioBitrateKbps;
     onConfirm: (
         source: CaptureSource,
         fps: number,
         encoder: VideoEncoderKind,
         quality: StreamQualityPreset,
-        latencyMode: StreamLatencyMode
+        latencyMode: StreamLatencyMode,
+        shareAudio: boolean
     ) => void;
 }
 
@@ -73,6 +78,8 @@ export function ShareModal({
     defaultEncoder,
     defaultQuality,
     defaultLatencyMode,
+    defaultShareAudio,
+    audioBitrateKbps,
     onConfirm,
     ...modalProps
 }: ShareModalProps) {
@@ -87,6 +94,7 @@ export function ShareModal({
     const [encoder, setEncoder] = useState<VideoEncoderKind>(defaultEncoder);
     const [quality, setQuality] = useState<StreamQualityPreset>(defaultQuality);
     const [latencyMode, setLatencyMode] = useState<StreamLatencyMode>(defaultLatencyMode);
+    const [shareAudio, setShareAudio] = useState<boolean>(defaultShareAudio);
 
     const tabRef = useRef<CaptureSourceKind>(tab);
     tabRef.current = tab;
@@ -203,7 +211,8 @@ export function ShareModal({
                       .join(", ")
                 : "None detected";
         const captureLabel = caps.hasGfxcapture ? "Windows Graphics Capture (GPU)" : "GDI / DXGI Fallback";
-        return `Working Encoders: ${encList}\nDecoder: ${decoderStatus}\nCapture: ${captureLabel}`;
+        const audioLabel = caps.audioHelperReady ? "WASAPI Process Loopback (Ready)" : "WASAPI Helper (Auto-download on stream)";
+        return `Working Encoders: ${encList}\nDecoder: ${decoderStatus}\nCapture: ${captureLabel}\nAudio: ${audioLabel}`;
     }, [caps, decoderStatus]);
 
     const visibleSources = useMemo(() => sources.filter(s => s.kind === tab), [sources, tab]);
@@ -214,7 +223,7 @@ export function ShareModal({
 
     const submit = (src: CaptureSource | null) => {
         if (!src || loading) return;
-        onConfirm(src, fps, encoder, quality, latencyMode);
+        onConfirm(src, fps, encoder, quality, latencyMode, shareAudio);
         modalProps.onClose();
     };
 
@@ -377,6 +386,20 @@ export function ShareModal({
                             serialize={String}
                         />
                     </div>
+                </div>
+
+                <div className="vc-p2p-audio-switch-row">
+                    <FormSwitch
+                        title="Share Audio"
+                        description={
+                            tab === "window"
+                                ? `App audio only (Opus ${audioBitrateKbps} kbps stereo)`
+                                : `System audio, Discord excluded (Opus ${audioBitrateKbps} kbps stereo)`
+                        }
+                        value={shareAudio}
+                        onChange={setShareAudio}
+                        hideBorder
+                    />
                 </div>
             </div>
         </Modal>
