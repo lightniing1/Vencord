@@ -29,6 +29,7 @@ import {
     type TransportTier,
 } from "../protocol";
 import { p2pTelemetry } from "../telemetry";
+import { SharpVideoRenderer } from "../videoRenderer";
 import type { WebRtcMetaSnapshot, WebRtcStreamViewer } from "../webrtcTransport";
 
 const logger = new Logger("P2PStream:Stage");
@@ -246,7 +247,8 @@ function StreamTile({
         let lastFpsVal = 0;
         let lastH = 0;
         let lastDimsStr = "";
-        let cachedCtx: CanvasRenderingContext2D | null = null;
+        let renderer: SharpVideoRenderer | null = null;
+        let rendererCanvas: HTMLCanvasElement | null = null;
         let recoveries = 0;
         let totalRecoveries = 0;
         let healthyFramesSinceRecovery = 0;
@@ -294,6 +296,9 @@ function StreamTile({
             closed = true;
             clearTimers();
             pacer.clear();
+            renderer?.dispose();
+            renderer = null;
+            rendererCanvas = null;
             setError(msg);
             abort.abort();
             void reader?.cancel().catch(() => {});
@@ -353,13 +358,12 @@ function StreamTile({
             try {
                 const canvas = canvasRef.current;
                 if (canvas) {
-                    if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-                        canvas.width = frame.displayWidth;
-                        canvas.height = frame.displayHeight;
-                        cachedCtx = canvas.getContext("2d", { alpha: false });
+                    if (!renderer || rendererCanvas !== canvas) {
+                        renderer?.dispose();
+                        renderer = new SharpVideoRenderer(canvas);
+                        rendererCanvas = canvas;
                     }
-                    cachedCtx ??= canvas.getContext("2d", { alpha: false });
-                    cachedCtx?.drawImage(frame, 0, 0);
+                    renderer.draw(frame);
 
                     if (frame.displayHeight !== lastH) {
                         lastH = frame.displayHeight;
@@ -638,6 +642,9 @@ function StreamTile({
             closed = true;
             clearTimers();
             pacer.clear();
+            renderer?.dispose();
+            renderer = null;
+            rendererCanvas = null;
             abort.abort();
             void reader?.cancel().catch(() => {});
             unsubscribeRtcFrames?.();

@@ -81,9 +81,9 @@ const JOIN_POLL_MS = 1_000;
 const ACCEPT_TIMEOUT_MS = 15_000;
 
 const QUALITY_PROFILES: Record<StreamQualityPreset, { cq: number; maxrateKbps: number }> = {
-    balanced: { cq: 22, maxrateKbps: 12_000 },
-    high: { cq: 18, maxrateKbps: 20_000 },
-    ultra: { cq: 15, maxrateKbps: 35_000 },
+    balanced: { cq: 20, maxrateKbps: 12_000 },
+    high: { cq: 16, maxrateKbps: 20_000 },
+    ultra: { cq: 13, maxrateKbps: 35_000 },
 };
 
 const MAX_THUMBNAIL_CHARS = 10_000;
@@ -1569,9 +1569,9 @@ export class P2PStreamEngine {
     ): string[] {
         const isFidelity = latencyMode === "max_fidelity";
         const profile = QUALITY_PROFILES[quality] ?? QUALITY_PROFILES.high;
-        const gop = isFidelity ? fps * 2 : fps;
+        const gop = isFidelity ? fps * 3 : fps * 2;
         const maxrateKbps = profile.maxrateKbps;
-        const bufsizeKbps = Math.max(1000, Math.round(maxrateKbps / (isFidelity ? 4 : 10)));
+        const bufsizeKbps = Math.max(2000, Math.round(maxrateKbps / (isFidelity ? 1 : 2)));
 
         const useDirectD3d11 =
             !this.callbacks.captureInputOverride &&
@@ -1592,7 +1592,7 @@ export class P2PStreamEngine {
             // before hwdownload (zero-copy GPU when display GPU == encoder GPU).
             const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
             const captureMaxFps = Math.min(240, fps * 2 + 30);
-            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${captureMaxFps}:width=-2:height=-2:resize_mode=scale_aspect,fps=${fps}:round=near`;
+            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${captureMaxFps}:width=-2:height=-2:resize_mode=scale_aspect:scale_mode=bicubic,fps=${fps}:round=near`;
             if (useDirectD3d11) {
                 inputArgs = ["-filter_complex", baseFilter];
                 needYuv420pFlag = false;
@@ -1646,19 +1646,21 @@ export class P2PStreamEngine {
 
         if (encoder === "hevc_nvenc") {
             encoderArgs.push(
-                "-preset", isFidelity ? "p6" : "p4",
+                "-preset", isFidelity ? "p6" : "p5",
                 "-tune", isFidelity ? "ll" : "ull",
                 "-rc", "vbr",
                 "-cq", String(profile.cq),
                 "-b:v", "0",
                 "-maxrate", `${maxrateKbps}k`,
                 "-bufsize", `${bufsizeKbps}k`,
+                "-qp_cb_offset", "-3",
+                "-qp_cr_offset", "-3",
                 "-spatial-aq", "1",
                 "-aq-strength", "8",
                 "-forced-idr", "1"
             );
             if (isFidelity) {
-                encoderArgs.push("-multipass", "qres", "-temporal-aq", "1");
+                encoderArgs.push("-multipass", "qres", "-temporal-aq", "1", "-rc-lookahead", "10");
             } else {
                 encoderArgs.push("-zerolatency", "1", "-multipass", "disabled");
             }
@@ -1671,10 +1673,11 @@ export class P2PStreamEngine {
                 "-maxrate", `${maxrateKbps}k`,
                 "-bufsize", `${bufsizeKbps}k`,
                 "-vbaq", "1",
+                "-high_motion_quality_boost_enable", "1",
                 "-header_insertion_mode", "idr"
             );
             if (isFidelity) {
-                encoderArgs.push("-high_motion_quality_boost_enable", "1");
+                encoderArgs.push("-preanalysis", "1", "-pa_paq_mode", "caq", "-pa_taq_mode", "1");
             } else {
                 encoderArgs.push("-async_depth", "1");
             }
@@ -1683,13 +1686,16 @@ export class P2PStreamEngine {
                 "-preset", isFidelity ? "faster" : "veryfast",
                 "-scenario", "displayremoting",
                 "-extbrc", "1",
+                "-rdo", "1",
+                "-mbbrc", "1",
+                "-p_strategy", "2",
                 "-global_quality", String(profile.cq),
                 "-maxrate", `${maxrateKbps}k`,
                 "-bufsize", `${bufsizeKbps}k`,
                 "-async_depth", isFidelity ? "2" : "1"
             );
             if (isFidelity) {
-                encoderArgs.push("-look_ahead_depth", "8");
+                encoderArgs.push("-look_ahead_depth", "12");
             } else {
                 encoderArgs.push("-low_delay_brc", "1");
             }
