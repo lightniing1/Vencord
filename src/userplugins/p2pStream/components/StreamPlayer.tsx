@@ -64,7 +64,7 @@ export interface P2PStageGridProps {
 const MAX_DECODER_RECOVERIES = 5;
 const HEALTHY_FRAMES_TO_RESET_RECOVERIES = 30;
 const DECODE_QUEUE_DROP_THRESHOLD = 12;
-const TIER1_FIRST_FRAME_TIMEOUT_MS = 6_000;
+const TIER1_FIRST_FRAME_TIMEOUT_MS = 3_000;
 const HEALTH_TELEMETRY_INTERVAL_MS = 60_000;
 const THUMB_INTERVAL_MS = 8_000;
 const THUMB_W = 240;
@@ -342,12 +342,12 @@ function StreamTile({
             return true;
         };
 
-        // For Tier 1 SRT, automatically trigger silent fallback to WebRTC DC if no frame arrives in 6s
+        // For Tier 1 SRT, automatically trigger silent fallback to WebRTC DC if no frame arrives in 3s
         if (!tile.isPreview && tile.tier === "tier1_ipv6_srt" && onTimeoutRef.current) {
             firstFrameTimeoutTimer = setTimeout(() => {
                 if (!closed && !loggedFirstFrame && !triggeredFallback) {
                     triggeredFallback = true;
-                    logger.warn("Tier 1 SRT produced no frames within 6s; switching to WebRTC DataChannel.");
+                    logger.warn("Tier 1 SRT produced no frames within 3s; switching to WebRTC DataChannel.");
                     onTimeoutRef.current?.();
                 }
             }, TIER1_FIRST_FRAME_TIMEOUT_MS);

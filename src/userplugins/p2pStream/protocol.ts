@@ -96,8 +96,10 @@ export interface HardwareCapabilitiesInfo {
     ffmpegReady: boolean;
     audioHelperReady?: boolean;
     hasGfxcapture: boolean;
+    hasDdagrab?: boolean;
     workingEncoders: ConcreteEncoderKind[];
     directD3d11Encoders: ConcreteEncoderKind[];
+    directD3d11DdagrabEncoders?: ConcreteEncoderKind[];
     recommendedEncoder: ConcreteEncoderKind;
 }
 
@@ -195,6 +197,10 @@ export interface EngineStatus {
     downloadingFfmpeg: boolean;
     downloadProgress: number;
     lastError: string | null;
+    resolvedEncoder?: ConcreteEncoderKind | null;
+    captureBackend?: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override" | null;
+    zeroCopy?: boolean;
+    captureFallbackReason?: string | null;
 }
 
 export interface StartStreamOptions {

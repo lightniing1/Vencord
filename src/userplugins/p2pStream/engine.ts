@@ -1,6 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import dgram from "node:dgram";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { ensureAudioHelper, resolveAudioHelper } from "./audioHelperManager";
 import {
@@ -77,7 +78,7 @@ const PIPE_BACKPRESSURE_LIMIT_BYTES = 2 * 1024 * 1024;
 const MPEGTS_PACKET_BYTES = 188;
 const MPEGTS_SYNC_BYTE = 0x47;
 const HEARTBEAT_MS = 8_000;
-const JOIN_POLL_MS = 1_000;
+const JOIN_POLL_MS = 600;
 const ACCEPT_TIMEOUT_MS = 15_000;
 
 const QUALITY_PROFILES: Record<StreamQualityPreset, { cq: number; maxrateKbps: number }> = {
@@ -340,6 +341,11 @@ export class P2PStreamEngine {
     private broadcastStreamId: string | null = null;
     private broadcastMeta: StreamMeta | null = null;
     private broadcastSrtLatencyUs = SRT_LATENCY_LOW_US;
+    private broadcastEncoder: ConcreteEncoderKind | null = null;
+    private broadcastCaptureBackend: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override" | null = null;
+    private broadcastZeroCopy = false;
+    private captureFallbackReason: string | null = null;
+    private captureRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
     private ipv6: string | null = null;
     private lastError: string | null = null;
 
@@ -412,6 +418,10 @@ export class P2PStreamEngine {
             downloadingFfmpeg: this.downloadingFfmpeg,
             downloadProgress: this.downloadProgress,
             lastError: this.lastError,
+            resolvedEncoder: this.broadcastEncoder,
+            captureBackend: this.broadcastCaptureBackend,
+            zeroCopy: this.broadcastZeroCopy,
+            captureFallbackReason: this.captureFallbackReason,
         };
     }
 
@@ -456,8 +466,10 @@ export class P2PStreamEngine {
                 ffmpegReady: false,
                 audioHelperReady,
                 hasGfxcapture: false,
+                hasDdagrab: false,
                 workingEncoders: [],
                 directD3d11Encoders: [],
+                directD3d11DdagrabEncoders: [],
                 recommendedEncoder: "libx265",
             };
         }
@@ -466,8 +478,10 @@ export class P2PStreamEngine {
             ffmpegReady: true,
             audioHelperReady,
             hasGfxcapture: caps.hasGfxcapture,
+            hasDdagrab: caps.ddagrabWorking,
             workingEncoders: caps.workingEncoders,
             directD3d11Encoders: caps.directD3d11Encoders,
+            directD3d11DdagrabEncoders: caps.directD3d11DdagrabEncoders,
             recommendedEncoder: selectBestEncoder(caps, "auto"),
         };
     }
@@ -511,6 +525,7 @@ export class P2PStreamEngine {
     ): Promise<LocalHttpBridge> {
         const token = randomToken(32);
         const clients = new Set<HttpClientState>();
+        let latestStaticKeyframe: Buffer | null = null;
 
         let listenPort = 0;
         const server = http.createServer((req, res) => {
@@ -573,6 +588,10 @@ export class P2PStreamEngine {
             });
             res.flushHeaders();
             const state: HttpClientState = { res, needsKeyframe: true };
+            if (latestStaticKeyframe !== null) {
+                state.needsKeyframe = false;
+                res.write(latestStaticKeyframe);
+            }
             clients.add(state);
             const evict = () => {
                 clients.delete(state);
@@ -658,6 +677,11 @@ export class P2PStreamEngine {
         let sentAnyFrame = false;
         demuxer.on("data", (frame: FramedMediaPacket) => {
             sentAnyFrame = true;
+            if (!frame.isAudio) {
+                // Only cache when the most recent video packet itself is a keyframe; clear on any delta
+                // so a late-joining client never receives a stale IDR followed by mid-GOP P-frames.
+                latestStaticKeyframe = frame.isKeyframe ? frame.data : null;
+            }
             for (const client of clients) {
                 const { res } = client;
                 if (res.writableEnded || res.destroyed) continue;
@@ -1051,34 +1075,171 @@ export class P2PStreamEngine {
             const streamId = randomToken(16);
             const streamerSecret = randomToken(32);
 
-            // 1. Spawn pure GPU video capture + HEVC encode process writing MPEG-TS to stdout (`pipe:1`)
-            //    Completely decoupled from audio so WASAPI jitter or silence can NEVER cause video frame drops.
-            const captureArgs = this.buildCaptureArgs(
-                sourceKind,
-                monitorIdx,
-                windowHwnd,
-                fps,
-                encoder,
-                quality,
-                latencyMode,
-                caps
-            );
-            const { proc: captureProc, getStderrTail } = this.spawnFfmpeg(
-                caps.binaryPath,
-                captureArgs,
-                { pipeStdin: false, captureStdout: true },
-                err => {
-                    if (gen === this.broadcastGen) {
-                        this.lastError = `Failed to spawn capture FFmpeg: ${err.message}`;
-                        void this.stopStreaming();
-                    }
-                }
-            );
-            this.captureProc = captureProc;
-
             const streamStartNs = process.hrtime.bigint();
             const injector = audioEnabled ? new MpegTsAudioInjector() : null;
             this.mpegtsAudioInjector = injector;
+
+            // 1. Spawn pure GPU video capture + HEVC encode process writing MPEG-TS to stdout (`pipe:1`)
+            //    Completely decoupled from audio so WASAPI jitter or silence can NEVER cause video frame drops.
+            type CaptureBackendKind = "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override";
+            const initialBackend: CaptureBackendKind = this.callbacks.captureInputOverride
+                ? "override"
+                : process.platform === "win32" && sourceKind === "screen" && caps.ddagrabWorking
+                  ? "ddagrab"
+                  : process.platform === "win32" && caps.hasGfxcapture
+                    ? "gfxcapture"
+                    : process.platform === "win32"
+                      ? "gdigrab"
+                      : "x11grab";
+
+            this.broadcastEncoder = encoder;
+            this.captureFallbackReason = null;
+            let ddaRecoveryCount = 0;
+            let gfxRecoveryCount = 0;
+
+            const launchCapture = (backend: CaptureBackendKind): { proc: ChildProcess; getStderrTail: () => string } => {
+                if (this.captureRecoveryTimer) {
+                    clearTimeout(this.captureRecoveryTimer);
+                    this.captureRecoveryTimer = null;
+                }
+                if (this.captureProc && this.captureProc.exitCode === null) {
+                    const prevProc = this.captureProc;
+                    this.captureProc = null;
+                    void killProcessTree(prevProc, false);
+                }
+
+                const { args: captureArgs, zeroCopy } = this.buildCaptureArgs(
+                    sourceKind,
+                    monitorIdx,
+                    windowHwnd,
+                    fps,
+                    encoder,
+                    quality,
+                    latencyMode,
+                    caps,
+                    backend
+                );
+                const spawned = this.spawnFfmpeg(
+                    caps.binaryPath,
+                    captureArgs,
+                    { pipeStdin: false, captureStdout: true },
+                    err => {
+                        if (gen === this.broadcastGen) {
+                            this.lastError = `Failed to spawn capture FFmpeg: ${err.message}`;
+                            void this.stopStreaming();
+                        }
+                    }
+                );
+                const proc = spawned.proc;
+                this.captureProc = proc;
+                this.broadcastCaptureBackend = backend;
+                this.broadcastZeroCopy = zeroCopy;
+
+                if (proc.pid) {
+                    try {
+                        os.setPriority(proc.pid, os.constants.priority.PRIORITY_ABOVE_NORMAL);
+                    } catch {
+                        // best-effort process priority elevation
+                    }
+                }
+
+                // 2. Lossless 188-byte-aligned MPEG-TS fan-out directly into local preview & viewer SRT relay stdin pipes
+                let tsResidual: Buffer = Buffer.alloc(0);
+                let gotVideoData = false;
+                proc.stdout!.on("data", (chunk: Buffer) => {
+                    let buf: Buffer = tsResidual.length > 0 ? Buffer.concat([tsResidual, chunk]) : chunk;
+
+                    // Ensure alignment to 188-byte MPEG-TS packet sync boundary (`0x47` verified across 2 packets when available)
+                    if (buf.length > 0 && buf[0] !== MPEGTS_SYNC_BYTE) {
+                        let syncIdx = -1;
+                        for (let i = 0; i < buf.length; i++) {
+                            if (buf[i] === MPEGTS_SYNC_BYTE && (i + MPEGTS_PACKET_BYTES >= buf.length || buf[i + MPEGTS_PACKET_BYTES] === MPEGTS_SYNC_BYTE)) {
+                                syncIdx = i;
+                                break;
+                            }
+                        }
+                        if (syncIdx === -1) {
+                            tsResidual = Buffer.alloc(0);
+                            return;
+                        }
+                        buf = buf.subarray(syncIdx);
+                    }
+
+                    const alignedLen = buf.length - (buf.length % MPEGTS_PACKET_BYTES);
+                    if (alignedLen <= 0) {
+                        tsResidual = Buffer.from(buf);
+                        return;
+                    }
+
+                    const toSend = buf.subarray(0, alignedLen);
+                    tsResidual = alignedLen < buf.length ? Buffer.from(buf.subarray(alignedLen)) : Buffer.alloc(0);
+                    gotVideoData = true;
+
+                    if (this.viewerRelays.size > 0) {
+                        const relayChunk = injector ? injector.processVideoTsChunk(toSend) : toSend;
+                        for (const relay of this.viewerRelays.values()) {
+                            const stdin = relay.process.stdin;
+                            if (stdin && !stdin.destroyed && stdin.writable && stdin.writableLength < PIPE_BACKPRESSURE_LIMIT_BYTES) {
+                                stdin.write(relayChunk);
+                            }
+                        }
+                    } else {
+                        injector?.reset();
+                    }
+                    this.previewBridge?.writeMpegTs(toSend);
+                });
+
+                proc.once("exit", code => {
+                    if (this.captureProc !== proc || gen !== this.broadcastGen) return;
+                    if (!this.broadcastActive) return;
+
+                    if (backend === "ddagrab") {
+                        if (gotVideoData && ddaRecoveryCount < 1) {
+                            ddaRecoveryCount++;
+                            this.captureFallbackReason = "ddagrab_recovered";
+                            this.captureRecoveryTimer = setTimeout(() => {
+                                this.captureRecoveryTimer = null;
+                                if (gen === this.broadcastGen && this.broadcastActive) {
+                                    activeCapture = launchCapture("ddagrab");
+                                }
+                            }, 350);
+                            this.captureRecoveryTimer.unref?.();
+                            return;
+                        }
+                        if (caps.hasGfxcapture) {
+                            this.captureFallbackReason = "ddagrab_to_gfxcapture";
+                            this.captureRecoveryTimer = setTimeout(() => {
+                                this.captureRecoveryTimer = null;
+                                if (gen === this.broadcastGen && this.broadcastActive) {
+                                    activeCapture = launchCapture("gfxcapture");
+                                }
+                            }, 150);
+                            this.captureRecoveryTimer.unref?.();
+                            return;
+                        }
+                    } else if (backend === "gfxcapture" && gotVideoData && gfxRecoveryCount < 1) {
+                        gfxRecoveryCount++;
+                        this.captureFallbackReason = "gfxcapture_recovered";
+                        this.captureRecoveryTimer = setTimeout(() => {
+                            this.captureRecoveryTimer = null;
+                            if (gen === this.broadcastGen && this.broadcastActive) {
+                                activeCapture = launchCapture("gfxcapture");
+                            }
+                        }, 500);
+                        this.captureRecoveryTimer.unref?.();
+                        return;
+                    }
+
+                    if (code !== 0 && code !== null) {
+                        this.lastError = `Capture encoder exited unexpectedly (code ${code}): ${spawned.getStderrTail()}`;
+                    }
+                    void this.stopStreaming();
+                });
+
+                return spawned;
+            };
+
+            let activeCapture = launchCapture(initialBackend);
 
             if (audioEnabled && injector) {
                 const audioInputArgs = this.callbacks.audioInputOverride
@@ -1206,59 +1367,6 @@ export class P2PStreamEngine {
                 }
             }
 
-            // 2. Lossless 188-byte-aligned MPEG-TS fan-out directly into local preview & viewer SRT relay stdin pipes
-            let tsResidual: Buffer = Buffer.alloc(0);
-            captureProc.stdout!.on("data", (chunk: Buffer) => {
-                let buf: Buffer = tsResidual.length > 0 ? Buffer.concat([tsResidual, chunk]) : chunk;
-
-                // Ensure alignment to 188-byte MPEG-TS packet sync boundary (`0x47` verified across 2 packets when available)
-                if (buf.length > 0 && buf[0] !== MPEGTS_SYNC_BYTE) {
-                    let syncIdx = -1;
-                    for (let i = 0; i < buf.length; i++) {
-                        if (buf[i] === MPEGTS_SYNC_BYTE && (i + MPEGTS_PACKET_BYTES >= buf.length || buf[i + MPEGTS_PACKET_BYTES] === MPEGTS_SYNC_BYTE)) {
-                            syncIdx = i;
-                            break;
-                        }
-                    }
-                    if (syncIdx === -1) {
-                        tsResidual = Buffer.alloc(0);
-                        return;
-                    }
-                    buf = buf.subarray(syncIdx);
-                }
-
-                const alignedLen = buf.length - (buf.length % MPEGTS_PACKET_BYTES);
-                if (alignedLen <= 0) {
-                    tsResidual = Buffer.from(buf);
-                    return;
-                }
-
-                const toSend = buf.subarray(0, alignedLen);
-                tsResidual = alignedLen < buf.length ? Buffer.from(buf.subarray(alignedLen)) : Buffer.alloc(0);
-
-                if (this.viewerRelays.size > 0) {
-                    const relayChunk = injector ? injector.processVideoTsChunk(toSend) : toSend;
-                    for (const relay of this.viewerRelays.values()) {
-                        const stdin = relay.process.stdin;
-                        if (stdin && !stdin.destroyed && stdin.writable && stdin.writableLength < PIPE_BACKPRESSURE_LIMIT_BYTES) {
-                            stdin.write(relayChunk);
-                        }
-                    }
-                } else {
-                    injector?.reset();
-                }
-                this.previewBridge?.writeMpegTs(toSend);
-            });
-
-            captureProc.once("exit", code => {
-                if (this.captureProc === captureProc && gen === this.broadcastGen) {
-                    if (code !== 0 && code !== null) {
-                        this.lastError = `Capture encoder exited unexpectedly (code ${code}): ${getStderrTail()}`;
-                    }
-                    void this.stopStreaming();
-                }
-            });
-
             const safeThumb = sanitizeThumbnail(opts.thumbnailDataUrl);
 
             const buildMeta = (): StreamMeta => ({
@@ -1303,17 +1411,27 @@ export class P2PStreamEngine {
             try {
                 await announce();
             } catch (announceErr) {
-                if (captureProc.exitCode !== null || captureProc.signalCode !== null) {
+                if (activeCapture.proc.exitCode !== null || activeCapture.proc.signalCode !== null) {
                     throw new Error(
-                        `Capture encoder failed during startup (code ${captureProc.exitCode ?? "null"}): ${getStderrTail()}`
+                        `Capture encoder failed during startup (code ${activeCapture.proc.exitCode ?? "null"}): ${activeCapture.getStderrTail()}`
                     );
                 }
                 throw announceErr;
             }
             if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
-            if (captureProc.exitCode !== null || captureProc.signalCode !== null) {
+            if (
+                this.broadcastCaptureBackend === "ddagrab" &&
+                (activeCapture.proc.exitCode !== null || activeCapture.proc.signalCode !== null) &&
+                caps.hasGfxcapture
+            ) {
+                this.captureFallbackReason = "ddagrab_startup_to_gfxcapture";
+                activeCapture = launchCapture("gfxcapture");
+                await new Promise(resolve => setTimeout(resolve, 150));
+                if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
+            }
+            if (activeCapture.proc.exitCode !== null || activeCapture.proc.signalCode !== null) {
                 throw new Error(
-                    `Capture encoder failed during startup (code ${captureProc.exitCode ?? "null"}): ${getStderrTail()}`
+                    `Capture encoder failed during startup (code ${activeCapture.proc.exitCode ?? "null"}): ${activeCapture.getStderrTail()}`
                 );
             }
 
@@ -1565,39 +1683,54 @@ export class P2PStreamEngine {
         encoder: ConcreteEncoderKind,
         quality: StreamQualityPreset,
         latencyMode: StreamLatencyMode,
-        caps: FfmpegCapabilities
-    ): string[] {
+        caps: FfmpegCapabilities,
+        captureBackend: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override"
+    ): { args: string[]; zeroCopy: boolean } {
         const isFidelity = latencyMode === "max_fidelity";
         const profile = QUALITY_PROFILES[quality] ?? QUALITY_PROFILES.high;
-        const gop = isFidelity ? fps * 2 : fps;
+        const gopSec = isFidelity ? 2 : 1;
+        const gop = fps * gopSec;
         const maxrateKbps = profile.maxrateKbps;
         const bufsizeKbps = Math.max(2000, Math.round(maxrateKbps / (isFidelity ? 1 : 2)));
 
-        const useDirectD3d11 =
-            !this.callbacks.captureInputOverride &&
-            process.platform === "win32" &&
-            caps.hasGfxcapture &&
-            caps.directD3d11Encoders.includes(encoder);
         // QSV maps BGRA to 4:4:4 (RGB4) which conflicts with `-profile:v main`; feed NV12 to QSV instead.
         const acceptsBgraDirectly = encoder === "hevc_nvenc" || encoder === "hevc_amf";
+        const minFrameIntervalSec = (0.76 / fps).toFixed(5);
 
         let inputArgs: string[];
         let needYuv420pFlag = true;
         let useVfrOutput = false;
+        let zeroCopy = false;
 
-        if (this.callbacks.captureInputOverride) {
+        if (captureBackend === "override" && this.callbacks.captureInputOverride) {
             inputArgs = this.callbacks.captureInputOverride;
-        } else if (process.platform === "win32" && caps.hasGfxcapture) {
+        } else if (captureBackend === "ddagrab") {
+            const ddaPollFps = Math.max(240, fps * 2);
+            const baseFilter = `ddagrab=output_idx=${monitorIdx}:framerate=${ddaPollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1,select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,${minFrameIntervalSec})`;
+            useVfrOutput = true;
+            if (caps.directD3d11DdagrabEncoders.includes(encoder)) {
+                inputArgs = ["-filter_complex", baseFilter];
+                needYuv420pFlag = false;
+                zeroCopy = true;
+            } else {
+                const targetPixFmt = acceptsBgraDirectly || encoder === "hevc_qsv" ? "nv12" : "yuv420p";
+                inputArgs = [
+                    "-filter_complex",
+                    `${baseFilter},hwdownload,format=bgra,scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=${targetPixFmt}`,
+                ];
+                needYuv420pFlag = false;
+            }
+        } else if (captureBackend === "gfxcapture") {
             // Windows Graphics Capture (FFmpeg 8.1+): capture VFR (only encoding changed frames)
             // with max_framerate=300 (3.33ms < 240Hz vsync) so WGC never beat-drops frames before select().
             const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
             const captureMaxFps = 300;
-            const minFrameIntervalSec = (0.76 / fps).toFixed(5);
             const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${captureMaxFps}:width=-2:height=-2:resize_mode=scale_aspect:scale_mode=bicubic,select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,${minFrameIntervalSec})`;
             useVfrOutput = true;
-            if (useDirectD3d11) {
+            if (caps.directD3d11Encoders.includes(encoder)) {
                 inputArgs = ["-filter_complex", baseFilter];
                 needYuv420pFlag = false;
+                zeroCopy = true;
             } else if (acceptsBgraDirectly || encoder === "hevc_qsv") {
                 inputArgs = [
                     "-filter_complex",
@@ -1610,7 +1743,7 @@ export class P2PStreamEngine {
                     `${baseFilter},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p`,
                 ];
             }
-        } else if (process.platform === "win32") {
+        } else if (captureBackend === "gdigrab" || process.platform === "win32") {
             if (sourceKind === "window" && windowHwnd) {
                 inputArgs = [
                     "-f", "gdigrab",
@@ -1634,7 +1767,10 @@ export class P2PStreamEngine {
             encoderArgs.push("-pix_fmt", "yuv420p");
         }
         if (useVfrOutput) {
-            encoderArgs.push("-fps_mode", "vfr");
+            encoderArgs.push(
+                "-fps_mode", "vfr",
+                "-force_key_frames", `expr:isnan(prev_forced_t)+gte(t,prev_forced_t+${gopSec})`
+            );
         }
         encoderArgs.push(
             "-c:v", encoder,
@@ -1677,7 +1813,8 @@ export class P2PStreamEngine {
                 "-bufsize", `${bufsizeKbps}k`,
                 "-vbaq", "1",
                 "-high_motion_quality_boost_enable", "1",
-                "-header_insertion_mode", "idr"
+                "-header_insertion_mode", "idr",
+                "-forced_idr", "1"
             );
             if (isFidelity) {
                 encoderArgs.push("-preanalysis", "1", "-pa_paq_mode", "caq", "-pa_taq_mode", "1");
@@ -1692,6 +1829,7 @@ export class P2PStreamEngine {
                 "-rdo", "1",
                 "-mbbrc", "1",
                 "-p_strategy", "2",
+                "-forced_idr", "1",
                 "-global_quality", String(profile.cq),
                 "-maxrate", `${maxrateKbps}k`,
                 "-bufsize", `${bufsizeKbps}k`,
@@ -1709,7 +1847,7 @@ export class P2PStreamEngine {
                 "-tune", "zerolatency",
                 "-crf", String(profile.cq),
                 "-x265-params",
-                `aq-mode=2:aq-strength=1.0:vbv-maxrate=${maxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=${gop}:bframes=0`
+                `aq-mode=2:aq-strength=1.0:vbv-maxrate=${maxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
             );
         }
 
@@ -1720,17 +1858,20 @@ export class P2PStreamEngine {
             encoderArgs.push("-bsf:v", "dump_extra");
         }
 
-        return [
-            "-hide_banner",
-            "-loglevel", "warning",
-            ...inputArgs,
-            ...encoderArgs,
-            "-an",
-            "-mpegts_flags", "+resend_headers",
-            "-flush_packets", "1",
-            "-f", "mpegts",
-            "pipe:1",
-        ];
+        return {
+            args: [
+                "-hide_banner",
+                "-loglevel", "warning",
+                ...inputArgs,
+                ...encoderArgs,
+                "-an",
+                "-mpegts_flags", "+resend_headers",
+                "-flush_packets", "1",
+                "-f", "mpegts",
+                "pipe:1",
+            ],
+            zeroCopy,
+        };
     }
 
     private async pollAndAcceptJoins(ffmpegPath: string, gen: number, abortSignal: AbortSignal): Promise<void> {
@@ -2254,7 +2395,7 @@ export class P2PStreamEngine {
                 const t = setTimeout(() => {
                     abortSignal.removeEventListener("abort", onAbort);
                     resolve();
-                }, 400);
+                }, 250);
                 abortSignal.addEventListener("abort", onAbort, { once: true });
             });
         }
@@ -2275,6 +2416,10 @@ export class P2PStreamEngine {
         if (this.joinPollTimer) {
             clearTimeout(this.joinPollTimer);
             this.joinPollTimer = null;
+        }
+        if (this.captureRecoveryTimer) {
+            clearTimeout(this.captureRecoveryTimer);
+            this.captureRecoveryTimer = null;
         }
 
         for (const relay of this.viewerRelays.values()) {
@@ -2409,6 +2554,10 @@ export class P2PStreamEngine {
         this.broadcastChannelId = null;
         this.broadcastStreamId = null;
         this.broadcastMeta = null;
+        this.broadcastEncoder = null;
+        this.broadcastCaptureBackend = null;
+        this.broadcastZeroCopy = false;
+        this.captureFallbackReason = null;
         this.activeSignalingUrl = null;
         this.activeRoomKeys = null;
         this.activeStreamerSecret = null;

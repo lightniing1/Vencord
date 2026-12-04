@@ -39,7 +39,7 @@ const DC_MSG_TYPE_AUDIO = 2;
 const DC_EOS_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_EOS]);
 const DC_MAX_PAYLOAD_BYTES = 16_000;
 const DC_MAX_FRAGS_PER_FRAME = Math.ceil(MAX_FRAME_BYTES / DC_MAX_PAYLOAD_BYTES);
-const DC_BACKPRESSURE_LIMIT_BYTES = 1_048_576;
+const DC_BACKPRESSURE_LIMIT_BYTES = 2_097_152;
 const DC_AUDIO_BACKPRESSURE_LIMIT_BYTES = 65_536;
 const MAX_HOST_WEBRTC_VIEWERS = 8;
 
@@ -57,19 +57,19 @@ export interface FrameSource {
     close(): void;
 }
 
-function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 2500, waitForRelay = false): Promise<void> {
+function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 2000, waitForRelay = false): Promise<void> {
     if (pc.iceGatheringState === "complete" || pc.signalingState === "closed") return Promise.resolve();
-    const effectiveCap = waitForRelay ? Math.max(timeoutMs, 4500) : timeoutMs;
+    const effectiveCap = waitForRelay ? Math.max(timeoutMs, 2500) : Math.min(timeoutMs, 1500);
     return new Promise(resolve => {
         let settled = false;
-        let relayEarlyTimer: ReturnType<typeof setTimeout> | null = null;
+        let earlyTimer: ReturnType<typeof setTimeout> | null = null;
         const done = () => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            if (relayEarlyTimer) {
-                clearTimeout(relayEarlyTimer);
-                relayEarlyTimer = null;
+            if (earlyTimer) {
+                clearTimeout(earlyTimer);
+                earlyTimer = null;
             }
             pc.removeEventListener("icegatheringstatechange", onState);
             pc.removeEventListener("signalingstatechange", onSignaling);
@@ -83,17 +83,16 @@ function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 2500, waitForRel
             if (pc.signalingState === "closed") done();
         };
         const onCandidate = (ev: RTCPeerConnectionIceEvent) => {
-            if (!waitForRelay || relayEarlyTimer) return;
-            if (ev.candidate?.candidate?.includes(" typ relay")) {
-                relayEarlyTimer = setTimeout(done, 1500);
+            if (earlyTimer || !ev.candidate?.candidate) return;
+            const cand = ev.candidate.candidate;
+            if ((waitForRelay && cand.includes(" typ relay")) || (!waitForRelay && cand.includes(" typ srflx"))) {
+                earlyTimer = setTimeout(done, 250);
             }
         };
         const timer = setTimeout(done, effectiveCap);
         pc.addEventListener("icegatheringstatechange", onState);
         pc.addEventListener("signalingstatechange", onSignaling);
-        if (waitForRelay) {
-            pc.addEventListener("icecandidate", onCandidate);
-        }
+        pc.addEventListener("icecandidate", onCandidate);
     });
 }
 
@@ -240,6 +239,8 @@ interface HostPeerEntry {
     frameSeq: number;
     connectedAt: number;
     statsLogged: boolean;
+    backpressureDrops: number;
+    peakBufferedBytes: number;
     handshakeTimer: ReturnType<typeof setTimeout> | null;
     disconnectTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -258,6 +259,11 @@ export class WebRtcStreamHost {
     private retryTimer: ReturnType<typeof setTimeout> | null = null;
     private retryAttempts = 0;
     private bridgeOp: Promise<void> = Promise.resolve();
+    private latestStaticKeyframe: { payload: Uint8Array; timestampUs: number } | null = null;
+    private hostFramesInWindow = 0;
+    private hostDropsInWindow = 0;
+    private hostWindowStartMs = 0;
+    private hostHealthTimer: ReturnType<typeof setInterval> | null = null;
 
     constructor(deps: WebRtcHostDeps) {
         this.deps = deps;
@@ -305,6 +311,8 @@ export class WebRtcStreamHost {
             frameSeq: 0,
             connectedAt: startedAt,
             statsLogged: false,
+            backpressureDrops: 0,
+            peakBufferedBytes: 0,
             handshakeTimer: null,
             disconnectTimer: null,
         };
@@ -370,6 +378,16 @@ export class WebRtcStreamHost {
                     clearTimeout(entry.handshakeTimer);
                     entry.handshakeTimer = null;
                 }
+                if (this.latestStaticKeyframe && entry.needsKeyframe) {
+                    const frags = this.buildFrameFragments(
+                        this.latestStaticKeyframe.payload,
+                        true,
+                        this.latestStaticKeyframe.timestampUs
+                    );
+                    if (frags && this.sendFragmentsToPeer(entry, frags)) {
+                        entry.needsKeyframe = false;
+                    }
+                }
                 void this.ensureFrameLoop();
                 void inspectIceStats(pc).then(st => {
                     if (this.closed || this.peers.get(join.viewerId) !== entry || entry.statsLogged || !st.tier) return;
@@ -432,7 +450,7 @@ export class WebRtcStreamHost {
             await pc.setRemoteDescription({ type: "offer", sdp: join.sdpOffer });
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
-            await waitForIceGathering(pc, 2500, ice.turnEnabled);
+            await waitForIceGathering(pc, 2000, ice.turnEnabled);
             const sdpAnswer = pc.localDescription?.sdp;
             if (!sdpAnswer || this.closed || this.peers.get(join.viewerId) !== entry) {
                 try {
@@ -524,6 +542,8 @@ export class WebRtcStreamHost {
                 role: "streamer",
                 reason,
                 durationSec: Math.round((performance.now() - existing.connectedAt) / 1000),
+                droppedFrames: existing.backpressureDrops,
+                bufferedBytes: existing.peakBufferedBytes,
             });
         }
         if (this.peers.size === 0) {
@@ -531,7 +551,48 @@ export class WebRtcStreamHost {
         }
     }
 
+    private startHostHealthTimer(): void {
+        if (this.hostHealthTimer) return;
+        this.hostFramesInWindow = 0;
+        this.hostDropsInWindow = 0;
+        this.hostWindowStartMs = performance.now();
+        this.hostHealthTimer = setInterval(() => {
+            if (this.closed || this.peers.size === 0) return;
+            const now = performance.now();
+            const elapsedSec = Math.max(1, (now - this.hostWindowStartMs) / 1000);
+            const fps = Math.round(this.hostFramesInWindow / elapsedSec);
+            let maxBufferedBytes = 0;
+            for (const entry of this.peers.values()) {
+                if (entry.dc && entry.dc.bufferedAmount > maxBufferedBytes) {
+                    maxBufferedBytes = entry.dc.bufferedAmount;
+                }
+            }
+            p2pTelemetry.emit({
+                event: "host_stream_health",
+                role: "streamer",
+                fps,
+                droppedFrames: this.hostDropsInWindow,
+                bufferedBytes: maxBufferedBytes,
+                viewerCount: this.peers.size,
+            });
+            this.hostFramesInWindow = 0;
+            this.hostDropsInWindow = 0;
+            this.hostWindowStartMs = now;
+        }, 60_000);
+    }
+
+    private stopHostHealthTimer(): void {
+        if (this.hostHealthTimer) {
+            clearInterval(this.hostHealthTimer);
+            this.hostHealthTimer = null;
+        }
+        this.hostFramesInWindow = 0;
+        this.hostDropsInWindow = 0;
+    }
+
     private stopFrameLoop(): void {
+        this.stopHostHealthTimer();
+        this.latestStaticKeyframe = null;
         if (this.retryTimer) {
             clearTimeout(this.retryTimer);
             this.retryTimer = null;
@@ -550,6 +611,7 @@ export class WebRtcStreamHost {
             clearTimeout(this.retryTimer);
             this.retryTimer = null;
         }
+        this.startHostHealthTimer();
         this.frameLoopRunning = true;
         const abort = new AbortController();
         this.frameLoopAbort = abort;
@@ -638,23 +700,13 @@ export class WebRtcStreamHost {
         }
     }
 
-    private broadcastFrame(payload: Uint8Array, isKey: boolean, timestampUs: number): void {
+    private buildFrameFragments(
+        payload: Uint8Array,
+        isKey: boolean,
+        timestampUs: number
+    ): Uint8Array<ArrayBuffer>[] | null {
         const fragCount = Math.ceil(payload.byteLength / DC_MAX_PAYLOAD_BYTES);
-        if (fragCount <= 0 || fragCount > DC_MAX_FRAGS_PER_FRAME) return;
-
-        // Check whether at least one open DataChannel is ready before building fragment buffers
-        let hasReady = false;
-        for (const entry of this.peers.values()) {
-            const dc = entry.dc;
-            if (!dc || dc.readyState !== "open") continue;
-            if (dc.bufferedAmount > DC_BACKPRESSURE_LIMIT_BYTES) {
-                entry.needsKeyframe = true;
-                continue;
-            }
-            if (entry.needsKeyframe && !isKey) continue;
-            hasReady = true;
-        }
-        if (!hasReady) return;
+        if (fragCount <= 0 || fragCount > DC_MAX_FRAGS_PER_FRAME) return null;
 
         const fragments: Uint8Array<ArrayBuffer>[] = [];
         for (let idx = 0; idx < fragCount; idx++) {
@@ -673,11 +725,65 @@ export class WebRtcStreamHost {
             pkt.set(payload.subarray(sliceStart, sliceEnd), DC_FRAG_HEADER_BYTES);
             fragments.push(pkt);
         }
+        return fragments;
+    }
+
+    private sendFragmentsToPeer(entry: HostPeerEntry, fragments: Uint8Array<ArrayBuffer>[]): boolean {
+        const dc = entry.dc;
+        if (!dc || dc.readyState !== "open") return false;
+        const peerSeq = (entry.frameSeq = (entry.frameSeq + 1) >>> 0);
+        try {
+            for (const frag of fragments) {
+                const dv = new DataView(frag.buffer, frag.byteOffset, DC_FRAG_HEADER_BYTES);
+                dv.setUint32(4, peerSeq, true);
+                dc.send(frag);
+            }
+            return true;
+        } catch {
+            entry.needsKeyframe = true;
+            return false;
+        }
+    }
+
+    private broadcastFrame(payload: Uint8Array, isKey: boolean, timestampUs: number): void {
+        this.hostFramesInWindow++;
+        this.latestStaticKeyframe = isKey ? { payload: payload.slice(), timestampUs } : null;
+
+        const fragCount = Math.ceil(payload.byteLength / DC_MAX_PAYLOAD_BYTES);
+        if (fragCount <= 0 || fragCount > DC_MAX_FRAGS_PER_FRAME) return;
+
+        // Check whether at least one open DataChannel is ready before building fragment buffers
+        let hasReady = false;
+        for (const entry of this.peers.values()) {
+            const dc = entry.dc;
+            if (!dc || dc.readyState !== "open") continue;
+            if (dc.bufferedAmount > entry.peakBufferedBytes) {
+                entry.peakBufferedBytes = dc.bufferedAmount;
+            }
+            if (dc.bufferedAmount > DC_BACKPRESSURE_LIMIT_BYTES) {
+                if (!entry.needsKeyframe) {
+                    entry.backpressureDrops++;
+                    this.hostDropsInWindow++;
+                }
+                entry.needsKeyframe = true;
+                continue;
+            }
+            if (entry.needsKeyframe && !isKey) continue;
+            hasReady = true;
+        }
+        if (!hasReady) return;
+
+        const fragments = this.buildFrameFragments(payload, isKey, timestampUs);
+        if (!fragments) return;
 
         for (const entry of this.peers.values()) {
             const dc = entry.dc;
             if (!dc || dc.readyState !== "open") continue;
             if (dc.bufferedAmount > DC_BACKPRESSURE_LIMIT_BYTES) {
+                if (!entry.needsKeyframe) {
+                    entry.backpressureDrops++;
+                    this.hostDropsInWindow++;
+                }
                 entry.needsKeyframe = true;
                 continue;
             }
@@ -685,16 +791,7 @@ export class WebRtcStreamHost {
                 if (!isKey) continue;
                 entry.needsKeyframe = false;
             }
-            const peerSeq = (entry.frameSeq = (entry.frameSeq + 1) >>> 0);
-            try {
-                for (const frag of fragments) {
-                    const dv = new DataView(frag.buffer, frag.byteOffset, DC_FRAG_HEADER_BYTES);
-                    dv.setUint32(4, peerSeq, true);
-                    dc.send(frag);
-                }
-            } catch {
-                entry.needsKeyframe = true;
-            }
+            this.sendFragmentsToPeer(entry, fragments);
         }
     }
 
@@ -935,7 +1032,7 @@ export class WebRtcStreamViewer implements FrameSource {
 
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
-            await waitForIceGathering(pc, 2500, ice.turnEnabled);
+            await waitForIceGathering(pc, 2000, ice.turnEnabled);
             if (this.closed || this.failed) return;
             const sdpOffer = pc.localDescription?.sdp;
             if (!sdpOffer) {

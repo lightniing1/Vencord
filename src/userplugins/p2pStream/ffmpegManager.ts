@@ -34,11 +34,15 @@ export interface FfmpegCapabilities {
     binaryPath: string;
     hasLibsrt: boolean;
     hasGfxcapture: boolean;
+    hasDdagrab: boolean;
+    ddagrabWorking: boolean;
     availableEncoders: ConcreteEncoderKind[];
     /** Encoders verified to actually initialize on this machine's real hardware/CPU. */
     workingEncoders: ConcreteEncoderKind[];
     /** Hardware encoders verified to accept zero-copy `d3d11` frames directly from `gfxcapture`. */
     directD3d11Encoders: ConcreteEncoderKind[];
+    /** Hardware encoders verified to accept zero-copy `d3d11` frames directly from `ddagrab`. */
+    directD3d11DdagrabEncoders: ConcreteEncoderKind[];
 }
 
 const probeCache = new Map<string, FfmpegCapabilities>();
@@ -107,7 +111,11 @@ async function testEncoderWorks(binaryPath: string, encoder: ConcreteEncoderKind
     }
 }
 
-async function testDirectD3d11Works(binaryPath: string, encoder: ConcreteEncoderKind): Promise<boolean> {
+async function testDirectD3d11FilterWorks(
+    binaryPath: string,
+    encoder: ConcreteEncoderKind,
+    filterExpr: string
+): Promise<boolean> {
     if (process.platform !== "win32" || (encoder !== "hevc_nvenc" && encoder !== "hevc_amf")) {
         return false;
     }
@@ -117,10 +125,47 @@ async function testDirectD3d11Works(binaryPath: string, encoder: ConcreteEncoder
             [
                 "-hide_banner",
                 "-loglevel", "error",
-                "-filter_complex", "gfxcapture=monitor_idx=0:max_framerate=30:width=-2:height=-2",
+                "-filter_complex", filterExpr,
                 "-frames:v", "1",
                 "-c:v", encoder,
                 "-profile:v", "main",
+                "-f", "null",
+                "-",
+            ],
+            { timeout: 6000, windowsHide: true }
+        );
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function testDirectD3d11Works(binaryPath: string, encoder: ConcreteEncoderKind): Promise<boolean> {
+    return testDirectD3d11FilterWorks(
+        binaryPath,
+        encoder,
+        "gfxcapture=monitor_idx=0:max_framerate=30:width=-2:height=-2"
+    );
+}
+
+async function testDirectD3d11DdagrabWorks(binaryPath: string, encoder: ConcreteEncoderKind): Promise<boolean> {
+    return testDirectD3d11FilterWorks(
+        binaryPath,
+        encoder,
+        "ddagrab=output_idx=0:framerate=30:output_fmt=bgra:allow_fallback=1"
+    );
+}
+
+async function testDdagrabCpuWorks(binaryPath: string): Promise<boolean> {
+    if (process.platform !== "win32") return false;
+    try {
+        await execFileAsync(
+            binaryPath,
+            [
+                "-hide_banner",
+                "-loglevel", "error",
+                "-filter_complex", "ddagrab=output_idx=0:framerate=30:output_fmt=bgra:allow_fallback=1,hwdownload,format=bgra",
+                "-frames:v", "1",
                 "-f", "null",
                 "-",
             ],
@@ -145,6 +190,7 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
 
         const hasLibsrt = verOut.includes("--enable-libsrt");
         const hasGfxcapture = /\bgfxcapture\b/.test(fltOut);
+        const hasDdagrab = /\bddagrab\b/.test(fltOut);
         const candidates: ConcreteEncoderKind[] = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265"];
         const availableEncoders = candidates.filter(enc => new RegExp(`\\b${enc}\\b`).test(encOut));
 
@@ -153,9 +199,12 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
                 binaryPath,
                 hasLibsrt,
                 hasGfxcapture,
+                hasDdagrab,
+                ddagrabWorking: false,
                 availableEncoders,
                 workingEncoders: [],
                 directD3d11Encoders: [],
+                directD3d11DdagrabEncoders: [],
             };
         }
 
@@ -166,21 +215,34 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
         const workingEncoders = probeResults.filter(r => r.ok).map(r => r.enc);
 
         let directD3d11Encoders: ConcreteEncoderKind[] = [];
-        if (hasGfxcapture && process.platform === "win32") {
+        let directD3d11DdagrabEncoders: ConcreteEncoderKind[] = [];
+        if (process.platform === "win32" && (hasGfxcapture || hasDdagrab)) {
             const d3dCandidates = workingEncoders.filter(e => e === "hevc_nvenc" || e === "hevc_amf");
-            const d3dResults = await Promise.all(
-                d3dCandidates.map(async enc => ({ enc, ok: await testDirectD3d11Works(binaryPath, enc) }))
-            );
-            directD3d11Encoders = d3dResults.filter(r => r.ok).map(r => r.enc);
+            const [gfxResults, ddaResults] = await Promise.all([
+                hasGfxcapture
+                    ? Promise.all(d3dCandidates.map(async enc => ({ enc, ok: await testDirectD3d11Works(binaryPath, enc) })))
+                    : Promise.resolve([]),
+                hasDdagrab
+                    ? Promise.all(d3dCandidates.map(async enc => ({ enc, ok: await testDirectD3d11DdagrabWorks(binaryPath, enc) })))
+                    : Promise.resolve([]),
+            ]);
+            directD3d11Encoders = gfxResults.filter(r => r.ok).map(r => r.enc);
+            directD3d11DdagrabEncoders = ddaResults.filter(r => r.ok).map(r => r.enc);
         }
+
+        const ddagrabWorking =
+            directD3d11DdagrabEncoders.length > 0 || (hasDdagrab && (await testDdagrabCpuWorks(binaryPath)));
 
         const caps: FfmpegCapabilities = {
             binaryPath,
             hasLibsrt,
             hasGfxcapture,
+            hasDdagrab,
+            ddagrabWorking,
             availableEncoders,
             workingEncoders,
             directD3d11Encoders,
+            directD3d11DdagrabEncoders,
         };
         probeCache.set(binaryPath, caps);
         return caps;

@@ -189,6 +189,8 @@ const webrtcViewers = new Map<string, WebRtcWatchedEntry>();
 const pendingFallbacks = new Set<string>();
 const recentFallbacks = new Map<string, number>();
 const recentlyEndedStreamers = new Map<string, { channelId: string; endedAt: number }>();
+const SRT_BLOCKED_TTL_MS = 30 * 60_000;
+const srtBlockedStreamers = new Map<string, number>();
 const watchGenerations = new Map<string, number>();
 const missingPollCounts = new Map<string, number>();
 
@@ -209,11 +211,13 @@ let localSourceIcon: string | undefined;
 let busy = false;
 let broadcastActionGen = 0;
 let lastLoggedEngineError: string | null = null;
+let lastLoggedCaptureFallback: string | null = null;
 let lastLoggedPollError: string | null = null;
 let lastSyncFingerprint = "";
 let lastStageFingerprint = "";
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let webrtcJoinDrainTimer: ReturnType<typeof setInterval> | null = null;
 let pollGen = 0;
 let channelListenerAttached = false;
 
@@ -303,7 +307,7 @@ function buildStageSnapshot(channelId: string | null | undefined): P2PStageSnaps
             isPreview: false,
             onFirstFrameTimeout: () => {
                 const target = remoteStreams.find(r => r.streamId === w.streamId);
-                void fallbackSrtToWebRtc(w.streamId, w.channelId, target, "srt_first_frame_timeout_6s");
+                void fallbackSrtToWebRtc(w.streamId, w.channelId, target, "srt_first_frame_timeout_3s");
             },
         });
     }
@@ -805,6 +809,10 @@ async function fallbackSrtToWebRtc(
 
     pendingFallbacks.add(streamId);
     recentFallbacks.set(streamId, Date.now());
+    const blockedStreamerId = activeTarget?.streamerId ?? target?.streamerId ?? watchedMeta?.streamerId;
+    if (blockedStreamerId) {
+        srtBlockedStreamers.set(blockedStreamerId, Date.now());
+    }
     try {
         p2pTelemetry.emit(
             {
@@ -873,16 +881,21 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
             return;
         }
         const streamerHasIpv6 = target.meta.hasIpv6 !== false;
+        const blockedAt = srtBlockedStreamers.get(target.streamerId);
+        const srtRecentlyBlocked = blockedAt !== undefined && Date.now() - blockedAt < SRT_BLOCKED_TTL_MS;
+        if (blockedAt !== undefined && !srtRecentlyBlocked) {
+            srtBlockedStreamers.delete(target.streamerId);
+        }
 
         p2pTelemetry.emit({
             event: "viewer_join_started",
             role: "viewer",
             hasIpv6: viewerHasIpv6,
-            tier: viewerHasIpv6 && streamerHasIpv6 ? "tier1_ipv6_srt" : "tier2_ice_p2p",
+            tier: viewerHasIpv6 && streamerHasIpv6 && !srtRecentlyBlocked ? "tier1_ipv6_srt" : "tier2_ice_p2p",
         });
 
-        // Tier 1: Direct IPv6 SRT Rendezvous (only when BOTH peers have global IPv6)
-        if (viewerHasIpv6 && streamerHasIpv6) {
+        // Tier 1: Direct IPv6 SRT Rendezvous (only when BOTH peers have global IPv6 and SRT wasn't blocked)
+        if (viewerHasIpv6 && streamerHasIpv6 && !srtRecentlyBlocked) {
             if (!localStatus?.ffmpegReady) {
                 showToast({
                     text: "Setting up P2P engine (downloading FFmpeg 9.1 on first use)...",
@@ -926,6 +939,9 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
             } catch (srtErr) {
                 const reason = formatIpcError(srtErr);
                 logger.warn("Tier 1 IPv6 SRT failed, falling back to WebRTC DataChannel (STUN/TURN):", reason);
+                if (currentVoiceChannelId === channelId && (watchGenerations.get(target.streamId) ?? 0) === gen) {
+                    srtBlockedStreamers.set(target.streamerId, Date.now());
+                }
                 p2pTelemetry.emit(
                     {
                         event: "viewer_fallback",
@@ -945,7 +961,11 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
                 }
             }
         } else {
-            const reason = !streamerHasIpv6 ? "streamer_no_ipv6" : "viewer_no_ipv6";
+            const reason = srtRecentlyBlocked
+                ? "srt_cached_blocked"
+                : !streamerHasIpv6
+                  ? "streamer_no_ipv6"
+                  : "viewer_no_ipv6";
             p2pTelemetry.emit(
                 {
                     event: "viewer_fallback",
@@ -998,6 +1018,37 @@ export async function stopWatchingRemoteStream(streamId: string) {
     }
 }
 
+function stopWebRtcJoinDrain() {
+    if (webrtcJoinDrainTimer) {
+        clearInterval(webrtcJoinDrainTimer);
+        webrtcJoinDrainTimer = null;
+    }
+}
+
+function ensureWebRtcJoinDrain(gen: number) {
+    if (webrtcJoinDrainTimer) return;
+    webrtcJoinDrainTimer = setInterval(() => {
+        if (gen !== pollGen || !nativeApi || !localStatus?.streaming) {
+            stopWebRtcJoinDrain();
+            return;
+        }
+        const actionGen = broadcastActionGen;
+        void nativeApi
+            .drainPendingWebRtcJoins()
+            .then(pendingOffers => {
+                if (gen === pollGen && actionGen === broadcastActionGen && pendingOffers.length > 0) {
+                    const host = ensureWebRtcHost();
+                    if (host) {
+                        for (const offer of pendingOffers) {
+                            void host.handleJoin(offer);
+                        }
+                    }
+                }
+            })
+            .catch(() => {});
+    }, 300);
+}
+
 function handleVoiceChannelChange() {
     const nextChannelId = SelectedChannelStore.getVoiceChannelId() ?? null;
     if (nextChannelId === currentVoiceChannelId) return;
@@ -1010,6 +1061,8 @@ function handleVoiceChannelChange() {
         clearTimeout(pollTimer);
         pollTimer = null;
     }
+    stopWebRtcJoinDrain();
+    lastLoggedCaptureFallback = null;
 
     const gen = pollGen;
     const teardownPromise =
@@ -1073,6 +1126,22 @@ function handleVoiceChannelChange() {
 
             // Drain any pending Tier 2/3 WebRTC viewer SDP offers queued for our active broadcast
             if (s.streaming) {
+                if (s.captureFallbackReason && s.captureFallbackReason !== lastLoggedCaptureFallback) {
+                    lastLoggedCaptureFallback = s.captureFallbackReason;
+                    p2pTelemetry.emit(
+                        {
+                            event: "capture_fallback",
+                            role: "streamer",
+                            reason: s.captureFallbackReason,
+                            encoder: s.resolvedEncoder ?? undefined,
+                            zeroCopy: s.zeroCopy,
+                        },
+                        true
+                    );
+                } else if (!s.captureFallbackReason) {
+                    lastLoggedCaptureFallback = null;
+                }
+                ensureWebRtcJoinDrain(gen);
                 const pendingOffers = await nativeApi.drainPendingWebRtcJoins();
                 if (gen === pollGen && actionGen === broadcastActionGen && pendingOffers.length > 0) {
                     const host = ensureWebRtcHost();
@@ -1083,6 +1152,8 @@ function handleVoiceChannelChange() {
                     }
                 }
             } else {
+                lastLoggedCaptureFallback = null;
+                stopWebRtcJoinDrain();
                 teardownWebRtcHost();
             }
 
@@ -1139,8 +1210,8 @@ function handleVoiceChannelChange() {
             }
         } finally {
             if (gen === pollGen) {
-                // Poll at 1s while actively streaming so WebRTC SDP offers answer immediately, otherwise 2.5s
-                const delayMs = localStatus?.streaming ? 1000 : 2500;
+                // Local WebRTC join draining runs every 300ms via IPC; keep network room polling light.
+                const delayMs = localStatus?.streaming ? 1500 : 2500;
                 pollTimer = setTimeout(() => void poll(), delayMs);
             }
         }
@@ -1186,6 +1257,9 @@ export function stopNativeBridge() {
         clearTimeout(pollTimer);
         pollTimer = null;
     }
+    stopWebRtcJoinDrain();
+    lastLoggedCaptureFallback = null;
+    srtBlockedStreamers.clear();
     if (channelListenerAttached) {
         channelListenerAttached = false;
         SelectedChannelStore.removeChangeListener(handleVoiceChannelChange);
@@ -1362,13 +1436,15 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                         {
                             event: "stream_started",
                             role: "streamer",
-                            encoder,
+                            encoder: localStatus.resolvedEncoder ?? encoder,
                             sourceKind: source.kind,
                             fps,
                             quality,
                             latencyMode,
                             hasIpv6: localStatus.streamMeta?.hasIpv6 ?? Boolean(localStatus.ipv6),
                             hasAudio: Boolean(localStatus.streamMeta?.hasAudio),
+                            zeroCopy: localStatus.zeroCopy,
+                            reason: localStatus.captureBackend ?? undefined,
                             ok: true,
                         },
                         true
