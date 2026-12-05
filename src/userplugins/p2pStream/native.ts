@@ -94,6 +94,7 @@ async function enumerateSources(
         }));
     }
 
+    const IGNORED_EMPTY_WINDOWS = new Set(["Program Manager", "Windows Input Experience", "Default IME", "MSCTFIME UI"]);
     const results: CaptureSource[] = [];
     let fallbackScreenIdx = 0;
 
@@ -129,12 +130,13 @@ async function enumerateSources(
 
         if (process.platform === "win32") {
             const hwndMatch = /^window:(\d{1,20}):/.exec(src.id);
-            if (!hwndMatch || !src.name.trim() || thumbEmpty) continue;
+            const title = src.name.trim();
+            if (!hwndMatch || !title || (thumbEmpty && IGNORED_EMPTY_WINDOWS.has(title))) continue;
             const iconEmpty = !src.appIcon || src.appIcon.isEmpty();
             results.push({
                 id: src.id,
                 kind: "window",
-                name: src.name.trim(),
+                name: title,
                 windowHwnd: `0x${BigInt(hwndMatch[1]).toString(16)}`,
                 thumbnailDataUrl,
                 appIconDataUrl: iconEmpty ? null : src.appIcon.toDataURL(),

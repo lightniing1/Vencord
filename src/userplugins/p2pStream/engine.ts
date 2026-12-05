@@ -292,6 +292,52 @@ function killProcessTree(proc: ChildProcess, sync = false): Promise<void> {
     return Promise.resolve();
 }
 
+/**
+ * Lets `p2p-audio-capture.exe` exit gracefully on stdin EOF so it can call `IAudioClient::Stop()`
+ * and release its WASAPI Process Loopback COM handle in `audiodg.exe` before falling back to `taskkill /f`.
+ */
+function stopAudioHelperGracefully(proc: ChildProcess, sync: boolean): Promise<void> {
+    try {
+        proc.stdin?.end();
+    } catch {
+        // ignore
+    }
+    if (sync || !proc.pid || proc.exitCode !== null) {
+        return killProcessTree(proc, sync);
+    }
+    return new Promise<void>(resolve => {
+        let settled = false;
+        let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (forceKillTimer) {
+                clearTimeout(forceKillTimer);
+                forceKillTimer = null;
+            }
+            proc.removeListener("exit", onExit);
+            resolve();
+        };
+        const onExit = () => {
+            try {
+                proc.stdout?.destroy();
+                proc.stderr?.destroy();
+                proc.stdin?.destroy();
+            } catch {
+                // ignore
+            }
+            proc.unref();
+            finish();
+        };
+        proc.once("exit", onExit);
+        forceKillTimer = setTimeout(() => {
+            forceKillTimer = null;
+            void killProcessTree(proc, false).finally(finish);
+        }, 500);
+        forceKillTimer.unref?.();
+    });
+}
+
 function buildSrtUrl(
     ipv6: string,
     port: number,
@@ -345,6 +391,7 @@ export class P2PStreamEngine {
     private broadcastCaptureBackend: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override" | null = null;
     private broadcastZeroCopy = false;
     private captureFallbackReason: string | null = null;
+    private audioError: string | null = null;
     private captureRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
     private ipv6: string | null = null;
     private lastError: string | null = null;
@@ -422,6 +469,7 @@ export class P2PStreamEngine {
             captureBackend: this.broadcastCaptureBackend,
             zeroCopy: this.broadcastZeroCopy,
             captureFallbackReason: this.captureFallbackReason,
+            audioError: this.audioError,
         };
     }
 
@@ -1059,10 +1107,8 @@ export class P2PStreamEngine {
                     : DEFAULT_AUDIO_BITRATE_KBPS;
 
             const wantAudio =
-                this.callbacks.captureInputOverride && !this.callbacks.audioInputOverride
-                    ? opts.enableAudio === true
-                    : opts.enableAudio !== false &&
-                      (Boolean(this.callbacks.audioInputOverride) || process.platform === "win32");
+                opts.enableAudio === true &&
+                (Boolean(this.callbacks.audioInputOverride) || process.platform === "win32");
 
             let helperPath: string | null = null;
             if (wantAudio && !this.callbacks.audioInputOverride && process.platform === "win32") {
@@ -1094,6 +1140,7 @@ export class P2PStreamEngine {
 
             this.broadcastEncoder = encoder;
             this.captureFallbackReason = null;
+            this.audioError = null;
             let ddaRecoveryCount = 0;
             let gfxRecoveryCount = 0;
 
@@ -1270,12 +1317,7 @@ export class P2PStreamEngine {
                     if (this.audioCaptureProc) {
                         const hp = this.audioCaptureProc;
                         this.audioCaptureProc = null;
-                        try {
-                            hp.stdin?.end();
-                        } catch {
-                            // ignore
-                        }
-                        void killProcessTree(hp, false);
+                        void stopAudioHelperGracefully(hp, false);
                     }
                     if (this.audioEncodeProc) {
                         const ep = this.audioEncodeProc;
@@ -1325,7 +1367,7 @@ export class P2PStreamEngine {
                             if (this.audioCaptureProc) {
                                 const hp = this.audioCaptureProc;
                                 this.audioCaptureProc = null;
-                                void killProcessTree(hp, false);
+                                void stopAudioHelperGracefully(hp, false);
                             }
                         }
                     });
@@ -1341,19 +1383,34 @@ export class P2PStreamEngine {
                             shell: false,
                         });
                         this.audioCaptureProc = audioProc;
+                        let audioStderrTail = "";
                         audioProc.stdin?.on("error", () => {});
                         audioProc.stdout?.on("error", () => {});
-                        audioProc.stderr?.on("data", () => {});
+                        audioProc.stderr?.on("data", (d: Buffer) => {
+                            audioStderrTail = redactSecrets(audioStderrTail + d.toString("utf8"));
+                            if (audioStderrTail.length > 512) {
+                                audioStderrTail = audioStderrTail.slice(-512);
+                            }
+                        });
                         audioProc.stdout?.on("data", (pcm: Buffer) => {
                             const stdin = audioEncProc.stdin;
                             if (stdin && !stdin.destroyed && stdin.writable && stdin.writableLength < 262_144) {
                                 stdin.write(pcm);
                             }
                         });
-                        audioProc.once("error", () => stopAudioOnly());
-                        audioProc.once("exit", () => {
+                        audioProc.once("error", err => {
+                            if (gen === this.broadcastGen && this.broadcastActive) {
+                                this.audioError = `Audio helper spawn error: ${err.message}`;
+                            }
+                            stopAudioOnly();
+                        });
+                        audioProc.once("exit", code => {
                             if (this.audioCaptureProc === audioProc) {
                                 this.audioCaptureProc = null;
+                                if (gen === this.broadcastGen && this.broadcastActive && code !== 0 && code !== null) {
+                                    const trimmedErr = audioStderrTail.trim();
+                                    this.audioError = `Audio helper exited (code ${code})${trimmedErr ? `: ${trimmedErr}` : ""}`;
+                                }
                                 try {
                                     audioEncProc.stdin?.end();
                                 } catch {
@@ -1688,7 +1745,7 @@ export class P2PStreamEngine {
     ): { args: string[]; zeroCopy: boolean } {
         const isFidelity = latencyMode === "max_fidelity";
         const profile = QUALITY_PROFILES[quality] ?? QUALITY_PROFILES.high;
-        const gopSec = isFidelity ? 2 : 1;
+        const gopSec = isFidelity || encoder === "hevc_amf" ? 2 : 1;
         const gop = fps * gopSec;
         const maxrateKbps = profile.maxrateKbps;
         const bufsizeKbps = Math.max(2000, Math.round(maxrateKbps / (isFidelity ? 1 : 2)));
@@ -1804,15 +1861,26 @@ export class P2PStreamEngine {
                 encoderArgs.push("-zerolatency", "1", "-multipass", "disabled");
             }
         } else if (encoder === "hevc_amf") {
+            const amfTargetKbps = Math.round(maxrateKbps * 0.75);
+            const amfBufsizeKbps = maxrateKbps;
+            const minQpP = Math.max(12, profile.cq);
+            const minQpI = Math.min(28, minQpP + 2);
+            const maxQpI = Math.min(36, profile.cq + 16);
+            const maxQpP = Math.min(36, profile.cq + 18);
             encoderArgs.push(
-                "-usage", isFidelity ? "lowlatency_high_quality" : "ultralowlatency",
+                "-usage", isFidelity ? "lowlatency_high_quality" : "lowlatency",
                 "-quality", isFidelity ? "quality" : "balanced",
-                "-rc", "qvbr",
-                "-qvbr_quality_level", String(profile.cq),
+                "-rc", "vbr_peak",
+                "-b:v", `${amfTargetKbps}k`,
                 "-maxrate", `${maxrateKbps}k`,
-                "-bufsize", `${bufsizeKbps}k`,
+                "-bufsize", `${amfBufsizeKbps}k`,
+                "-min_qp_i", String(minQpI),
+                "-max_qp_i", String(maxQpI),
+                "-min_qp_p", String(minQpP),
+                "-max_qp_p", String(maxQpP),
+                "-enforce_hrd", "0",
+                "-skip_frame", "0",
                 "-vbaq", "1",
-                "-high_motion_quality_boost_enable", "1",
                 "-header_insertion_mode", "idr",
                 "-forced_idr", "1"
             );
@@ -2439,12 +2507,7 @@ export class P2PStreamEngine {
         if (this.audioCaptureProc) {
             const audioProc = this.audioCaptureProc;
             this.audioCaptureProc = null;
-            try {
-                audioProc.stdin?.end();
-            } catch {
-                // ignore
-            }
-            kills.push(killProcessTree(audioProc, syncKill));
+            kills.push(stopAudioHelperGracefully(audioProc, syncKill));
         }
         if (this.audioEncodeProc) {
             const encProc = this.audioEncodeProc;
@@ -2558,6 +2621,7 @@ export class P2PStreamEngine {
         this.broadcastCaptureBackend = null;
         this.broadcastZeroCopy = false;
         this.captureFallbackReason = null;
+        this.audioError = null;
         this.activeSignalingUrl = null;
         this.activeRoomKeys = null;
         this.activeStreamerSecret = null;

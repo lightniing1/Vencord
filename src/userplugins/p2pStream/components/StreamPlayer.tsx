@@ -685,6 +685,12 @@ function StreamTile({
     const tierBadgeClass = tierClassName(effectiveTier);
     const qualityText =
         heightP > 0 ? `${heightP}P ${fps > 0 ? fps : tile.meta.fps}FPS` : "CONNECTING...";
+    const hostHasAudio = tile.meta.hasAudio !== false;
+    const volumeTitle = audioState.deaf
+        ? "Deafened in Discord — undeafen to hear stream audio"
+        : audioState.muted
+          ? "Unmute Stream"
+          : "Mute Stream";
 
     return (
         <div
@@ -739,37 +745,50 @@ function StreamTile({
                 {!tile.isPreview && (
                     <div
                         className="vc-p2p-volume-control"
+                        title={hostHasAudio ? volumeTitle : "Streamer did not enable audio"}
                         onClick={e => e.stopPropagation()}
                         onDoubleClick={e => e.stopPropagation()}
                     >
-                        <button
-                            type="button"
-                            className={`vc-p2p-volume-btn${audioState.muted || audioState.deaf ? " vc-p2p-volume-muted" : ""}`}
-                            title={audioState.muted ? "Unmute Stream" : "Mute Stream"}
-                            aria-label={audioState.muted ? "Unmute Stream" : "Mute Stream"}
-                            onClick={() => toggleDiscordStreamMute(tile.meta.streamerId)}
-                        >
-                            <SpeakerIcon muted={audioState.muted || audioState.deaf || audioState.volume === 0} />
-                        </button>
-                        <input
-                            type="range"
-                            className="vc-p2p-volume-slider"
-                            aria-label="Stream Volume"
-                            min={0}
-                            max={Math.max(200, Math.ceil(audioState.volume / 50) * 50)}
-                            step={1}
-                            value={audioState.muted ? 0 : audioState.volume}
-                            onChange={e => {
-                                const next = Number(e.currentTarget.value);
-                                if (audioState.muted && next > 0) {
-                                    toggleDiscordStreamMute(tile.meta.streamerId);
-                                }
-                                setDiscordStreamVolume(tile.meta.streamerId, next);
-                            }}
-                        />
-                        <span className="vc-p2p-volume-pct">
-                            {audioState.muted ? "0%" : `${Math.round(audioState.volume)}%`}
-                        </span>
+                        {hostHasAudio ? (
+                            <>
+                                <button
+                                    type="button"
+                                    className={`vc-p2p-volume-btn${audioState.muted || audioState.deaf ? " vc-p2p-volume-muted" : ""}`}
+                                    title={volumeTitle}
+                                    aria-label={volumeTitle}
+                                    onClick={() => toggleDiscordStreamMute(tile.meta.streamerId)}
+                                >
+                                    <SpeakerIcon muted={audioState.muted || audioState.deaf || audioState.volume === 0} />
+                                </button>
+                                <input
+                                    type="range"
+                                    className="vc-p2p-volume-slider"
+                                    aria-label="Stream Volume"
+                                    disabled={audioState.deaf}
+                                    min={0}
+                                    max={Math.max(200, Math.ceil(audioState.volume / 50) * 50)}
+                                    step={1}
+                                    value={audioState.muted || audioState.deaf ? 0 : audioState.volume}
+                                    onChange={e => {
+                                        const next = Number(e.currentTarget.value);
+                                        if (audioState.muted && next > 0) {
+                                            toggleDiscordStreamMute(tile.meta.streamerId);
+                                        }
+                                        setDiscordStreamVolume(tile.meta.streamerId, next);
+                                    }}
+                                />
+                                <span className="vc-p2p-volume-pct">
+                                    {audioState.deaf ? "Deaf" : audioState.muted ? "0%" : `${Math.round(audioState.volume)}%`}
+                                </span>
+                            </>
+                        ) : (
+                            <>
+                                <span className="vc-p2p-volume-btn vc-p2p-volume-muted" aria-hidden="true">
+                                    <SpeakerIcon muted />
+                                </span>
+                                <span className="vc-p2p-volume-pct">No Audio</span>
+                            </>
+                        )}
                     </div>
                 )}
                 {tile.isPreview && onChangeSource && (

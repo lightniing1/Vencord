@@ -444,7 +444,20 @@ int wmain(int argc, wchar_t** argv) {
             }
 
             UINT32 packetFrames = 0;
-            while (SUCCEEDED(captureClient->GetNextPacketSize(&packetFrames)) && packetFrames > 0) {
+            for (;;) {
+                const HRESULT nextHr = captureClient->GetNextPacketSize(&packetFrames);
+                if (FAILED(nextHr)) {
+                    if (nextHr == AUDCLNT_E_DEVICE_INVALIDATED || nextHr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+                        std::fprintf(stderr, "WASAPI audio endpoint invalidated or stopped (0x%08lX).\n",
+                                     static_cast<unsigned long>(nextHr));
+                        deviceFatal = true;
+                        exitCode = 1;
+                    }
+                    break;
+                }
+                if (packetFrames == 0) {
+                    break;
+                }
                 BYTE* data = nullptr;
                 UINT32 numFrames = 0;
                 DWORD flags = 0;

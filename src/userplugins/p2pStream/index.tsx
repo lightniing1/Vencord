@@ -167,7 +167,7 @@ const settings = definePluginSettings({
     defaultShareAudio: {
         type: OptionType.BOOLEAN,
         description: "Share application or system audio by default when starting a P2P stream",
-        default: true,
+        default: false,
     },
     audioBitrateKbps: {
         type: OptionType.SELECT,
@@ -203,7 +203,7 @@ const getPluginSettings = () => {
         defaultQuality: (settings.store.defaultQuality || "high") as StreamQualityPreset,
         defaultLatencyMode: (settings.store.defaultLatencyMode || "low_latency") as StreamLatencyMode,
         encoder: (settings.store.encoder || "auto") as VideoEncoderKind,
-        defaultShareAudio: settings.store.defaultShareAudio !== false,
+        defaultShareAudio: settings.store.defaultShareAudio === true,
         audioBitrateKbps,
         ffmpegPath: settings.store.ffmpegPath,
     };

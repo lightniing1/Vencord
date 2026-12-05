@@ -212,6 +212,7 @@ let busy = false;
 let broadcastActionGen = 0;
 let lastLoggedEngineError: string | null = null;
 let lastLoggedCaptureFallback: string | null = null;
+let lastLoggedAudioError: string | null = null;
 let lastLoggedPollError: string | null = null;
 let lastSyncFingerprint = "";
 let lastStageFingerprint = "";
@@ -1063,6 +1064,7 @@ function handleVoiceChannelChange() {
     }
     stopWebRtcJoinDrain();
     lastLoggedCaptureFallback = null;
+    lastLoggedAudioError = null;
 
     const gen = pollGen;
     const teardownPromise =
@@ -1141,6 +1143,20 @@ function handleVoiceChannelChange() {
                 } else if (!s.captureFallbackReason) {
                     lastLoggedCaptureFallback = null;
                 }
+                if (s.audioError && s.audioError !== lastLoggedAudioError) {
+                    lastLoggedAudioError = s.audioError;
+                    p2pTelemetry.emit(
+                        {
+                            event: "audio_helper_error",
+                            role: "streamer",
+                            error: s.audioError,
+                            ok: false,
+                        },
+                        true
+                    );
+                } else if (!s.audioError) {
+                    lastLoggedAudioError = null;
+                }
                 ensureWebRtcJoinDrain(gen);
                 const pendingOffers = await nativeApi.drainPendingWebRtcJoins();
                 if (gen === pollGen && actionGen === broadcastActionGen && pendingOffers.length > 0) {
@@ -1153,6 +1169,7 @@ function handleVoiceChannelChange() {
                 }
             } else {
                 lastLoggedCaptureFallback = null;
+                lastLoggedAudioError = null;
                 stopWebRtcJoinDrain();
                 teardownWebRtcHost();
             }
@@ -1259,6 +1276,7 @@ export function stopNativeBridge() {
     }
     stopWebRtcJoinDrain();
     lastLoggedCaptureFallback = null;
+    lastLoggedAudioError = null;
     srtBlockedStreamers.clear();
     if (channelListenerAttached) {
         channelListenerAttached = false;

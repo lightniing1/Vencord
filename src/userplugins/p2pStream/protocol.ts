@@ -201,6 +201,7 @@ export interface EngineStatus {
     captureBackend?: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override" | null;
     zeroCopy?: boolean;
     captureFallbackReason?: string | null;
+    audioError?: string | null;
 }
 
 export interface StartStreamOptions {
