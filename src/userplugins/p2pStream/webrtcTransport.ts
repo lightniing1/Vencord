@@ -263,6 +263,7 @@ export class WebRtcStreamHost {
     private hostFramesInWindow = 0;
     private hostDropsInWindow = 0;
     private hostWindowStartMs = 0;
+    private hostEarlyHealthTimer: ReturnType<typeof setTimeout> | null = null;
     private hostHealthTimer: ReturnType<typeof setInterval> | null = null;
 
     constructor(deps: WebRtcHostDeps) {
@@ -551,37 +552,52 @@ export class WebRtcStreamHost {
         }
     }
 
-    private startHostHealthTimer(): void {
-        if (this.hostHealthTimer) return;
-        this.hostFramesInWindow = 0;
-        this.hostDropsInWindow = 0;
-        this.hostWindowStartMs = performance.now();
-        this.hostHealthTimer = setInterval(() => {
-            if (this.closed || this.peers.size === 0) return;
-            const now = performance.now();
-            const elapsedSec = Math.max(1, (now - this.hostWindowStartMs) / 1000);
-            const fps = Math.round(this.hostFramesInWindow / elapsedSec);
-            let maxBufferedBytes = 0;
-            for (const entry of this.peers.values()) {
-                if (entry.dc && entry.dc.bufferedAmount > maxBufferedBytes) {
-                    maxBufferedBytes = entry.dc.bufferedAmount;
-                }
+    private emitHostHealth(flushNow: boolean): void {
+        if (this.closed || this.peers.size === 0) return;
+        const now = performance.now();
+        const elapsedSec = Math.max(1, (now - this.hostWindowStartMs) / 1000);
+        const fps = Math.round(this.hostFramesInWindow / elapsedSec);
+        let maxBufferedBytes = 0;
+        for (const entry of this.peers.values()) {
+            if (entry.dc && entry.dc.bufferedAmount > maxBufferedBytes) {
+                maxBufferedBytes = entry.dc.bufferedAmount;
             }
-            p2pTelemetry.emit({
+        }
+        p2pTelemetry.emit(
+            {
                 event: "host_stream_health",
                 role: "streamer",
                 fps,
                 droppedFrames: this.hostDropsInWindow,
                 bufferedBytes: maxBufferedBytes,
                 viewerCount: this.peers.size,
-            });
-            this.hostFramesInWindow = 0;
-            this.hostDropsInWindow = 0;
-            this.hostWindowStartMs = now;
+            },
+            flushNow
+        );
+        this.hostFramesInWindow = 0;
+        this.hostDropsInWindow = 0;
+        this.hostWindowStartMs = now;
+    }
+
+    private startHostHealthTimer(): void {
+        if (this.hostHealthTimer) return;
+        this.hostFramesInWindow = 0;
+        this.hostDropsInWindow = 0;
+        this.hostWindowStartMs = performance.now();
+        this.hostEarlyHealthTimer = setTimeout(() => {
+            this.hostEarlyHealthTimer = null;
+            this.emitHostHealth(true);
+        }, 12_000);
+        this.hostHealthTimer = setInterval(() => {
+            this.emitHostHealth(false);
         }, 60_000);
     }
 
     private stopHostHealthTimer(): void {
+        if (this.hostEarlyHealthTimer) {
+            clearTimeout(this.hostEarlyHealthTimer);
+            this.hostEarlyHealthTimer = null;
+        }
         if (this.hostHealthTimer) {
             clearInterval(this.hostHealthTimer);
             this.hostHealthTimer = null;

@@ -1753,6 +1753,9 @@ export class P2PStreamEngine {
         // QSV maps BGRA to 4:4:4 (RGB4) which conflicts with `-profile:v main`; feed NV12 to QSV instead.
         const acceptsBgraDirectly = encoder === "hevc_nvenc" || encoder === "hevc_amf";
         const minFrameIntervalSec = (0.76 / fps).toFixed(5);
+        // Oversample modestly (99 Hz @ 60fps, 50 Hz @ 30fps) so VFR select() avoids vsync beat-dropping
+        // without hammering D3D11/WGC at 240-300 Hz while games saturate the GPU at 99%.
+        const capturePollFps = Math.min(120, Math.max(fps + 10, Math.round(fps * 1.65)));
 
         let inputArgs: string[];
         let needYuv420pFlag = true;
@@ -1762,8 +1765,7 @@ export class P2PStreamEngine {
         if (captureBackend === "override" && this.callbacks.captureInputOverride) {
             inputArgs = this.callbacks.captureInputOverride;
         } else if (captureBackend === "ddagrab") {
-            const ddaPollFps = Math.max(240, fps * 2);
-            const baseFilter = `ddagrab=output_idx=${monitorIdx}:framerate=${ddaPollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1,select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,${minFrameIntervalSec})`;
+            const baseFilter = `ddagrab=output_idx=${monitorIdx}:framerate=${capturePollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1,select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,${minFrameIntervalSec})`;
             useVfrOutput = true;
             if (caps.directD3d11DdagrabEncoders.includes(encoder)) {
                 inputArgs = ["-filter_complex", baseFilter];
@@ -1773,16 +1775,15 @@ export class P2PStreamEngine {
                 const targetPixFmt = acceptsBgraDirectly || encoder === "hevc_qsv" ? "nv12" : "yuv420p";
                 inputArgs = [
                     "-filter_complex",
-                    `${baseFilter},hwdownload,format=bgra,scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=${targetPixFmt}`,
+                    `${baseFilter},hwdownload,format=bgra,scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear,format=${targetPixFmt}`,
                 ];
                 needYuv420pFlag = false;
             }
         } else if (captureBackend === "gfxcapture") {
             // Windows Graphics Capture (FFmpeg 8.1+): capture VFR (only encoding changed frames)
-            // with max_framerate=300 (3.33ms < 240Hz vsync) so WGC never beat-drops frames before select().
+            // with fixed-function bilinear scaling instead of 16-tap bicubic shaders on 99%-GPU games.
             const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
-            const captureMaxFps = 300;
-            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${captureMaxFps}:width=-2:height=-2:resize_mode=scale_aspect:scale_mode=bicubic,select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,${minFrameIntervalSec})`;
+            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${capturePollFps}:width=-2:height=-2:resize_mode=scale_aspect:scale_mode=bilinear,select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,${minFrameIntervalSec})`;
             useVfrOutput = true;
             if (caps.directD3d11Encoders.includes(encoder)) {
                 inputArgs = ["-filter_complex", baseFilter];
@@ -1791,13 +1792,13 @@ export class P2PStreamEngine {
             } else if (acceptsBgraDirectly || encoder === "hevc_qsv") {
                 inputArgs = [
                     "-filter_complex",
-                    `${baseFilter},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=nv12`,
+                    `${baseFilter},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bilinear,format=nv12`,
                 ];
                 needYuv420pFlag = false;
             } else {
                 inputArgs = [
                     "-filter_complex",
-                    `${baseFilter},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p`,
+                    `${baseFilter},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bilinear,format=yuv420p`,
                 ];
             }
         } else if (captureBackend === "gdigrab" || process.platform === "win32") {
@@ -1807,12 +1808,12 @@ export class P2PStreamEngine {
                     "-framerate", String(fps),
                     "-draw_mouse", "1",
                     "-i", `hwnd=${windowHwnd}`,
-                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p",
+                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear,format=yuv420p",
                 ];
             } else {
                 inputArgs = [
                     "-filter_complex",
-                    `ddagrab=output_idx=${monitorIdx}:framerate=${fps},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p`,
+                    `ddagrab=output_idx=${monitorIdx}:framerate=${fps},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bilinear,format=yuv420p`,
                 ];
             }
         } else {
@@ -1841,8 +1842,10 @@ export class P2PStreamEngine {
         );
 
         if (encoder === "hevc_nvenc") {
+            // Keep NVENC off CUDA/3D shader cores (no spatial-aq/temporal-aq/rc-lookahead) so
+            // games at 99% 3D GPU load cannot starve the dedicated NVENC hardware engine.
             encoderArgs.push(
-                "-preset", isFidelity ? "p6" : "p5",
+                "-preset", isFidelity ? "p5" : "p4",
                 "-tune", isFidelity ? "ll" : "ull",
                 "-rc", "vbr",
                 "-cq", String(profile.cq),
@@ -1851,12 +1854,11 @@ export class P2PStreamEngine {
                 "-bufsize", `${bufsizeKbps}k`,
                 "-qp_cb_offset", "-3",
                 "-qp_cr_offset", "-3",
-                "-spatial-aq", "1",
-                "-aq-strength", "8",
+                "-spatial-aq", "0",
                 "-forced-idr", "1"
             );
             if (isFidelity) {
-                encoderArgs.push("-multipass", "qres", "-temporal-aq", "1", "-rc-lookahead", "10");
+                encoderArgs.push("-multipass", "qres");
             } else {
                 encoderArgs.push("-zerolatency", "1", "-multipass", "disabled");
             }
@@ -1867,9 +1869,10 @@ export class P2PStreamEngine {
             const minQpI = Math.min(28, minQpP + 2);
             const maxQpI = Math.min(36, profile.cq + 16);
             const maxQpP = Math.min(36, profile.cq + 18);
+            // Disable VBAQ and Preanalysis compute shaders so VCN does not wait behind 99%-GPU 3D workloads.
             encoderArgs.push(
                 "-usage", isFidelity ? "lowlatency_high_quality" : "lowlatency",
-                "-quality", isFidelity ? "quality" : "balanced",
+                "-quality", "balanced",
                 "-rc", "vbr_peak",
                 "-b:v", `${amfTargetKbps}k`,
                 "-maxrate", `${maxrateKbps}k`,
@@ -1880,31 +1883,25 @@ export class P2PStreamEngine {
                 "-max_qp_p", String(maxQpP),
                 "-enforce_hrd", "0",
                 "-skip_frame", "0",
-                "-vbaq", "1",
+                "-vbaq", "0",
                 "-header_insertion_mode", "idr",
-                "-forced_idr", "1"
+                "-forced_idr", "1",
+                "-async_depth", isFidelity ? "4" : "2"
             );
-            if (isFidelity) {
-                encoderArgs.push("-preanalysis", "1", "-pa_paq_mode", "caq", "-pa_taq_mode", "1");
-            } else {
-                encoderArgs.push("-async_depth", "1");
-            }
         } else if (encoder === "hevc_qsv") {
+            // Hint gamestreaming and omit EU-heavy RDO / lookahead / P-pyramid analysis under 99% GPU load.
             encoderArgs.push(
                 "-preset", isFidelity ? "faster" : "veryfast",
-                "-scenario", "displayremoting",
+                "-scenario", "gamestreaming",
                 "-extbrc", "1",
-                "-rdo", "1",
-                "-mbbrc", "1",
-                "-p_strategy", "2",
                 "-forced_idr", "1",
                 "-global_quality", String(profile.cq),
                 "-maxrate", `${maxrateKbps}k`,
                 "-bufsize", `${bufsizeKbps}k`,
-                "-async_depth", isFidelity ? "2" : "1"
+                "-async_depth", isFidelity ? "4" : "2"
             );
             if (isFidelity) {
-                encoderArgs.push("-look_ahead_depth", "12");
+                encoderArgs.push("-mbbrc", "1");
             } else {
                 encoderArgs.push("-low_delay_brc", "1");
             }

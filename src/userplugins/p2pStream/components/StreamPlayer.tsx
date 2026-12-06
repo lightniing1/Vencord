@@ -65,6 +65,7 @@ const MAX_DECODER_RECOVERIES = 5;
 const HEALTHY_FRAMES_TO_RESET_RECOVERIES = 30;
 const DECODE_QUEUE_DROP_THRESHOLD = 12;
 const TIER1_FIRST_FRAME_TIMEOUT_MS = 3_000;
+const EARLY_HEALTH_TELEMETRY_MS = 12_000;
 const HEALTH_TELEMETRY_INTERVAL_MS = 60_000;
 const THUMB_INTERVAL_MS = 8_000;
 const THUMB_W = 240;
@@ -268,6 +269,7 @@ function StreamTile({
         let rafId: number | null = null;
         let thumbInFlight = false;
         let firstFrameTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+        let earlyHealthTimer: ReturnType<typeof setTimeout> | null = null;
         let stallTimer: ReturnType<typeof setInterval> | null = null;
         let healthTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -284,6 +286,10 @@ function StreamTile({
             if (firstFrameTimeoutTimer) {
                 clearTimeout(firstFrameTimeoutTimer);
                 firstFrameTimeoutTimer = null;
+            }
+            if (earlyHealthTimer) {
+                clearTimeout(earlyHealthTimer);
+                earlyHealthTimer = null;
             }
             if (stallTimer) {
                 clearInterval(stallTimer);
@@ -353,6 +359,24 @@ function StreamTile({
             }, TIER1_FIRST_FRAME_TIMEOUT_MS);
         }
 
+        const emitStreamHealth = (flushNow: boolean) => {
+            if (closed || !loggedFirstFrame) return;
+            const liveMeta = tile.webrtcViewer?.snapshotMeta;
+            p2pTelemetry.emit(
+                {
+                    event: "stream_health",
+                    role: tile.isPreview ? "streamer" : "viewer",
+                    tier: liveMeta?.tier ?? tile.tier,
+                    resolution: lastDimsStr || undefined,
+                    fps: lastFpsVal,
+                    rttMs: liveMeta?.rttMs ?? undefined,
+                    droppedFrames: tile.webrtcViewer?.droppedFramesCount,
+                    decoderRecoveries: totalRecoveries,
+                },
+                flushNow
+            );
+        };
+
         const renderLoop = (rafNow: number) => {
             if (closed) return;
             rafId = requestAnimationFrame(renderLoop);
@@ -365,7 +389,7 @@ function StreamTile({
                 if (canvas) {
                     if (!renderer || rendererCanvas !== canvas) {
                         renderer?.dispose();
-                        renderer = new SharpVideoRenderer(canvas);
+                        renderer = new SharpVideoRenderer(canvas, { lightweight: tile.isPreview });
                         rendererRef.current = renderer;
                         rendererCanvas = canvas;
                     }
@@ -381,6 +405,12 @@ function StreamTile({
                         if (firstFrameTimeoutTimer) {
                             clearTimeout(firstFrameTimeoutTimer);
                             firstFrameTimeoutTimer = null;
+                        }
+                        if (!earlyHealthTimer) {
+                            earlyHealthTimer = setTimeout(() => {
+                                earlyHealthTimer = null;
+                                emitStreamHealth(true);
+                            }, EARLY_HEALTH_TELEMETRY_MS);
                         }
                         lastFpsTick = rafNow;
                         setConnected(true);
@@ -558,18 +588,7 @@ function StreamTile({
         }, 1500);
 
         healthTimer = setInterval(() => {
-            if (closed || !loggedFirstFrame) return;
-            const liveMeta = tile.webrtcViewer?.snapshotMeta;
-            p2pTelemetry.emit({
-                event: "stream_health",
-                role: tile.isPreview ? "streamer" : "viewer",
-                tier: liveMeta?.tier ?? tile.tier,
-                resolution: lastDimsStr || undefined,
-                fps: lastFpsVal,
-                rttMs: liveMeta?.rttMs ?? undefined,
-                droppedFrames: tile.webrtcViewer?.droppedFramesCount,
-                decoderRecoveries: totalRecoveries,
-            });
+            emitStreamHealth(false);
         }, HEALTH_TELEMETRY_INTERVAL_MS);
 
         if (tile.webrtcViewer) {

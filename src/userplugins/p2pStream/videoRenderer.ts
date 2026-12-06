@@ -259,6 +259,11 @@ function canInitializeWebGl2(): boolean {
     }
 }
 
+export interface SharpVideoRendererOptions {
+    /** Skips multi-pass WebGL2 Lanczos-3 + CAS shaders (used for the host's own preview so it doesn't compete with 99%-GPU games). */
+    lightweight?: boolean;
+}
+
 interface RenderTarget {
     fbo: WebGLFramebuffer;
     tex: WebGLTexture;
@@ -318,7 +323,7 @@ export class SharpVideoRenderer {
         this.initGlPipeline();
     };
 
-    constructor(canvas: HTMLCanvasElement) {
+    constructor(canvas: HTMLCanvasElement, options?: SharpVideoRendererOptions) {
         this.canvas = canvas;
         this.measureCssSize();
 
@@ -335,6 +340,11 @@ export class SharpVideoRenderer {
                 }
             });
             this.resizeObserver.observe(this.canvas);
+        }
+
+        if (options?.lightweight) {
+            this.init2dFallback(true);
+            return;
         }
 
         const gl = canInitializeWebGl2()
@@ -373,11 +383,11 @@ export class SharpVideoRenderer {
         }
     }
 
-    private init2dFallback(): void {
+    private init2dFallback(lightweight = false): void {
         const ctx = this.canvas.getContext("2d", { alpha: false });
         if (ctx) {
             ctx.imageSmoothingEnabled = true;
-            ctx.imageSmoothingQuality = "high";
+            ctx.imageSmoothingQuality = lightweight ? "medium" : "high";
             this.ctx2d = ctx;
         }
     }
