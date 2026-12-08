@@ -23,7 +23,51 @@ export type VideoEncoderKind = "auto" | "hevc_nvenc" | "hevc_amf" | "hevc_qsv" |
 
 export type ConcreteEncoderKind = Exclude<VideoEncoderKind, "auto">;
 
-export type StreamQualityPreset = "balanced" | "high" | "ultra";
+export type StreamQualityPreset = "low" | "balanced" | "high" | "ultra";
+
+export const QUALITY_LABELS: Record<StreamQualityPreset, string> = {
+    low: "Low (7 Mbps)",
+    balanced: "Balanced (12 Mbps)",
+    high: "High (20 Mbps)",
+    ultra: "Ultra (35 Mbps)",
+};
+
+export const QUALITY_RANK: Record<StreamQualityPreset, number> = {
+    low: 0,
+    balanced: 1,
+    high: 2,
+    ultra: 3,
+};
+
+const QUALITY_CODES: readonly StreamQualityPreset[] = ["low", "balanced", "high", "ultra"];
+
+export function nextLowerQuality(q: StreamQualityPreset): StreamQualityPreset | null {
+    switch (q) {
+        case "ultra":
+            return "high";
+        case "high":
+            return "balanced";
+        case "balanced":
+            return "low";
+        case "low":
+            return null;
+    }
+}
+
+export function encodeQualityCode(q: StreamQualityPreset): number {
+    const idx = QUALITY_CODES.indexOf(q);
+    return idx >= 0 ? idx : 2;
+}
+
+export function decodeQualityCode(code: number): StreamQualityPreset | null {
+    return Number.isInteger(code) && code >= 0 && code < QUALITY_CODES.length ? QUALITY_CODES[code] : null;
+}
+
+export interface QualityStepDownResult {
+    changed: boolean;
+    fromQuality: StreamQualityPreset | null;
+    toQuality: StreamQualityPreset | null;
+}
 
 export type StreamLatencyMode = "low_latency" | "max_fidelity";
 
@@ -127,6 +171,7 @@ export interface StreamMeta {
     width: number;
     height: number;
     fps: number;
+    quality?: StreamQualityPreset;
     /** True when the streamer has a global unicast IPv6 address capable of Tier 1 SRT Rendezvous. */
     hasIpv6?: boolean;
     hasAudio?: boolean;
@@ -202,6 +247,7 @@ export interface EngineStatus {
     zeroCopy?: boolean;
     captureFallbackReason?: string | null;
     audioError?: string | null;
+    quality?: StreamQualityPreset;
 }
 
 export interface StartStreamOptions {

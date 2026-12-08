@@ -40,6 +40,7 @@ import {
     isValidSdp,
     isValidSignalingUrl,
     isValidWindowHwnd,
+    nextLowerQuality,
     redactTelemetryString,
     type AcceptPayload,
     type ActiveStreamInfo,
@@ -55,6 +56,7 @@ import {
     type LocalPlayerEndpoint,
     type PendingWebRtcJoin,
     type PollStreamOptions,
+    type QualityStepDownResult,
     type StartStreamOptions,
     type StreamLatencyMode,
     type StreamMeta,
@@ -82,6 +84,7 @@ const JOIN_POLL_MS = 600;
 const ACCEPT_TIMEOUT_MS = 15_000;
 
 const QUALITY_PROFILES: Record<StreamQualityPreset, { cq: number; maxrateKbps: number }> = {
+    low: { cq: 24, maxrateKbps: 7_000 },
     balanced: { cq: 20, maxrateKbps: 12_000 },
     high: { cq: 16, maxrateKbps: 20_000 },
     ultra: { cq: 13, maxrateKbps: 35_000 },
@@ -388,6 +391,8 @@ export class P2PStreamEngine {
     private broadcastMeta: StreamMeta | null = null;
     private broadcastSrtLatencyUs = SRT_LATENCY_LOW_US;
     private broadcastEncoder: ConcreteEncoderKind | null = null;
+    private broadcastQuality: StreamQualityPreset | null = null;
+    private relaunchCaptureForQuality: ((nextQuality: StreamQualityPreset) => void) | null = null;
     private broadcastCaptureBackend: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override" | null = null;
     private broadcastZeroCopy = false;
     private captureFallbackReason: string | null = null;
@@ -470,7 +475,22 @@ export class P2PStreamEngine {
             zeroCopy: this.broadcastZeroCopy,
             captureFallbackReason: this.captureFallbackReason,
             audioError: this.audioError,
+            quality: this.broadcastQuality ?? undefined,
         };
+    }
+
+    /** Steps down broadcast bitrate quality by one tier on sustained congestion (no automatic step-up). */
+    stepDownBroadcastQuality(): QualityStepDownResult {
+        if (!this.broadcastActive || !this.broadcastQuality || !this.relaunchCaptureForQuality) {
+            return { changed: false, fromQuality: this.broadcastQuality, toQuality: null };
+        }
+        const next = nextLowerQuality(this.broadcastQuality);
+        if (!next) {
+            return { changed: false, fromQuality: this.broadcastQuality, toQuality: null };
+        }
+        const prev = this.broadcastQuality;
+        this.relaunchCaptureForQuality(next);
+        return { changed: true, fromQuality: prev, toQuality: next };
     }
 
     private spawnFfmpeg(
@@ -1092,8 +1112,8 @@ export class P2PStreamEngine {
             this.cachedIpv6Check = { ok: ipv6 !== null, checkedAt: Date.now() };
             if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
 
-            const quality: StreamQualityPreset =
-                opts.quality === "balanced" || opts.quality === "ultra" ? opts.quality : "high";
+            let currentQuality: StreamQualityPreset =
+                opts.quality === "low" || opts.quality === "balanced" || opts.quality === "ultra" ? opts.quality : "high";
             const latencyMode: StreamLatencyMode =
                 opts.latencyMode === "max_fidelity" ? "max_fidelity" : "low_latency";
             const srtLatencyUs = latencyMode === "max_fidelity" ? SRT_LATENCY_FIDELITY_US : SRT_LATENCY_LOW_US;
@@ -1139,12 +1159,16 @@ export class P2PStreamEngine {
                       : "x11grab";
 
             this.broadcastEncoder = encoder;
+            this.broadcastQuality = currentQuality;
             this.captureFallbackReason = null;
             this.audioError = null;
             let ddaRecoveryCount = 0;
             let gfxRecoveryCount = 0;
 
-            const launchCapture = (backend: CaptureBackendKind): { proc: ChildProcess; getStderrTail: () => string } => {
+            const launchCapture = (
+                backend: CaptureBackendKind,
+                qualityOverride?: StreamQualityPreset
+            ): { proc: ChildProcess; getStderrTail: () => string } => {
                 if (this.captureRecoveryTimer) {
                     clearTimeout(this.captureRecoveryTimer);
                     this.captureRecoveryTimer = null;
@@ -1161,7 +1185,7 @@ export class P2PStreamEngine {
                     windowHwnd,
                     fps,
                     encoder,
-                    quality,
+                    qualityOverride ?? currentQuality,
                     latencyMode,
                     caps,
                     backend
@@ -1436,6 +1460,7 @@ export class P2PStreamEngine {
                 width: 0,
                 height: 0,
                 fps,
+                quality: currentQuality,
                 hasIpv6: ipv6 !== null,
                 hasAudio: audioEnabled,
                 audioCodec: audioEnabled ? "opus" : undefined,
@@ -1501,6 +1526,16 @@ export class P2PStreamEngine {
             this.activeSignalingUrl = opts.signalingUrl;
             this.activeRoomKeys = keys;
             this.activeStreamerSecret = streamerSecret;
+            this.relaunchCaptureForQuality = (nextQuality: StreamQualityPreset) => {
+                if (gen !== this.broadcastGen || !this.broadcastActive) return;
+                currentQuality = nextQuality;
+                this.broadcastQuality = nextQuality;
+                if (this.broadcastMeta) {
+                    this.broadcastMeta = { ...this.broadcastMeta, quality: nextQuality };
+                }
+                activeCapture = launchCapture(this.broadcastCaptureBackend ?? initialBackend, nextQuality);
+                void announce().catch(() => {});
+            };
 
             const scheduleHeartbeat = () => {
                 if (gen !== this.broadcastGen || !this.broadcastActive) return;
@@ -1752,7 +1787,12 @@ export class P2PStreamEngine {
 
         // QSV maps BGRA to 4:4:4 (RGB4) which conflicts with `-profile:v main`; feed NV12 to QSV instead.
         const acceptsBgraDirectly = encoder === "hevc_nvenc" || encoder === "hevc_amf";
-        const minFrameIntervalSec = (0.76 / fps).toFixed(5);
+        // Jitter-proof VFR token bucket: yields exact target FPS across 59.94/60/120/144/165/240 Hz
+        // without 144Hz -> 72fps overshoot, static frame duplication, or post-idle frame bursts.
+        const frameIntervalSec = (1 / fps).toFixed(6);
+        const triggerIntervalSec = (0.75 / fps).toFixed(6);
+        const jitterGraceSec = (0.25 / fps).toFixed(6);
+        const vfrSelectFilter = `select=if(isnan(prev_selected_t)\\,st(0\\,t)+1\\,if(gte(t\\,ld(0)+${triggerIntervalSec})\\,st(0\\,max(ld(0)+${frameIntervalSec}\\,t-${jitterGraceSec}))+1\\,0))`;
         // Oversample modestly (99 Hz @ 60fps, 50 Hz @ 30fps) so VFR select() avoids vsync beat-dropping
         // without hammering D3D11/WGC at 240-300 Hz while games saturate the GPU at 99%.
         const capturePollFps = Math.min(120, Math.max(fps + 10, Math.round(fps * 1.65)));
@@ -1765,7 +1805,7 @@ export class P2PStreamEngine {
         if (captureBackend === "override" && this.callbacks.captureInputOverride) {
             inputArgs = this.callbacks.captureInputOverride;
         } else if (captureBackend === "ddagrab") {
-            const baseFilter = `ddagrab=output_idx=${monitorIdx}:framerate=${capturePollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1,select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,${minFrameIntervalSec})`;
+            const baseFilter = `ddagrab=output_idx=${monitorIdx}:framerate=${capturePollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1,${vfrSelectFilter}`;
             useVfrOutput = true;
             if (caps.directD3d11DdagrabEncoders.includes(encoder)) {
                 inputArgs = ["-filter_complex", baseFilter];
@@ -1783,7 +1823,7 @@ export class P2PStreamEngine {
             // Windows Graphics Capture (FFmpeg 8.1+): capture VFR (only encoding changed frames)
             // with fixed-function bilinear scaling instead of 16-tap bicubic shaders on 99%-GPU games.
             const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
-            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${capturePollFps}:width=-2:height=-2:resize_mode=scale_aspect:scale_mode=bilinear,select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,${minFrameIntervalSec})`;
+            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${capturePollFps}:width=-2:height=-2:resize_mode=scale_aspect:scale_mode=bilinear,${vfrSelectFilter}`;
             useVfrOutput = true;
             if (caps.directD3d11Encoders.includes(encoder)) {
                 inputArgs = ["-filter_complex", baseFilter];
@@ -2615,6 +2655,8 @@ export class P2PStreamEngine {
         this.broadcastStreamId = null;
         this.broadcastMeta = null;
         this.broadcastEncoder = null;
+        this.broadcastQuality = null;
+        this.relaunchCaptureForQuality = null;
         this.broadcastCaptureBackend = null;
         this.broadcastZeroCopy = false;
         this.captureFallbackReason = null;

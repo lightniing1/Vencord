@@ -15,6 +15,7 @@ import type {
     LocalPlayerEndpoint,
     PendingWebRtcJoin,
     PollStreamOptions,
+    QualityStepDownResult,
     StartStreamOptions,
     TelemetryEvent,
     WatchStreamOptions,
@@ -320,4 +321,8 @@ export async function negotiateWebRtcWatch(
 export function cancelWebRtcWatch(_: IpcMainInvokeEvent, streamId: string): void {
     if (typeof streamId !== "string") return;
     engine.cancelWebRtcWatch(streamId);
+}
+
+export function stepDownQuality(_: IpcMainInvokeEvent): QualityStepDownResult {
+    return engine.stepDownBroadcastQuality();
 }

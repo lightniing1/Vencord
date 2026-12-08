@@ -22,24 +22,27 @@ import {
     type P2PStageSnapshot,
     type StageTileDescriptor,
 } from "./components/StreamPlayer";
-import type {
-    ActiveStreamInfo,
-    AudioBitrateKbps,
-    CaptureSource,
-    EngineStatus,
-    HardwareCapabilitiesInfo,
-    IceServersResponse,
-    LocalPlayerEndpoint,
-    PendingWebRtcJoin,
-    PollStreamOptions,
-    StartStreamOptions,
-    StreamLatencyMode,
-    StreamMeta,
-    StreamQualityPreset,
-    TelemetryEvent,
-    VideoEncoderKind,
-    WatchStreamOptions,
-    WebRtcWatchOptions,
+import {
+    QUALITY_LABELS,
+    QUALITY_RANK,
+    type ActiveStreamInfo,
+    type AudioBitrateKbps,
+    type CaptureSource,
+    type EngineStatus,
+    type HardwareCapabilitiesInfo,
+    type IceServersResponse,
+    type LocalPlayerEndpoint,
+    type PendingWebRtcJoin,
+    type PollStreamOptions,
+    type QualityStepDownResult,
+    type StartStreamOptions,
+    type StreamLatencyMode,
+    type StreamMeta,
+    type StreamQualityPreset,
+    type TelemetryEvent,
+    type VideoEncoderKind,
+    type WatchStreamOptions,
+    type WebRtcWatchOptions,
 } from "./protocol";
 import { p2pTelemetry } from "./telemetry";
 import { WebRtcStreamHost, WebRtcStreamViewer } from "./webrtcTransport";
@@ -89,6 +92,7 @@ export interface P2PNativeApi {
     releaseWebRtcFrameBridge(): Promise<void>;
     negotiateWebRtcWatch(opts: WebRtcWatchOptions): Promise<{ sdpAnswer: string }>;
     cancelWebRtcWatch(streamId: string): Promise<void>;
+    stepDownQuality(): Promise<QualityStepDownResult>;
 }
 
 export interface P2PSettingsSnapshot {
@@ -193,6 +197,22 @@ const SRT_BLOCKED_TTL_MS = 30 * 60_000;
 const srtBlockedStreamers = new Map<string, number>();
 const watchGenerations = new Map<string, number>();
 const missingPollCounts = new Map<string, number>();
+const lastKnownWatchedQuality = new Map<string, StreamQualityPreset>();
+
+function notifyViewerQualityDowngraded(
+    streamId: string,
+    streamerName: string,
+    toQuality: StreamQualityPreset
+): void {
+    if (lastKnownWatchedQuality.get(streamId) === toQuality) return;
+    lastKnownWatchedQuality.set(streamId, toQuality);
+    showToast({
+        text: `${streamerName}'s stream quality was lowered to ${QUALITY_LABELS[toQuality]} due to network congestion.`,
+        variant: "default",
+        position: "bottom",
+        duration: 5000,
+    });
+}
 
 function bumpWatchGen(streamId: string): number {
     const next = (watchGenerations.get(streamId) ?? 0) + 1;
@@ -242,6 +262,25 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
             submitWebRtcAnswer: opts => nativeApi!.submitWebRtcAnswer(opts),
             acquireBridge: () => nativeApi!.acquireWebRtcFrameBridge(),
             releaseBridge: () => nativeApi?.releaseWebRtcFrameBridge() ?? Promise.resolve(),
+            onRequestQualityStepDown: async () => {
+                if (!nativeApi) return { changed: false, fromQuality: null, toQuality: null };
+                const res = await nativeApi.stepDownQuality();
+                if (res.changed && res.toQuality) {
+                    showToast({
+                        text: `Network congestion detected — stream quality lowered to ${QUALITY_LABELS[res.toQuality]}. Restart stream to restore higher quality.`,
+                        variant: "default",
+                        position: "bottom",
+                        duration: 5500,
+                    });
+                    void nativeApi
+                        .getStatus()
+                        .then(s => {
+                            localStatus = s;
+                        })
+                        .catch(() => {});
+                }
+                return res;
+            },
         });
     }
     return webrtcHost;
@@ -753,6 +792,10 @@ function startWebRtcViewerTile(target: ActiveStreamInfo, channelId: string, view
         channelId,
     };
 
+    if (target.meta.quality) {
+        lastKnownWatchedQuality.set(target.streamId, target.meta.quality);
+    }
+
     const viewer = new WebRtcStreamViewer({
         signalingCtx: ctx,
         viewerId,
@@ -760,11 +803,15 @@ function startWebRtcViewerTile(target: ActiveStreamInfo, channelId: string, view
         getIceServers: opts => nativeApi!.getIceServers(opts),
         negotiateWatch: opts => nativeApi!.negotiateWebRtcWatch(opts),
         cancelWatch: sid => void nativeApi?.cancelWebRtcWatch(sid).catch(() => {}),
+        onQualityDowngraded: toQuality => {
+            notifyViewerQualityDowngraded(target.streamId, target.meta.streamerName, toQuality);
+        },
         onRemoteEnded: () => {
             const cur = webrtcViewers.get(target.streamId);
             if (cur?.viewer !== viewer) return;
             webrtcViewers.delete(target.streamId);
             missingPollCounts.delete(target.streamId);
+            lastKnownWatchedQuality.delete(target.streamId);
             recentlyEndedStreamers.set(target.streamerId, {
                 channelId,
                 endedAt: Date.now(),
@@ -924,6 +971,9 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
                     void nativeApi?.stopWatching(target.streamId).catch(() => {});
                     return;
                 }
+                if (target.meta.quality) {
+                    lastKnownWatchedQuality.set(target.streamId, target.meta.quality);
+                }
                 localStatus = status;
                 syncDiscordStores();
                 p2pTelemetry.emit(
@@ -996,6 +1046,7 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
 export async function stopWatchingRemoteStream(streamId: string) {
     bumpWatchGen(streamId);
     missingPollCounts.delete(streamId);
+    lastKnownWatchedQuality.delete(streamId);
     const rtcEntry = webrtcViewers.get(streamId);
     const endedStreamerId =
         rtcEntry?.streamerId ??
@@ -1075,6 +1126,7 @@ function handleVoiceChannelChange() {
                   recentFallbacks.clear();
                   recentlyEndedStreamers.clear();
                   missingPollCounts.clear();
+                  lastKnownWatchedQuality.clear();
                   teardownWebRtcHost();
                   teardownAllWebRtcViewers();
                   remoteStreams = [];
@@ -1191,11 +1243,29 @@ function handleVoiceChannelChange() {
                         const misses = (missingPollCounts.get(sid) ?? 0) + 1;
                         if (misses >= 2) {
                             missingPollCounts.delete(sid);
+                            lastKnownWatchedQuality.delete(sid);
                             webrtcViewers.delete(sid);
                             entry.viewer.close();
                         } else {
                             missingPollCounts.set(sid, misses);
                         }
+                    }
+                }
+                for (const remote of found) {
+                    if (!remote.meta.quality) continue;
+                    const isWatching =
+                        webrtcViewers.has(remote.streamId) ||
+                        Boolean(localStatus?.watched.some(w => w.streamId === remote.streamId));
+                    if (!isWatching) continue;
+                    const prev = lastKnownWatchedQuality.get(remote.streamId);
+                    if (!prev) {
+                        lastKnownWatchedQuality.set(remote.streamId, remote.meta.quality);
+                    } else if (QUALITY_RANK[remote.meta.quality] < QUALITY_RANK[prev]) {
+                        notifyViewerQualityDowngraded(
+                            remote.streamId,
+                            remote.meta.streamerName,
+                            remote.meta.quality
+                        );
                     }
                 }
                 const nowMs = Date.now();
@@ -1288,6 +1358,7 @@ export function stopNativeBridge() {
     recentFallbacks.clear();
     recentlyEndedStreamers.clear();
     missingPollCounts.clear();
+    lastKnownWatchedQuality.clear();
     teardownWebRtcHost();
     teardownAllWebRtcViewers();
     void p2pTelemetry.flush().finally(() => {

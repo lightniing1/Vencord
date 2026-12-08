@@ -6,6 +6,8 @@
 
 import { Logger } from "@utils/Logger";
 import {
+    decodeQualityCode,
+    encodeQualityCode,
     FRAME_FLAG_AUDIO,
     FRAME_FLAG_KEYFRAME,
     FRAME_HEADER_BYTES,
@@ -15,6 +17,8 @@ import {
     type IceServersResponse,
     type PendingWebRtcJoin,
     type PollStreamOptions,
+    type QualityStepDownResult,
+    type StreamQualityPreset,
     type TransportTier,
     type WebRtcWatchOptions,
 } from "./protocol";
@@ -36,12 +40,28 @@ const DC_AUDIO_HEADER_BYTES = 12;
 const DC_MSG_TYPE_VIDEO = 0;
 const DC_MSG_TYPE_EOS = 1;
 const DC_MSG_TYPE_AUDIO = 2;
+const DC_MSG_TYPE_NOTICE = 3;
+const DC_NOTICE_QUALITY_DOWNGRADED = 1;
 const DC_EOS_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_EOS]);
 const DC_MAX_PAYLOAD_BYTES = 16_000;
 const DC_MAX_FRAGS_PER_FRAME = Math.ceil(MAX_FRAME_BYTES / DC_MAX_PAYLOAD_BYTES);
 const DC_BACKPRESSURE_LIMIT_BYTES = 2_097_152;
 const DC_AUDIO_BACKPRESSURE_LIMIT_BYTES = 65_536;
 const MAX_HOST_WEBRTC_VIEWERS = 8;
+const ADAPT_WINDOW_MS = 25_000;
+const ADAPT_MIN_DROPS_PER_PEER = 4;
+const ADAPT_COOLDOWN_MS = 45_000;
+
+function buildQualityDowngradedPacket(toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset): Uint8Array<ArrayBuffer> {
+    const pkt = new Uint8Array(6);
+    const dv = new DataView(pkt.buffer, pkt.byteOffset, 6);
+    dv.setUint16(0, DC_FRAG_MAGIC, true);
+    dv.setUint8(2, DC_NOTICE_QUALITY_DOWNGRADED);
+    dv.setUint8(3, DC_MSG_TYPE_NOTICE);
+    dv.setUint8(4, encodeQualityCode(toQuality));
+    dv.setUint8(5, encodeQualityCode(fromQuality));
+    return pkt;
+}
 
 export interface WebRtcMetaSnapshot {
     tier: TransportTier;
@@ -228,6 +248,7 @@ export interface WebRtcHostDeps {
     }) => Promise<void>;
     acquireBridge: () => Promise<{ playerUrl: string; playerToken: string }>;
     releaseBridge: () => Promise<void>;
+    onRequestQualityStepDown?: () => Promise<QualityStepDownResult>;
 }
 
 interface HostPeerEntry {
@@ -240,6 +261,7 @@ interface HostPeerEntry {
     connectedAt: number;
     statsLogged: boolean;
     backpressureDrops: number;
+    recentDropTimes: number[];
     peakBufferedBytes: number;
     handshakeTimer: ReturnType<typeof setTimeout> | null;
     disconnectTimer: ReturnType<typeof setTimeout> | null;
@@ -265,6 +287,8 @@ export class WebRtcStreamHost {
     private hostWindowStartMs = 0;
     private hostEarlyHealthTimer: ReturnType<typeof setTimeout> | null = null;
     private hostHealthTimer: ReturnType<typeof setInterval> | null = null;
+    private adaptingQuality = false;
+    private lastQualityAdaptAt = 0;
 
     constructor(deps: WebRtcHostDeps) {
         this.deps = deps;
@@ -313,6 +337,7 @@ export class WebRtcStreamHost {
             connectedAt: startedAt,
             statsLogged: false,
             backpressureDrops: 0,
+            recentDropTimes: [],
             peakBufferedBytes: 0,
             handshakeTimer: null,
             disconnectTimer: null,
@@ -761,6 +786,77 @@ export class WebRtcStreamHost {
         }
     }
 
+    private maybeAdaptQuality(now: number): void {
+        if (
+            this.closed ||
+            this.adaptingQuality ||
+            !this.deps.onRequestQualityStepDown ||
+            now - this.lastQualityAdaptAt < ADAPT_COOLDOWN_MS
+        ) {
+            return;
+        }
+        const cutoff = now - ADAPT_WINDOW_MS;
+        let openPeers = 0;
+        let congestedPeers = 0;
+        let maxBuffered = 0;
+        for (const entry of this.peers.values()) {
+            const dc = entry.dc;
+            if (!dc || dc.readyState !== "open") continue;
+            openPeers++;
+            if (dc.bufferedAmount > maxBuffered) {
+                maxBuffered = dc.bufferedAmount;
+            }
+            while (entry.recentDropTimes.length > 0 && entry.recentDropTimes[0] < cutoff) {
+                entry.recentDropTimes.shift();
+            }
+            if (entry.recentDropTimes.length >= ADAPT_MIN_DROPS_PER_PEER) {
+                congestedPeers++;
+            }
+        }
+        if (openPeers === 0 || congestedPeers * 2 < openPeers) {
+            return;
+        }
+
+        this.adaptingQuality = true;
+        this.lastQualityAdaptAt = now;
+        for (const entry of this.peers.values()) {
+            entry.recentDropTimes.length = 0;
+        }
+
+        void this.deps
+            .onRequestQualityStepDown()
+            .then(res => {
+                if (!this.closed && res.changed && res.toQuality && res.fromQuality) {
+                    const pkt = buildQualityDowngradedPacket(res.toQuality, res.fromQuality);
+                    for (const entry of this.peers.values()) {
+                        const dc = entry.dc;
+                        if (!dc || dc.readyState !== "open") continue;
+                        try {
+                            dc.send(pkt);
+                        } catch {
+                            // ignore transient send errors
+                        }
+                    }
+                    p2pTelemetry.emit(
+                        {
+                            event: "quality_downgraded",
+                            role: "streamer",
+                            quality: res.toQuality,
+                            reason: `${res.fromQuality}_to_${res.toQuality}`,
+                            viewerCount: openPeers,
+                            droppedFrames: this.hostDropsInWindow,
+                            bufferedBytes: maxBuffered,
+                        },
+                        true
+                    );
+                }
+            })
+            .catch(() => {})
+            .finally(() => {
+                this.adaptingQuality = false;
+            });
+    }
+
     private broadcastFrame(payload: Uint8Array, isKey: boolean, timestampUs: number): void {
         this.hostFramesInWindow++;
         this.latestStaticKeyframe = isKey ? { payload: payload.slice(), timestampUs } : null;
@@ -770,6 +866,8 @@ export class WebRtcStreamHost {
 
         // Check whether at least one open DataChannel is ready before building fragment buffers
         let hasReady = false;
+        let recordedDrop = false;
+        const dropNow = performance.now();
         for (const entry of this.peers.values()) {
             const dc = entry.dc;
             if (!dc || dc.readyState !== "open") continue;
@@ -780,12 +878,21 @@ export class WebRtcStreamHost {
                 if (!entry.needsKeyframe) {
                     entry.backpressureDrops++;
                     this.hostDropsInWindow++;
+                    entry.recentDropTimes.push(dropNow);
+                    const cutoff = dropNow - ADAPT_WINDOW_MS;
+                    while (entry.recentDropTimes.length > 0 && entry.recentDropTimes[0] < cutoff) {
+                        entry.recentDropTimes.shift();
+                    }
+                    recordedDrop = true;
                 }
                 entry.needsKeyframe = true;
                 continue;
             }
             if (entry.needsKeyframe && !isKey) continue;
             hasReady = true;
+        }
+        if (recordedDrop) {
+            this.maybeAdaptQuality(dropNow);
         }
         if (!hasReady) return;
 
@@ -873,6 +980,7 @@ export interface WebRtcViewerDeps {
     cancelWatch: (streamId: string) => void;
     onRemoteEnded?: () => void;
     onFatalClose?: (reason: string) => void;
+    onQualityDowngraded?: (toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset) => void;
 }
 
 /**
@@ -1104,6 +1212,16 @@ export class WebRtcStreamViewer implements FrameSource {
             if (hdr.getUint16(0, true) === DC_FRAG_MAGIC && hdr.getUint8(3) === DC_MSG_TYPE_EOS) {
                 this.close();
                 this.deps.onRemoteEnded?.();
+                return;
+            }
+            if (pkt.byteLength >= 6 && hdr.getUint16(0, true) === DC_FRAG_MAGIC && hdr.getUint8(3) === DC_MSG_TYPE_NOTICE) {
+                if (pkt[2] === DC_NOTICE_QUALITY_DOWNGRADED) {
+                    const toQuality = decodeQualityCode(pkt[4]);
+                    const fromQuality = decodeQualityCode(pkt[5]);
+                    if (toQuality && fromQuality) {
+                        this.deps.onQualityDowngraded?.(toQuality, fromQuality);
+                    }
+                }
                 return;
             }
         }
