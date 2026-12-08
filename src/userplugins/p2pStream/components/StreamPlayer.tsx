@@ -278,6 +278,8 @@ function StreamTile({
         let recoveries = 0;
         let totalRecoveries = 0;
         let healthyFramesSinceRecovery = 0;
+        let totalDecodeQueueDrops = 0;
+        let peakDecodeQueueSize = 0;
         let seenKeyframe = false;
         let loggedFirstFrame = false;
         let triggeredFallback = false;
@@ -404,14 +406,18 @@ function StreamTile({
                     event: "stream_health",
                     role: tile.isPreview ? "streamer" : "viewer",
                     tier: liveMeta?.tier ?? tile.tier,
+                    codec: activeDecoderCodec.startsWith("avc1.") ? "h264" : "hevc",
                     resolution: lastDimsStr || undefined,
                     fps: lastFpsVal,
                     rttMs: liveMeta?.rttMs ?? undefined,
                     droppedFrames: tile.webrtcViewer?.droppedFramesCount,
                     decoderRecoveries: totalRecoveries,
+                    decodeQueueDrops: totalDecodeQueueDrops,
+                    decodeQueuePeak: peakDecodeQueueSize,
                 },
                 flushNow
             );
+            peakDecodeQueueSize = 0;
         };
 
         const renderLoop = (rafNow: number) => {
@@ -636,7 +642,12 @@ function StreamTile({
                 seenKeyframe = false;
                 return;
             }
-            if (!isKey && decoder.decodeQueueSize > DECODE_QUEUE_DROP_THRESHOLD) {
+            const qSize = decoder.decodeQueueSize;
+            if (qSize > peakDecodeQueueSize) {
+                peakDecodeQueueSize = qSize;
+            }
+            if (!isKey && qSize > DECODE_QUEUE_DROP_THRESHOLD) {
+                totalDecodeQueueDrops++;
                 seenKeyframe = false;
                 return;
             }

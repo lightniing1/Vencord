@@ -140,6 +140,7 @@ const settings = definePluginSettings({
         type: OptionType.SELECT,
         description: "Default VBR quality preset & max bitrate cap",
         options: [
+            { label: "Low (7 Mbps)", value: "low" },
             { label: "Balanced (12 Mbps)", value: "balanced" },
             { label: "High Fidelity (20 Mbps)", value: "high", default: true },
             { label: "Ultra / Fiber (35 Mbps)", value: "ultra" },

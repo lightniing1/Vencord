@@ -133,6 +133,7 @@ export interface TelemetryEvent {
     candidateRemote?: string;
     protocol?: string;
     encoder?: string;
+    codec?: string;
     sourceKind?: string;
     quality?: string;
     latencyMode?: string;
@@ -143,6 +144,8 @@ export interface TelemetryEvent {
     connectMs?: number;
     droppedFrames?: number;
     decoderRecoveries?: number;
+    decodeQueueDrops?: number;
+    decodeQueuePeak?: number;
     bufferedBytes?: number;
     viewerCount?: number;
     durationSec?: number;

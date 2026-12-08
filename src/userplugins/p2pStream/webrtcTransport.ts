@@ -53,12 +53,13 @@ const DC_CODEC_H264_PACKET = new Uint8Array([0x32, 0x50, DC_NOTICE_CODEC_H264, D
 const DC_REQ_H264_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_REQ_H264]);
 const DC_MAX_PAYLOAD_BYTES = 16_000;
 const DC_MAX_FRAGS_PER_FRAME = Math.ceil(MAX_FRAME_BYTES / DC_MAX_PAYLOAD_BYTES);
-const DC_BACKPRESSURE_LIMIT_BYTES = 2_097_152;
+const DC_BACKPRESSURE_LIMIT_BYTES = 1_048_576;
+const DC_BACKPRESSURE_RESUME_BYTES = 524_288;
 const DC_AUDIO_BACKPRESSURE_LIMIT_BYTES = 65_536;
 const MAX_HOST_WEBRTC_VIEWERS = 8;
-const ADAPT_WINDOW_MS = 25_000;
-const ADAPT_MIN_DROPS_PER_PEER = 4;
-const ADAPT_COOLDOWN_MS = 45_000;
+const ADAPT_WINDOW_MS = 15_000;
+const ADAPT_MIN_DROPS_PER_PEER = 3;
+const ADAPT_COOLDOWN_MS = 20_000;
 
 function buildQualityDowngradedPacket(toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset): Uint8Array<ArrayBuffer> {
     const pkt = new Uint8Array(6);
@@ -961,6 +962,16 @@ export class WebRtcStreamHost {
         let hasReady = false;
         let recordedDrop = false;
         const dropNow = performance.now();
+        const recordBackpressureDrop = (entry: HostPeerEntry) => {
+            entry.backpressureDrops++;
+            this.hostDropsInWindow++;
+            entry.recentDropTimes.push(dropNow);
+            const cutoff = dropNow - ADAPT_WINDOW_MS;
+            while (entry.recentDropTimes.length > 0 && entry.recentDropTimes[0] < cutoff) {
+                entry.recentDropTimes.shift();
+            }
+            recordedDrop = true;
+        };
         for (const entry of this.peers.values()) {
             const dc = entry.dc;
             if (!dc || dc.readyState !== "open") continue;
@@ -968,20 +979,19 @@ export class WebRtcStreamHost {
                 entry.peakBufferedBytes = dc.bufferedAmount;
             }
             if (dc.bufferedAmount > DC_BACKPRESSURE_LIMIT_BYTES) {
-                if (!entry.needsKeyframe) {
-                    entry.backpressureDrops++;
-                    this.hostDropsInWindow++;
-                    entry.recentDropTimes.push(dropNow);
-                    const cutoff = dropNow - ADAPT_WINDOW_MS;
-                    while (entry.recentDropTimes.length > 0 && entry.recentDropTimes[0] < cutoff) {
-                        entry.recentDropTimes.shift();
-                    }
-                    recordedDrop = true;
+                if (!entry.needsKeyframe || isKey) {
+                    recordBackpressureDrop(entry);
                 }
                 entry.needsKeyframe = true;
                 continue;
             }
-            if (entry.needsKeyframe && !isKey) continue;
+            if (entry.needsKeyframe) {
+                if (!isKey) continue;
+                if (dc.bufferedAmount > DC_BACKPRESSURE_RESUME_BYTES) {
+                    recordBackpressureDrop(entry);
+                    continue;
+                }
+            }
             hasReady = true;
         }
         if (recordedDrop) {

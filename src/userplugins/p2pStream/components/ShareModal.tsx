@@ -53,6 +53,7 @@ const FPS_OPTIONS = [
 ];
 
 const QUALITY_OPTIONS: Array<{ label: string; value: StreamQualityPreset }> = [
+    { label: "Low (7 Mbps)", value: "low" },
     { label: "Balanced (12 Mbps)", value: "balanced" },
     { label: "High Fidelity (20 Mbps)", value: "high" },
     { label: "Ultra / Fiber (35 Mbps)", value: "ultra" },
