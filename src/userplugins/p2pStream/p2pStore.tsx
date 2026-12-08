@@ -1481,6 +1481,7 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                         sourceId: source.id,
                         thumbnailDataUrl: source.thumbnailDataUrl,
                         monitorIndex: source.displayIndex,
+                        monitorBounds: source.bounds,
                         windowHwnd: source.windowHwnd,
                         fps,
                         encoder,

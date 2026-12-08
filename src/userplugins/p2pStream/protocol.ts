@@ -19,9 +19,16 @@ export type EngineRole = "idle" | "streaming" | "watching";
 
 export type CaptureSourceKind = "screen" | "window";
 
-export type VideoEncoderKind = "auto" | "hevc_nvenc" | "hevc_amf" | "hevc_qsv" | "libx265";
+export type VideoEncoderKind = "auto" | "hevc_nvenc" | "hevc_amf" | "hevc_qsv" | "hevc_vaapi" | "libx265";
 
 export type ConcreteEncoderKind = Exclude<VideoEncoderKind, "auto">;
+
+export interface CaptureBounds {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
 
 export type StreamQualityPreset = "low" | "balanced" | "high" | "ultra";
 
@@ -139,6 +146,7 @@ export interface WebRtcWatchOptions {
 export interface HardwareCapabilitiesInfo {
     ffmpegReady: boolean;
     audioHelperReady?: boolean;
+    hasPulseAudio?: boolean;
     hasGfxcapture: boolean;
     hasDdagrab?: boolean;
     workingEncoders: ConcreteEncoderKind[];
@@ -155,6 +163,7 @@ export interface CaptureSource {
     windowHwnd?: string;
     width?: number;
     height?: number;
+    bounds?: CaptureBounds;
     primary?: boolean;
     thumbnailDataUrl: string | null;
     appIconDataUrl: string | null;
@@ -262,6 +271,7 @@ export interface StartStreamOptions {
     sourceId?: string;
     thumbnailDataUrl?: string | null;
     monitorIndex?: number;
+    monitorBounds?: CaptureBounds;
     windowHwnd?: string;
     fps: number;
     encoder: VideoEncoderKind;

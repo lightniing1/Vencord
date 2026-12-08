@@ -114,6 +114,15 @@ async function enumerateSources(
             const disp = matched?.d ?? displays[displayIndex];
             const resText = disp ? ` (${disp.size.width}x${disp.size.height})` : "";
             const isPrimary = disp ? disp.id === primaryDisplay.id : displayIndex === 0;
+            const scale = disp && disp.scaleFactor > 0 ? disp.scaleFactor : 1;
+            const bounds = disp
+                ? {
+                      x: Math.round(disp.bounds.x * scale),
+                      y: Math.round(disp.bounds.y * scale),
+                      width: Math.round(disp.size.width * scale),
+                      height: Math.round(disp.size.height * scale),
+                  }
+                : undefined;
 
             results.push({
                 id: src.id,
@@ -122,6 +131,7 @@ async function enumerateSources(
                 displayIndex,
                 width: disp?.size.width,
                 height: disp?.size.height,
+                bounds,
                 primary: isPrimary,
                 thumbnailDataUrl,
                 appIconDataUrl: null,
@@ -216,6 +226,9 @@ export async function startStreaming(
             resolved.sourceName = opts.sourceName || matched.name;
             if (matched.kind === "screen") {
                 resolved.monitorIndex = matched.displayIndex ?? 0;
+                if (!resolved.monitorBounds && matched.bounds) {
+                    resolved.monitorBounds = matched.bounds;
+                }
                 resolved.windowHwnd = undefined;
             } else {
                 resolved.windowHwnd = matched.windowHwnd;

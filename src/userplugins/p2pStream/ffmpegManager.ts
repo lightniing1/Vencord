@@ -43,6 +43,10 @@ export interface FfmpegCapabilities {
     directD3d11Encoders: ConcreteEncoderKind[];
     /** Hardware encoders verified to accept zero-copy `d3d11` frames directly from `ddagrab`. */
     directD3d11DdagrabEncoders: ConcreteEncoderKind[];
+    /** Verified Linux VA-API DRM render node (e.g. `/dev/dri/renderD128`). */
+    vaapiDevice?: string;
+    /** True when Linux FFmpeg supports PulseAudio/PipeWire monitor capture (`-f pulse`). */
+    hasPulse?: boolean;
 }
 
 const probeCache = new Map<string, FfmpegCapabilities>();
@@ -87,9 +91,64 @@ export function validateCustomFfmpegPath(raw: string): string | null {
     return normalized;
 }
 
-async function testEncoderWorks(binaryPath: string, encoder: ConcreteEncoderKind): Promise<boolean> {
-    if (encoder === "libx265") return true;
+function findLinuxVaapiDevice(): string | undefined {
+    if (process.platform !== "linux") return undefined;
+    const preferred = "/dev/dri/renderD128";
     try {
+        fs.accessSync(preferred, fs.constants.R_OK | fs.constants.W_OK);
+        return preferred;
+    } catch {
+        // check any render node
+    }
+    try {
+        const entries = fs.readdirSync("/dev/dri").filter(n => /^renderD\d+$/.test(n)).sort();
+        for (const name of entries) {
+            const devPath = `/dev/dri/${name}`;
+            try {
+                fs.accessSync(devPath, fs.constants.R_OK | fs.constants.W_OK);
+                return devPath;
+            } catch {
+                // continue
+            }
+        }
+    } catch {
+        // no /dev/dri access
+    }
+    return undefined;
+}
+
+async function testEncoderWorks(
+    binaryPath: string,
+    encoder: ConcreteEncoderKind,
+    vaapiDevice?: string
+): Promise<boolean> {
+    if (encoder === "libx265") return true;
+    if (encoder === "hevc_vaapi") {
+        if (process.platform !== "linux" || !vaapiDevice) return false;
+        try {
+            await execFileAsync(
+                binaryPath,
+                [
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-vaapi_device", vaapiDevice,
+                    "-f", "lavfi",
+                    "-i", "color=c=black:s=256x256:r=30:d=0.05",
+                    "-vf", "format=nv12,hwupload",
+                    "-frames:v", "1",
+                    "-c:v", "hevc_vaapi",
+                    "-f", "null",
+                    "-",
+                ],
+                { timeout: 6000, windowsHide: true }
+            );
+            return true;
+        } catch {
+            return false;
+        }
+    }
+    try {
+        const pixFmt = encoder === "hevc_qsv" && process.platform !== "win32" ? "nv12" : "yuv420p";
         await execFileAsync(
             binaryPath,
             [
@@ -98,7 +157,7 @@ async function testEncoderWorks(binaryPath: string, encoder: ConcreteEncoderKind
                 "-f", "lavfi",
                 "-i", "color=c=black:s=256x256:r=30:d=0.05",
                 "-frames:v", "1",
-                "-pix_fmt", "yuv420p",
+                "-pix_fmt", pixFmt,
                 "-c:v", encoder,
                 "-f", "null",
                 "-",
@@ -182,19 +241,26 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
     if (cached) return cached;
 
     try {
-        const [{ stdout: verOut }, { stdout: encOut }, { stdout: fltOut }] = await Promise.all([
+        const [{ stdout: verOut }, { stdout: encOut }, { stdout: fltOut }, devOut] = await Promise.all([
             execFileAsync(binaryPath, ["-version"], { timeout: 5000, windowsHide: true }),
             execFileAsync(binaryPath, ["-hide_banner", "-encoders"], { timeout: 5000, windowsHide: true }),
             execFileAsync(binaryPath, ["-hide_banner", "-filters"], { timeout: 5000, windowsHide: true }),
+            process.platform === "linux"
+                ? execFileAsync(binaryPath, ["-hide_banner", "-devices"], { timeout: 5000, windowsHide: true })
+                      .then(r => r.stdout)
+                      .catch(() => "")
+                : Promise.resolve(""),
         ]);
 
         const hasLibsrt = verOut.includes("--enable-libsrt");
         const hasGfxcapture = /\bgfxcapture\b/.test(fltOut);
         const hasDdagrab = /\bddagrab\b/.test(fltOut);
-        const candidates: ConcreteEncoderKind[] = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265"];
+        const hasPulse = process.platform === "linux" && /\bpulse\b/.test(devOut);
+        const vaapiDevice = findLinuxVaapiDevice();
+        const candidates: ConcreteEncoderKind[] = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_vaapi", "libx265"];
         const availableEncoders = candidates.filter(enc => new RegExp(`\\b${enc}\\b`).test(encOut));
 
-        if (!hasLibsrt) {
+        if (process.platform === "win32" && !hasLibsrt) {
             return {
                 binaryPath,
                 hasLibsrt,
@@ -210,7 +276,7 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
 
         // Probe real GPU availability in parallel so Auto never picks a missing GPU encoder (e.g. NVENC on an AMD PC)
         const probeResults = await Promise.all(
-            availableEncoders.map(async enc => ({ enc, ok: await testEncoderWorks(binaryPath, enc) }))
+            availableEncoders.map(async enc => ({ enc, ok: await testEncoderWorks(binaryPath, enc, vaapiDevice) }))
         );
         const workingEncoders = probeResults.filter(r => r.ok).map(r => r.enc);
 
@@ -243,6 +309,8 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
             workingEncoders,
             directD3d11Encoders,
             directD3d11DdagrabEncoders,
+            vaapiDevice,
+            hasPulse,
         };
         probeCache.set(binaryPath, caps);
         return caps;
@@ -259,6 +327,7 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
  *    don't shadow the plugin's own auto-downloaded FFmpeg 9.1 binary.
  */
 export async function resolveFfmpeg(customPath?: string): Promise<FfmpegCapabilities | null> {
+    const requireLibsrt = process.platform === "win32";
     if (customPath && customPath.trim()) {
         const safePath = validateCustomFfmpegPath(customPath);
         if (!safePath) {
@@ -267,18 +336,18 @@ export async function resolveFfmpeg(customPath?: string): Promise<FfmpegCapabili
             );
         }
         const caps = await probeBinary(safePath);
-        if (caps?.hasLibsrt) return caps;
+        if (caps && (!requireLibsrt || caps.hasLibsrt)) return caps;
     }
 
     const requireGfx = process.platform === "win32";
     const managed = getManagedFfmpegPath();
     if (fs.existsSync(managed)) {
         const caps = await probeBinary(managed);
-        if (caps?.hasLibsrt && (!requireGfx || caps.hasGfxcapture)) return caps;
+        if (caps && (!requireLibsrt || caps.hasLibsrt) && (!requireGfx || caps.hasGfxcapture)) return caps;
     }
 
     const sysCaps = await probeBinary("ffmpeg");
-    if (sysCaps?.hasLibsrt && (!requireGfx || sysCaps.hasGfxcapture)) return sysCaps;
+    if (sysCaps && (!requireLibsrt || sysCaps.hasLibsrt) && (!requireGfx || sysCaps.hasGfxcapture)) return sysCaps;
 
     return null;
 }
@@ -292,7 +361,7 @@ export function selectBestEncoder(
     if (requested !== "auto" && pool.includes(requested)) {
         return requested;
     }
-    const order: ConcreteEncoderKind[] = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265"];
+    const order: ConcreteEncoderKind[] = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_vaapi", "libx265"];
     for (const enc of order) {
         if (pool.includes(enc)) return enc;
     }
@@ -331,7 +400,7 @@ export async function downloadManagedFfmpeg(
 ): Promise<FfmpegCapabilities> {
     if (process.platform !== "win32") {
         throw new Error(
-            "Automatic FFmpeg download is supported on Windows only. Please install ffmpeg with libsrt via your package manager."
+            "Automatic FFmpeg download is supported on Windows only. Please install ffmpeg via your package manager (e.g. `sudo apt install ffmpeg` or `sudo pacman -S ffmpeg`)."
         );
     }
     if (!/^[a-f0-9]{64}$/i.test(FFMPEG_WIN_DOWNLOAD.sha256)) {

@@ -161,6 +161,7 @@ const settings = definePluginSettings({
             { label: "NVIDIA NVENC", value: "hevc_nvenc" },
             { label: "AMD AMF", value: "hevc_amf" },
             { label: "Intel QuickSync", value: "hevc_qsv" },
+            { label: "Linux VA-API (AMD/Intel)", value: "hevc_vaapi" },
             { label: "Software (libx265)", value: "libx265" },
         ],
     },

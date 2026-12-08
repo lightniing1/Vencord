@@ -25,6 +25,7 @@ jobs:
         runs-on: ubuntu-latest
         outputs:
             needs_installer: ${{ steps.check_installer.outputs.needs_installer }}
+            needs_linux_installer: ${{ steps.check_linux_installer.outputs.needs_linux_installer }}
             needs_audio_helper: ${{ steps.check_audio_helper.outputs.needs_audio_helper }}
 
         steps:
@@ -135,6 +136,19 @@ jobs:
                       echo "needs_installer=true" >> "$GITHUB_OUTPUT"
                   else
                       echo "needs_installer=false" >> "$GITHUB_OUTPUT"
+                  fi
+
+            - name: Check whether Linux installer binaries need building
+              id: check_linux_installer
+              env:
+                  GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+              run: |
+                  set -euo pipefail
+                  ASSETS=$(gh release view devbuild --repo "${{ github.repository }}" --json assets -q '.assets[].name' 2>/dev/null || echo "")
+                  if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! echo "$ASSETS" | grep -qx "VencordP2PInstaller-linux" || ! echo "$ASSETS" | grep -qx "VencordP2PInstallerCli-linux"; then
+                      echo "needs_linux_installer=true" >> "$GITHUB_OUTPUT"
+                  else
+                      echo "needs_linux_installer=false" >> "$GITHUB_OUTPUT"
                   fi
 
             - name: Check whether Windows audio helper needs building
@@ -273,3 +287,74 @@ jobs:
                   gh release upload devbuild --clobber --repo lightniing1/Vencord `
                       installer-src/build/VencordP2PInstaller.exe `
                       installer-src/build/VencordP2PInstallerCli.exe
+
+    build-installer-linux:
+        needs: [sync-and-release]
+        if: github.repository == 'lightniing1/Vencord' && needs.sync-and-release.outputs.needs_linux_installer == 'true'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+
+        steps:
+            - name: Clone official Vencord Installer source
+              run: git clone https://github.com/Vencord/Installer.git installer-src
+
+            - name: Point installer release endpoints at lightniing1/Vencord
+              run: |
+                  node -e '
+                    const fs = require("fs");
+                    function patchFile(file, replacements) {
+                      let txt = fs.readFileSync(file, "utf8");
+                      for (const [from, to] of replacements) {
+                        if (!txt.includes(from)) {
+                          throw new Error(`Expected pattern not found in ${file}: ${from}`);
+                        }
+                        txt = txt.split(from).join(to);
+                      }
+                      fs.writeFileSync(file, txt, "utf8");
+                    }
+                    patchFile("installer-src/constants.go", [
+                      ["https://api.github.com/repos/Vendicated/Vencord/releases/latest", "https://api.github.com/repos/lightniing1/Vencord/releases/latest"],
+                      ["https://vencord.dev/releases/vencord", "https://api.github.com/repos/lightniing1/Vencord/releases/latest"],
+                      ["https://api.github.com/repos/Vencord/Installer/releases/latest", "https://api.github.com/repos/lightniing1/Vencord/releases/latest"],
+                      ["https://vencord.dev/releases/installer", "https://api.github.com/repos/lightniing1/Vencord/releases/latest"],
+                    ]);
+                    patchFile("installer-src/gui.go", [
+                      ["https://github.com/Vendicated/Vencord", "https://github.com/lightniing1/Vencord"],
+                    ]);
+                  '
+
+            - name: Setup Go
+              uses: actions/setup-go@v5
+              with:
+                  go-version-file: installer-src/go.mod
+
+            - name: Build Linux CLI installer executable
+              working-directory: installer-src
+              run: make VERSION=Unknown
+
+            - name: Build Linux GUI installer executable (glibc 2.31)
+              working-directory: installer-src
+              run: |
+                  docker run --rm \
+                    -v "$PWD:/src:ro" -v "$PWD/build:/src/build" -w /src \
+                    -v "$(go env GOROOT):/usr/local/go:ro" \
+                    -e VERSION=Unknown \
+                    ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214 \
+                    bash .github/scripts/build-linux-gui.sh
+
+            - name: Rename and verify Linux installer executables
+              working-directory: installer-src
+              run: |
+                  mv build/VencordInstaller-linux build/VencordP2PInstaller-linux
+                  mv build/VencordInstallerCli-linux build/VencordP2PInstallerCli-linux
+                  test -x build/VencordP2PInstaller-linux
+                  test -x build/VencordP2PInstallerCli-linux
+
+            - name: Upload Linux installer binaries to devbuild release
+              env:
+                  GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+              run: |
+                  gh release upload devbuild --clobber --repo lightniing1/Vencord \
+                      installer-src/build/VencordP2PInstaller-linux \
+                      installer-src/build/VencordP2PInstallerCli-linux

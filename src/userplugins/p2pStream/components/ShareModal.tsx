@@ -66,6 +66,7 @@ const ENCODER_LABELS: Record<ConcreteEncoderKind, string> = {
     hevc_nvenc: "NVIDIA NVENC",
     hevc_amf: "AMD AMF",
     hevc_qsv: "Intel QuickSync",
+    hevc_vaapi: "Linux VA-API (AMD/Intel)",
     libx265: "CPU Software (libx265)",
 };
 
@@ -176,7 +177,13 @@ export function ShareModal({
                 ? `Auto (${ENCODER_LABELS[caps.recommendedEncoder]})`
                 : "Auto (Best Hardware HEVC)";
 
-        const concreteKinds: ConcreteEncoderKind[] = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265"];
+        const concreteKinds: ConcreteEncoderKind[] = [
+            "hevc_nvenc",
+            "hevc_amf",
+            "hevc_qsv",
+            ...(working.has("hevc_vaapi") ? (["hevc_vaapi"] as const) : []),
+            "libx265",
+        ];
         return [
             { label: autoLabel, value: "auto" as VideoEncoderKind, disabled: false },
             ...concreteKinds.map(kind => {
@@ -202,7 +209,11 @@ export function ShareModal({
     const capabilitiesTooltip = useMemo(() => {
         if (!caps) return "Probing local GPUs and H.265 decoders...";
         if (!caps.ffmpegReady) {
-            return `FFmpeg 9.1 will auto-download on first stream.\nDecoder: ${decoderStatus}`;
+            const isWin = typeof navigator === "undefined" || /Win/i.test(navigator.userAgent);
+            const missingHint = isWin
+                ? "FFmpeg 9.1 will auto-download on first stream."
+                : "Install ffmpeg via your Linux package manager to stream (watching works without FFmpeg).";
+            return `${missingHint}\nDecoder: ${decoderStatus}`;
         }
         const encList =
             caps.workingEncoders.length > 0
@@ -210,8 +221,16 @@ export function ShareModal({
                       .map(e => `${ENCODER_LABELS[e]}${caps.directD3d11Encoders.includes(e) ? " [Zero-Copy]" : ""}`)
                       .join(", ")
                 : "None detected";
-        const captureLabel = caps.hasGfxcapture ? "Windows Graphics Capture (GPU)" : "GDI / DXGI Fallback";
-        const audioLabel = caps.audioHelperReady ? "WASAPI Process Loopback (Ready)" : "WASAPI Helper (Auto-download on stream)";
+        const captureLabel = caps.hasGfxcapture
+            ? "Windows Graphics Capture (GPU)"
+            : caps.hasDdagrab
+              ? "GDI / DXGI Fallback"
+              : "X11 Screen Capture (x11grab)";
+        const audioLabel = caps.hasPulseAudio
+            ? "PulseAudio / PipeWire Monitor (Ready)"
+            : caps.audioHelperReady
+              ? "WASAPI Process Loopback (Ready)"
+              : "WASAPI Helper (Auto-download on stream)";
         return `Working Encoders: ${encList}\nDecoder: ${decoderStatus}\nCapture: ${captureLabel}\nAudio: ${audioLabel}`;
     }, [caps, decoderStatus]);
 

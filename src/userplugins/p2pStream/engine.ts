@@ -45,6 +45,7 @@ import {
     type AcceptPayload,
     type ActiveStreamInfo,
     type AudioBitrateKbps,
+    type CaptureBounds,
     type CaptureSourceKind,
     type ConcreteEncoderKind,
     type EngineRole,
@@ -92,6 +93,23 @@ const QUALITY_PROFILES: Record<StreamQualityPreset, { cq: number; maxrateKbps: n
 
 const MAX_THUMBNAIL_CHARS = 10_000;
 const JPEG_DATA_URL_RE = /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/;
+
+function sanitizeCaptureBounds(bounds?: CaptureBounds): CaptureBounds | null {
+    if (!bounds || typeof bounds !== "object") return null;
+    const { x, y, width, height } = bounds;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(width) || !Number.isFinite(height)) {
+        return null;
+    }
+    const w = Math.floor(width / 2) * 2;
+    const h = Math.floor(height / 2) * 2;
+    if (w < 64 || h < 64 || w > 16384 || h > 16384) return null;
+    return {
+        x: Math.max(-32768, Math.min(32768, Math.trunc(x))),
+        y: Math.max(-32768, Math.min(32768, Math.trunc(y))),
+        width: w,
+        height: h,
+    };
+}
 
 function sanitizeThumbnail(raw: unknown): string | null {
     if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_THUMBNAIL_CHARS) return null;
@@ -545,6 +563,7 @@ export class P2PStreamEngine {
         return {
             ffmpegReady: true,
             audioHelperReady,
+            hasPulseAudio: Boolean(caps.hasPulse),
             hasGfxcapture: caps.hasGfxcapture,
             hasDdagrab: caps.ddagrabWorking,
             workingEncoders: caps.workingEncoders,
@@ -1126,16 +1145,18 @@ export class P2PStreamEngine {
                     ? opts.audioBitrateKbps
                     : DEFAULT_AUDIO_BITRATE_KBPS;
 
+            const canUseSrt = ipv6 !== null && caps.hasLibsrt;
+            const canUseLinuxPulse = process.platform === "linux" && Boolean(caps.hasPulse);
             const wantAudio =
                 opts.enableAudio === true &&
-                (Boolean(this.callbacks.audioInputOverride) || process.platform === "win32");
+                (Boolean(this.callbacks.audioInputOverride) || process.platform === "win32" || canUseLinuxPulse);
 
             let helperPath: string | null = null;
             if (wantAudio && !this.callbacks.audioInputOverride && process.platform === "win32") {
                 helperPath = await ensureAudioHelper();
                 if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
             }
-            const audioEnabled = Boolean(wantAudio && (this.callbacks.audioInputOverride || helperPath));
+            const audioEnabled = Boolean(wantAudio && (this.callbacks.audioInputOverride || helperPath || canUseLinuxPulse));
 
             const keys = deriveRoomKeys(opts.groupKey, opts.channelId);
             const streamId = randomToken(16);
@@ -1188,7 +1209,8 @@ export class P2PStreamEngine {
                     qualityOverride ?? currentQuality,
                     latencyMode,
                     caps,
-                    backend
+                    backend,
+                    opts.monitorBounds
                 );
                 const spawned = this.spawnFfmpeg(
                     caps.binaryPath,
@@ -1315,8 +1337,10 @@ export class P2PStreamEngine {
             if (audioEnabled && injector) {
                 const audioInputArgs = this.callbacks.audioInputOverride
                     ? this.callbacks.audioInputOverride
-                    : ["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"];
-                const usePipeInput = !this.callbacks.audioInputOverride && Boolean(helperPath);
+                    : canUseLinuxPulse
+                      ? ["-f", "pulse", "-i", "default.monitor"]
+                      : ["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"];
+                const usePipeInput = !this.callbacks.audioInputOverride && !canUseLinuxPulse && Boolean(helperPath);
 
                 const audioEncArgs = [
                     "-hide_banner",
@@ -1461,7 +1485,7 @@ export class P2PStreamEngine {
                 height: 0,
                 fps,
                 quality: currentQuality,
-                hasIpv6: ipv6 !== null,
+                hasIpv6: canUseSrt,
                 hasAudio: audioEnabled,
                 audioCodec: audioEnabled ? "opus" : undefined,
                 audioSampleRate: audioEnabled ? DEFAULT_OPUS_SAMPLE_RATE : undefined,
@@ -1776,7 +1800,8 @@ export class P2PStreamEngine {
         quality: StreamQualityPreset,
         latencyMode: StreamLatencyMode,
         caps: FfmpegCapabilities,
-        captureBackend: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override"
+        captureBackend: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override",
+        monitorBounds?: CaptureBounds
     ): { args: string[]; zeroCopy: boolean } {
         const isFidelity = latencyMode === "max_fidelity";
         const profile = QUALITY_PROFILES[quality] ?? QUALITY_PROFILES.high;
@@ -1841,7 +1866,7 @@ export class P2PStreamEngine {
                     `${baseFilter},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bilinear,format=yuv420p`,
                 ];
             }
-        } else if (captureBackend === "gdigrab" || process.platform === "win32") {
+        } else if (captureBackend === "gdigrab") {
             if (sourceKind === "window" && windowHwnd) {
                 inputArgs = [
                     "-f", "gdigrab",
@@ -1857,7 +1882,36 @@ export class P2PStreamEngine {
                 ];
             }
         } else {
-            inputArgs = ["-f", "x11grab", "-framerate", String(fps), "-i", process.env.DISPLAY || ":0.0"];
+            const display = /^:[0-9]+(?:\.[0-9]+)?$/.test(process.env.DISPLAY ?? "") ? process.env.DISPLAY! : ":0.0";
+            const safeBounds = sanitizeCaptureBounds(monitorBounds);
+            const x11Args: string[] = [];
+            if (encoder === "hevc_vaapi" && caps.vaapiDevice) {
+                x11Args.push("-vaapi_device", caps.vaapiDevice);
+            }
+            x11Args.push("-f", "x11grab", "-framerate", String(fps), "-draw_mouse", "1");
+            if (safeBounds) {
+                x11Args.push(
+                    "-video_size",
+                    `${safeBounds.width}x${safeBounds.height}`,
+                    "-i",
+                    `${display}+${safeBounds.x},${safeBounds.y}`
+                );
+            } else {
+                x11Args.push("-i", display);
+            }
+            if (encoder === "hevc_vaapi") {
+                x11Args.push(
+                    "-vf",
+                    "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear,format=nv12,hwupload"
+                );
+            } else {
+                x11Args.push(
+                    "-vf",
+                    "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear,format=yuv420p"
+                );
+            }
+            inputArgs = x11Args;
+            needYuv420pFlag = false;
         }
 
         const encoderArgs: string[] = [];
@@ -1945,6 +1999,15 @@ export class P2PStreamEngine {
             } else {
                 encoderArgs.push("-low_delay_brc", "1");
             }
+        } else if (encoder === "hevc_vaapi") {
+            const vaapiTargetKbps = Math.round(maxrateKbps * 0.75);
+            encoderArgs.push(
+                "-rc_mode", "VBR",
+                "-b:v", `${vaapiTargetKbps}k`,
+                "-maxrate", `${maxrateKbps}k`,
+                "-bufsize", `${bufsizeKbps}k`,
+                "-async_depth", isFidelity ? "4" : "2"
+            );
         } else {
             // Software libx265 (universal CPU fallback with Variance AQ + VBV cap)
             encoderArgs.push(
@@ -2095,7 +2158,7 @@ export class P2PStreamEngine {
         }
 
         // Tier 1: Direct IPv6 SRT Rendezvous
-        if (!this.ipv6 || !isGlobalUnicastIpv6(join.ipv6, allowLoopback)) {
+        if (!this.ipv6 || !this.ffmpegCaps?.hasLibsrt || !isGlobalUnicastIpv6(join.ipv6, allowLoopback)) {
             return;
         }
         if (this.seenJoinNonces.has(join.joinNonce)) return;
@@ -2243,6 +2306,9 @@ export class P2PStreamEngine {
 
         try {
             const caps = await this.ensureFfmpeg(opts.ffmpegPath);
+            if (!caps.hasLibsrt) {
+                throw new Error("Local FFmpeg lacks libsrt support; using WebRTC.");
+            }
             if (abort.signal.aborted) throw new Error("Watch request cancelled.");
 
             let ipv6: string;
