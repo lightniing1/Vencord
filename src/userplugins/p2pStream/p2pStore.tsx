@@ -42,6 +42,7 @@ import {
     type StreamMeta,
     type StreamQualityPreset,
     type TelemetryEvent,
+    type VideoCodecKind,
     type VideoEncoderKind,
     type WatchStreamOptions,
     type WebRtcWatchOptions,
@@ -201,6 +202,7 @@ const srtBlockedStreamers = new Map<string, number>();
 const watchGenerations = new Map<string, number>();
 const missingPollCounts = new Map<string, number>();
 const lastKnownWatchedQuality = new Map<string, StreamQualityPreset>();
+const lastKnownWatchedCodec = new Map<string, string>();
 const notifiedCodecFallback = new Set<string>();
 let cachedHevcDecodeSupport: boolean | null = null;
 
@@ -247,6 +249,17 @@ function notifyViewerQualityDowngraded(
     });
 }
 
+function notifyHostCodecSwitchedToH264(): void {
+    if (lastNotifiedHostCodec === "h264") return;
+    lastNotifiedHostCodec = "h264";
+    showToast({
+        text: "Switched stream to H.264 because a viewer doesn't support H.265.",
+        variant: "default",
+        position: "bottom",
+        duration: 5500,
+    });
+}
+
 function bumpWatchGen(streamId: string): number {
     const next = (watchGenerations.get(streamId) ?? 0) + 1;
     watchGenerations.set(streamId, next);
@@ -267,6 +280,7 @@ let lastLoggedEngineError: string | null = null;
 let lastLoggedCaptureFallback: string | null = null;
 let lastLoggedAudioError: string | null = null;
 let lastLoggedPollError: string | null = null;
+let lastNotifiedHostCodec: VideoCodecKind = "hevc";
 let lastSyncFingerprint = "";
 let lastStageFingerprint = "";
 
@@ -317,13 +331,10 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
             onRequestSwitchToH264: async () => {
                 if (!nativeApi) return { changed: false, codec: "hevc", codecString: DEFAULT_HEVC_CODEC };
                 const res = await nativeApi.switchToH264();
-                if (res.changed) {
-                    showToast({
-                        text: "Switched stream to H.264 for viewer compatibility.",
-                        variant: "default",
-                        position: "bottom",
-                        duration: 5000,
-                    });
+                if (res.codec === "h264") {
+                    notifyHostCodecSwitchedToH264();
+                }
+                if (res.changed || (res.codec === "h264" && localStatus?.videoCodec !== "h264")) {
                     void nativeApi
                         .getStatus()
                         .then(s => {
@@ -436,7 +447,7 @@ function computeStageFingerprint(channelId: string | null): string {
     if (snap.tiles.length === 0 && snap.unwatchedRemotes.length === 0) return "";
     return JSON.stringify({
         c: channelId,
-        t: snap.tiles.map(t => [t.id, t.playerUrl ?? "rtc", t.meta.sourceName]),
+        t: snap.tiles.map(t => [t.id, t.playerUrl ?? "rtc", t.meta.sourceName, t.meta.codec]),
         u: snap.unwatchedRemotes.map(r => [r.streamId, r.meta.sourceName]),
     });
 }
@@ -856,6 +867,12 @@ function startWebRtcViewerTile(
     if (target.meta.quality) {
         lastKnownWatchedQuality.set(target.streamId, target.meta.quality);
     }
+    if (target.meta.codec) {
+        lastKnownWatchedCodec.set(target.streamId, target.meta.codec);
+        if (target.meta.codec.startsWith("avc1.")) {
+            notifiedCodecFallback.add(target.streamId);
+        }
+    }
 
     const viewer = new WebRtcStreamViewer({
         signalingCtx: ctx,
@@ -890,6 +907,7 @@ function startWebRtcViewerTile(
             webrtcViewers.delete(target.streamId);
             missingPollCounts.delete(target.streamId);
             lastKnownWatchedQuality.delete(target.streamId);
+            lastKnownWatchedCodec.delete(target.streamId);
             notifiedCodecFallback.delete(target.streamId);
             recentlyEndedStreamers.set(target.streamerId, {
                 channelId,
@@ -1064,6 +1082,12 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
                 if (target.meta.quality) {
                     lastKnownWatchedQuality.set(target.streamId, target.meta.quality);
                 }
+                if (target.meta.codec) {
+                    lastKnownWatchedCodec.set(target.streamId, target.meta.codec);
+                    if (target.meta.codec.startsWith("avc1.")) {
+                        notifiedCodecFallback.add(target.streamId);
+                    }
+                }
                 localStatus = status;
                 syncDiscordStores();
                 p2pTelemetry.emit(
@@ -1137,6 +1161,7 @@ export async function stopWatchingRemoteStream(streamId: string) {
     bumpWatchGen(streamId);
     missingPollCounts.delete(streamId);
     lastKnownWatchedQuality.delete(streamId);
+    lastKnownWatchedCodec.delete(streamId);
     notifiedCodecFallback.delete(streamId);
     const rtcEntry = webrtcViewers.get(streamId);
     const endedStreamerId =
@@ -1218,7 +1243,9 @@ function handleVoiceChannelChange() {
                   recentlyEndedStreamers.clear();
                   missingPollCounts.clear();
                   lastKnownWatchedQuality.clear();
+                  lastKnownWatchedCodec.clear();
                   notifiedCodecFallback.clear();
+                  lastNotifiedHostCodec = "hevc";
                   teardownWebRtcHost();
                   teardownAllWebRtcViewers();
                   remoteStreams = [];
@@ -1272,6 +1299,9 @@ function handleVoiceChannelChange() {
 
             // Drain any pending Tier 2/3 WebRTC viewer SDP offers queued for our active broadcast
             if (s.streaming) {
+                if (s.videoCodec === "h264") {
+                    notifyHostCodecSwitchedToH264();
+                }
                 if (s.captureFallbackReason && s.captureFallbackReason !== lastLoggedCaptureFallback) {
                     lastLoggedCaptureFallback = s.captureFallbackReason;
                     p2pTelemetry.emit(
@@ -1312,6 +1342,7 @@ function handleVoiceChannelChange() {
                     }
                 }
             } else {
+                lastNotifiedHostCodec = "hevc";
                 lastLoggedCaptureFallback = null;
                 lastLoggedAudioError = null;
                 stopWebRtcJoinDrain();
@@ -1336,6 +1367,7 @@ function handleVoiceChannelChange() {
                         if (misses >= 2) {
                             missingPollCounts.delete(sid);
                             lastKnownWatchedQuality.delete(sid);
+                            lastKnownWatchedCodec.delete(sid);
                             notifiedCodecFallback.delete(sid);
                             webrtcViewers.delete(sid);
                             entry.viewer.close();
@@ -1345,20 +1377,38 @@ function handleVoiceChannelChange() {
                     }
                 }
                 for (const remote of found) {
-                    if (!remote.meta.quality) continue;
                     const isWatching =
                         webrtcViewers.has(remote.streamId) ||
                         Boolean(localStatus?.watched.some(w => w.streamId === remote.streamId));
                     if (!isWatching) continue;
-                    const prev = lastKnownWatchedQuality.get(remote.streamId);
-                    if (!prev) {
-                        lastKnownWatchedQuality.set(remote.streamId, remote.meta.quality);
-                    } else if (QUALITY_RANK[remote.meta.quality] < QUALITY_RANK[prev]) {
-                        notifyViewerQualityDowngraded(
-                            remote.streamId,
-                            remote.meta.streamerName,
-                            remote.meta.quality
-                        );
+                    if (remote.meta.quality) {
+                        const prev = lastKnownWatchedQuality.get(remote.streamId);
+                        if (!prev) {
+                            lastKnownWatchedQuality.set(remote.streamId, remote.meta.quality);
+                        } else if (QUALITY_RANK[remote.meta.quality] < QUALITY_RANK[prev]) {
+                            notifyViewerQualityDowngraded(
+                                remote.streamId,
+                                remote.meta.streamerName,
+                                remote.meta.quality
+                            );
+                        }
+                    }
+                    if (remote.meta.codec) {
+                        const prevCodec = lastKnownWatchedCodec.get(remote.streamId);
+                        if (!prevCodec) {
+                            lastKnownWatchedCodec.set(remote.streamId, remote.meta.codec);
+                        } else if (prevCodec.startsWith("hev1.") && remote.meta.codec.startsWith("avc1.")) {
+                            lastKnownWatchedCodec.set(remote.streamId, remote.meta.codec);
+                            if (!notifiedCodecFallback.has(remote.streamId)) {
+                                notifiedCodecFallback.add(remote.streamId);
+                                showToast({
+                                    text: `${remote.meta.streamerName}'s stream switched to H.264 for compatibility.`,
+                                    variant: "default",
+                                    position: "bottom",
+                                    duration: 5000,
+                                });
+                            }
+                        }
                     }
                 }
                 const nowMs = Date.now();
@@ -1452,7 +1502,9 @@ export function stopNativeBridge() {
     recentlyEndedStreamers.clear();
     missingPollCounts.clear();
     lastKnownWatchedQuality.clear();
+    lastKnownWatchedCodec.clear();
     notifiedCodecFallback.clear();
+    lastNotifiedHostCodec = "hevc";
     teardownWebRtcHost();
     teardownAllWebRtcViewers();
     void p2pTelemetry.flush().finally(() => {
@@ -1560,6 +1612,7 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                         });
                     }
                     broadcastActionGen++;
+                    lastNotifiedHostCodec = "hevc";
                     if (localStatus?.streaming) {
                         teardownWebRtcHost("source_switched");
                     }
@@ -1613,6 +1666,7 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                         return;
                     }
                     localStatus = postStartStatus;
+                    lastNotifiedHostCodec = postStartStatus.videoCodec ?? "hevc";
                     lastLoggedEngineError = null;
                     syncDiscordStores();
 
@@ -1739,6 +1793,7 @@ export function onNativeStopStream(streamKey: string): boolean {
 
     if (isOwnStream && nativeApi) {
         broadcastActionGen++;
+        lastNotifiedHostCodec = "hevc";
         localSourceIcon = undefined;
         teardownWebRtcHost();
         p2pTelemetry.emit({ event: "stream_stopped", role: "streamer", ok: true }, true);

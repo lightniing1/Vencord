@@ -18,8 +18,10 @@ import {
 } from "../audioPlayer";
 import { FramePacer } from "../framePacer";
 import {
+    DEFAULT_H264_CODEC,
     DEFAULT_HEVC_CODEC,
     FRAME_FLAG_AUDIO,
+    FRAME_FLAG_H264,
     FRAME_FLAG_KEYFRAME,
     FRAME_HEADER_BYTES,
     isValidVideoCodec,
@@ -229,6 +231,7 @@ function StreamTile({
             : isValidVideoCodec(tile.meta.codec)
               ? tile.meta.codec
               : DEFAULT_HEVC_CODEC;
+    const codecEffectKey = tile.webrtcViewer ? effectiveCodec : "http-auto";
 
     useEffect(() => {
         const preError =
@@ -257,7 +260,7 @@ function StreamTile({
             return;
         }
 
-        const codec = effectiveCodec;
+        let activeDecoderCodec = effectiveCodec;
         const abort = new AbortController();
         let closed = false;
         let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -448,7 +451,8 @@ function StreamTile({
                         }
                         lastFpsTick = rafNow;
                         setConnected(true);
-                        logger.info(`First H.265 frame rendered (${frame.displayWidth}x${frame.displayHeight})`);
+                        const codecLabel = activeDecoderCodec.startsWith("avc1.") ? "H.264" : "H.265";
+                        logger.info(`First ${codecLabel} frame rendered (${frame.displayWidth}x${frame.displayHeight})`);
                     }
 
                     const nowMs = Date.now();
@@ -499,7 +503,7 @@ function StreamTile({
         };
 
         const handleHevcFailure = (reason: string): boolean => {
-            if (closed || !codec.startsWith("hev1.") || loggedFirstFrame) return false;
+            if (closed || !activeDecoderCodec.startsWith("hev1.") || loggedFirstFrame) return false;
             tile.onHevcDecodeFailed?.();
             if (tile.isPreview) {
                 failFatal("Local H.265 preview is unsupported by this Discord build — your stream is still live for viewers.");
@@ -597,8 +601,8 @@ function StreamTile({
                     },
                 });
                 dec.configure({
-                    codec,
-                    hardwareAcceleration: codec.startsWith("avc1.") ? "no-preference" : "prefer-hardware",
+                    codec: activeDecoderCodec,
+                    hardwareAcceleration: activeDecoderCodec.startsWith("avc1.") ? "no-preference" : "prefer-hardware",
                     optimizeForLatency: true,
                 });
                 return dec;
@@ -735,6 +739,27 @@ function StreamTile({
                                 pending.consume(FRAME_HEADER_BYTES + payloadLen);
                                 continue;
                             }
+                            const pktCodec = (flags & FRAME_FLAG_H264) !== 0 ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC;
+                            if (pktCodec !== activeDecoderCodec) {
+                                if (pktCodec === DEFAULT_H264_CODEC) {
+                                    logger.info("Detected live H.264 switch on HTTP stream bridge; reconfiguring VideoDecoder.");
+                                    activeDecoderCodec = DEFAULT_H264_CODEC;
+                                    pacer.clear();
+                                    seenKeyframe = false;
+                                    recoveries = 0;
+                                    healthyFramesSinceRecovery = 0;
+                                    try {
+                                        if (decoder && decoder.state !== "closed") decoder.close();
+                                    } catch {
+                                        // ignore
+                                    }
+                                    decoder = createDecoder();
+                                } else {
+                                    // One-way HEVC -> H.264 transition: drop trailing pre-switch HEVC frames
+                                    pending.consume(FRAME_HEADER_BYTES + payloadLen);
+                                    continue;
+                                }
+                            }
                             const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
                             feedEncodedFrame(payload, isKey, timestampUs);
                             pending.consume(FRAME_HEADER_BYTES + payloadLen);
@@ -774,7 +799,7 @@ function StreamTile({
             thumbCanvas.width = 0;
             thumbCanvas.height = 0;
         };
-    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, effectiveCodec, tile.meta.fps, tile.isPreview, tile.meta.streamerId]);
+    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, codecEffectKey, tile.meta.fps, tile.isPreview, tile.meta.streamerId]);
 
     const toggleFullscreen = (e: React.MouseEvent) => {
         e.stopPropagation();

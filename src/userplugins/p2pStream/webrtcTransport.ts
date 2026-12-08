@@ -10,6 +10,7 @@ import {
     DEFAULT_H264_CODEC,
     encodeQualityCode,
     FRAME_FLAG_AUDIO,
+    FRAME_FLAG_H264,
     FRAME_FLAG_KEYFRAME,
     FRAME_HEADER_BYTES,
     MAX_AUDIO_PACKET_BYTES,
@@ -778,6 +779,25 @@ export class WebRtcStreamHost {
                         this.broadcastAudio(payload, timestampUs);
                     } else {
                         const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
+                        const pktCodec: VideoCodecKind = (flags & FRAME_FLAG_H264) !== 0 ? "h264" : "hevc";
+                        if (pktCodec === "h264" && this.activeCodec !== "h264") {
+                            this.activeCodec = "h264";
+                            this.latestStaticKeyframe = null;
+                            for (const entry of this.peers.values()) {
+                                entry.needsKeyframe = true;
+                                const dc = entry.dc;
+                                if (!dc || dc.readyState !== "open") continue;
+                                try {
+                                    dc.send(DC_CODEC_H264_PACKET);
+                                } catch {
+                                    // ignore transient send errors
+                                }
+                            }
+                        }
+                        if (this.activeCodec === "h264" && pktCodec !== "h264") {
+                            pending.consume(FRAME_HEADER_BYTES + payloadLen);
+                            continue;
+                        }
                         this.broadcastFrame(payload, isKey, timestampUs);
                     }
                     pending.consume(FRAME_HEADER_BYTES + payloadLen);

@@ -2,6 +2,7 @@ import { Transform, type TransformCallback } from "node:stream";
 import { isH264Keyframe, isHevcKeyframe } from "./hevcFramer";
 import {
     FRAME_FLAG_AUDIO,
+    FRAME_FLAG_H264,
     FRAME_FLAG_KEYFRAME,
     FRAME_HEADER_BYTES,
     MAX_AUDIO_PACKET_BYTES,
@@ -9,13 +10,13 @@ import {
 } from "./protocol";
 
 /**
- * Demuxes a live MPEG-TS stream (carrying HEVC video + optional DVB-encapsulated Opus audio)
+ * Demuxes a live MPEG-TS stream (carrying HEVC/H.264 video + optional DVB-encapsulated Opus audio)
  * directly into atomic 13-byte framed Access Units in `objectMode`:
  *
- *   [0]      uint8    flags (bit 0 = video keyframe, bit 1 = audio packet)
+ *   [0]      uint8    flags (bit 0 = video keyframe, bit 1 = audio packet, bit 2 = H.264 video)
  *   [1..8]   BigUInt64LE timestamp in microseconds (shared A/V PTS baseline, monotonic >= 0)
  *   [9..12]  uint32LE payload byte length
- *   [13..]   Annex-B HEVC Access Unit OR raw Opus frame
+ *   [13..]   Annex-B HEVC/H.264 Access Unit OR raw Opus frame
  */
 export interface FramedMediaPacket {
     data: Buffer;
@@ -190,7 +191,8 @@ export class MpegTsMediaDemuxer extends Transform {
 
         const tsUs = this.ptsToRelativeUs(parsePesPts90k(pes));
         const isKey = this.videoCodec === "h264" ? isH264Keyframe(body) : isHevcKeyframe(body);
-        this.pushPacket(isKey ? FRAME_FLAG_KEYFRAME : 0, tsUs, body, isKey, false);
+        const flags = (isKey ? FRAME_FLAG_KEYFRAME : 0) | (this.videoCodec === "h264" ? FRAME_FLAG_H264 : 0);
+        this.pushPacket(flags, tsUs, body, isKey, false);
     }
 
     private flushAudioPes(): void {

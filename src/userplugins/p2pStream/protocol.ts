@@ -6,6 +6,7 @@
 export const FRAME_HEADER_BYTES = 13;
 export const FRAME_FLAG_KEYFRAME = 0x01;
 export const FRAME_FLAG_AUDIO = 0x02;
+export const FRAME_FLAG_H264 = 0x04;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 export const MAX_AUDIO_PACKET_BYTES = 4096;
 export const DEFAULT_HEVC_CODEC = "hev1.1.6.L153.90"; // Main Profile, Level 5.1 (up to 4K60)
