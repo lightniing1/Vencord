@@ -7,12 +7,14 @@
 import { Logger } from "@utils/Logger";
 import {
     decodeQualityCode,
+    DEFAULT_H264_CODEC,
     encodeQualityCode,
     FRAME_FLAG_AUDIO,
     FRAME_FLAG_KEYFRAME,
     FRAME_HEADER_BYTES,
     MAX_AUDIO_PACKET_BYTES,
     MAX_FRAME_BYTES,
+    type CodecSwitchResult,
     type IceServerConfig,
     type IceServersResponse,
     type PendingWebRtcJoin,
@@ -20,6 +22,7 @@ import {
     type QualityStepDownResult,
     type StreamQualityPreset,
     type TransportTier,
+    type VideoCodecKind,
     type WebRtcWatchOptions,
 } from "./protocol";
 import { p2pTelemetry } from "./telemetry";
@@ -41,8 +44,12 @@ const DC_MSG_TYPE_VIDEO = 0;
 const DC_MSG_TYPE_EOS = 1;
 const DC_MSG_TYPE_AUDIO = 2;
 const DC_MSG_TYPE_NOTICE = 3;
+const DC_MSG_TYPE_REQ_H264 = 4;
 const DC_NOTICE_QUALITY_DOWNGRADED = 1;
+const DC_NOTICE_CODEC_H264 = 2;
 const DC_EOS_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_EOS]);
+const DC_CODEC_H264_PACKET = new Uint8Array([0x32, 0x50, DC_NOTICE_CODEC_H264, DC_MSG_TYPE_NOTICE, 0, 0]);
+const DC_REQ_H264_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_REQ_H264]);
 const DC_MAX_PAYLOAD_BYTES = 16_000;
 const DC_MAX_FRAGS_PER_FRAME = Math.ceil(MAX_FRAME_BYTES / DC_MAX_PAYLOAD_BYTES);
 const DC_BACKPRESSURE_LIMIT_BYTES = 2_097_152;
@@ -68,6 +75,7 @@ export interface WebRtcMetaSnapshot {
     rttMs: number | null;
     state: string;
     error?: string | null;
+    activeCodec?: string;
 }
 
 export interface FrameSource {
@@ -249,6 +257,7 @@ export interface WebRtcHostDeps {
     acquireBridge: () => Promise<{ playerUrl: string; playerToken: string }>;
     releaseBridge: () => Promise<void>;
     onRequestQualityStepDown?: () => Promise<QualityStepDownResult>;
+    onRequestSwitchToH264?: (reason: string) => Promise<CodecSwitchResult>;
 }
 
 interface HostPeerEntry {
@@ -289,9 +298,48 @@ export class WebRtcStreamHost {
     private hostHealthTimer: ReturnType<typeof setInterval> | null = null;
     private adaptingQuality = false;
     private lastQualityAdaptAt = 0;
+    private activeCodec: VideoCodecKind = "hevc";
+    private switchingToH264 = false;
 
     constructor(deps: WebRtcHostDeps) {
         this.deps = deps;
+    }
+
+    private requestSwitchToH264(reason: string): void {
+        if (this.closed || this.activeCodec === "h264" || this.switchingToH264 || !this.deps.onRequestSwitchToH264) {
+            return;
+        }
+        this.switchingToH264 = true;
+        void this.deps
+            .onRequestSwitchToH264(reason)
+            .then(res => {
+                if (this.closed || res.codec !== "h264") return;
+                this.activeCodec = "h264";
+                this.latestStaticKeyframe = null;
+                for (const entry of this.peers.values()) {
+                    entry.needsKeyframe = true;
+                    const dc = entry.dc;
+                    if (!dc || dc.readyState !== "open") continue;
+                    try {
+                        dc.send(DC_CODEC_H264_PACKET);
+                    } catch {
+                        // ignore transient send errors
+                    }
+                }
+                p2pTelemetry.emit(
+                    {
+                        event: "codec_switched",
+                        role: "streamer",
+                        reason: `hevc_to_h264_${reason}`,
+                        viewerCount: this.peers.size,
+                    },
+                    true
+                );
+            })
+            .catch(() => {})
+            .finally(() => {
+                this.switchingToH264 = false;
+            });
     }
 
     private queueBridgeOp(fn: () => Promise<void>): Promise<void> {
@@ -317,6 +365,9 @@ export class WebRtcStreamHost {
 
         // Replace any stale peer for this viewerId before ICE fetch and again right before registering
         this.removePeer(join.viewerId, "rejoined");
+        if (join.supportsHevc === false) {
+            this.requestSwitchToH264("viewer_capability");
+        }
 
         const startedAt = performance.now();
         const ice = await this.deps.getIceServers(ctx);
@@ -404,6 +455,13 @@ export class WebRtcStreamHost {
                     clearTimeout(entry.handshakeTimer);
                     entry.handshakeTimer = null;
                 }
+                if (this.activeCodec === "h264") {
+                    try {
+                        dc.send(DC_CODEC_H264_PACKET);
+                    } catch {
+                        // ignore
+                    }
+                }
                 if (this.latestStaticKeyframe && entry.needsKeyframe) {
                     const frags = this.buildFrameFragments(
                         this.latestStaticKeyframe.payload,
@@ -436,6 +494,21 @@ export class WebRtcStreamHost {
             if (dc.readyState === "open") {
                 handleOpen();
             }
+            dc.onmessage = ev => {
+                if (this.closed || this.peers.get(join.viewerId) !== entry) return;
+                const pkt =
+                    ev.data instanceof ArrayBuffer
+                        ? new Uint8Array(ev.data)
+                        : ArrayBuffer.isView(ev.data)
+                          ? new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
+                          : null;
+                if (pkt && pkt.byteLength >= 4) {
+                    const hdr = new DataView(pkt.buffer, pkt.byteOffset, 4);
+                    if (hdr.getUint16(0, true) === DC_FRAG_MAGIC && hdr.getUint8(3) === DC_MSG_TYPE_REQ_H264) {
+                        this.requestSwitchToH264("viewer_decode_failed");
+                    }
+                }
+            };
             dc.onclose = () => {
                 if (this.peers.get(join.viewerId) === entry) {
                     this.removePeer(join.viewerId, "dc_closed");
@@ -981,6 +1054,8 @@ export interface WebRtcViewerDeps {
     onRemoteEnded?: () => void;
     onFatalClose?: (reason: string) => void;
     onQualityDowngraded?: (toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset) => void;
+    supportsHevc?: boolean;
+    onCodecSwitched?: (codecString: string) => void;
 }
 
 /**
@@ -1028,6 +1103,21 @@ export class WebRtcStreamViewer implements FrameSource {
 
     get droppedFramesCount(): number {
         return this.totalDroppedFrames;
+    }
+
+    /** Requests the streamer to switch to H.264 if this viewer cannot decode HEVC. */
+    requestH264Fallback(): boolean {
+        if (this.closed || !this.dc || this.dc.readyState !== "open") {
+            return false;
+        }
+        try {
+            this.dc.send(DC_REQ_H264_PACKET);
+            this.resetAssembly();
+            this.needKeyframe = true;
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     subscribeFrames(onFrame: (payload: Uint8Array, isKeyframe: boolean, timestampUs: number) => void): () => void {
@@ -1170,6 +1260,7 @@ export class WebRtcStreamViewer implements FrameSource {
                 viewerId: this.deps.viewerId,
                 streamId: this.deps.streamId,
                 sdpOffer,
+                supportsHevc: this.deps.supportsHevc,
             });
             if (this.closed) return;
 
@@ -1221,6 +1312,11 @@ export class WebRtcStreamViewer implements FrameSource {
                     if (toQuality && fromQuality) {
                         this.deps.onQualityDowngraded?.(toQuality, fromQuality);
                     }
+                } else if (pkt[2] === DC_NOTICE_CODEC_H264) {
+                    this.resetAssembly();
+                    this.needKeyframe = true;
+                    this.updateMeta({ activeCodec: DEFAULT_H264_CODEC });
+                    this.deps.onCodecSwitched?.(DEFAULT_H264_CODEC);
                 }
                 return;
             }

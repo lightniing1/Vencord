@@ -15,6 +15,7 @@ import type { RenderModalProps } from "@vencord/discord-types";
 import { Clickable, Modal, React, Select, TabBar, Tooltip, useEffect, useMemo, useRef, useState } from "@webpack/common";
 import {
     type AudioBitrateKbps,
+    DEFAULT_H264_CODEC,
     DEFAULT_HEVC_CODEC,
     type CaptureSource,
     type CaptureSourceKind,
@@ -152,9 +153,17 @@ export function ShareModal({
                 codec: DEFAULT_HEVC_CODEC,
                 hardwareAcceleration: "prefer-hardware",
             })
-                .then(res => {
+                .then(async res => {
                     if (!mountedRef.current) return;
-                    setDecoderStatus(res.supported ? "H.265 Hardware Accelerated" : "H.265 Software / Limited");
+                    if (res.supported) {
+                        setDecoderStatus("H.265 Hardware Accelerated");
+                        return;
+                    }
+                    const h264Res = await VideoDecoder.isConfigSupported({ codec: DEFAULT_H264_CODEC }).catch(() => ({
+                        supported: false,
+                    }));
+                    if (!mountedRef.current) return;
+                    setDecoderStatus(h264Res.supported ? "H.264 Compatible (Auto-Fallback)" : "Limited");
                 })
                 .catch(() => {
                     if (mountedRef.current) setDecoderStatus("Unknown");

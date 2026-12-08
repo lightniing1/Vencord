@@ -22,7 +22,7 @@ import {
     FRAME_FLAG_AUDIO,
     FRAME_FLAG_KEYFRAME,
     FRAME_HEADER_BYTES,
-    isValidHevcCodec,
+    isValidVideoCodec,
     MAX_FRAME_BYTES,
     type ActiveStreamInfo,
     type StreamMeta,
@@ -44,6 +44,7 @@ export interface StageTileDescriptor {
     meta: StreamMeta;
     isPreview: boolean;
     onFirstFrameTimeout?: () => void;
+    onHevcDecodeFailed?: () => void;
 }
 
 export interface P2PStageSnapshot {
@@ -222,6 +223,13 @@ function StreamTile({
         });
     }, [tile.webrtcViewer]);
 
+    const effectiveCodec =
+        rtcMeta?.activeCodec && isValidVideoCodec(rtcMeta.activeCodec)
+            ? rtcMeta.activeCodec
+            : isValidVideoCodec(tile.meta.codec)
+              ? tile.meta.codec
+              : DEFAULT_HEVC_CODEC;
+
     useEffect(() => {
         const preError =
             tile.webrtcViewer?.snapshotMeta.state === "error"
@@ -235,11 +243,21 @@ function StreamTile({
         if (typeof VideoDecoder === "undefined") {
             const msg = "WebCodecs VideoDecoder is unavailable in this Discord build.";
             logger.error(msg);
+            p2pTelemetry.emit(
+                {
+                    event: "viewer_failed",
+                    role: tile.isPreview ? "streamer" : "viewer",
+                    tier: tile.webrtcViewer?.snapshotMeta.tier ?? tile.tier,
+                    error: msg,
+                    ok: false,
+                },
+                true
+            );
             setError(msg);
             return;
         }
 
-        const codec = isValidHevcCodec(tile.meta.codec) ? tile.meta.codec : DEFAULT_HEVC_CODEC;
+        const codec = effectiveCodec;
         const abort = new AbortController();
         let closed = false;
         let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -260,6 +278,7 @@ function StreamTile({
         let seenKeyframe = false;
         let loggedFirstFrame = false;
         let triggeredFallback = false;
+        let requestedH264 = false;
         let lastThumbAt = 0;
         const pacer = new FramePacer<VideoFrame>({
             targetFps: tile.meta.fps || 60,
@@ -270,6 +289,7 @@ function StreamTile({
         let thumbInFlight = false;
         let firstFrameTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
         let earlyHealthTimer: ReturnType<typeof setTimeout> | null = null;
+        let h264SwitchTimer: ReturnType<typeof setTimeout> | null = null;
         let stallTimer: ReturnType<typeof setInterval> | null = null;
         let healthTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -291,6 +311,10 @@ function StreamTile({
                 clearTimeout(earlyHealthTimer);
                 earlyHealthTimer = null;
             }
+            if (h264SwitchTimer) {
+                clearTimeout(h264SwitchTimer);
+                h264SwitchTimer = null;
+            }
             if (stallTimer) {
                 clearInterval(stallTimer);
                 stallTimer = null;
@@ -310,6 +334,16 @@ function StreamTile({
             renderer = null;
             rendererRef.current = null;
             rendererCanvas = null;
+            p2pTelemetry.emit(
+                {
+                    event: "viewer_failed",
+                    role: tile.isPreview ? "streamer" : "viewer",
+                    tier: tile.webrtcViewer?.snapshotMeta.tier ?? tile.tier,
+                    error: msg,
+                    ok: false,
+                },
+                true
+            );
             setError(msg);
             abort.abort();
             void reader?.cancel().catch(() => {});
@@ -464,6 +498,49 @@ function StreamTile({
             }
         };
 
+        const handleHevcFailure = (reason: string): boolean => {
+            if (closed || !codec.startsWith("hev1.") || loggedFirstFrame) return false;
+            tile.onHevcDecodeFailed?.();
+            if (tile.isPreview) {
+                failFatal("Local H.265 preview is unsupported by this Discord build — your stream is still live for viewers.");
+                return true;
+            }
+            if (tile.tier === "tier1_ipv6_srt" && onTimeoutRef.current) {
+                if (!triggeredFallback) {
+                    triggeredFallback = true;
+                    clearTimers();
+                    pacer.clear();
+                    p2pTelemetry.emit(
+                        {
+                            event: "viewer_fallback",
+                            role: "viewer",
+                            fromTier: "tier1_ipv6_srt",
+                            toTier: "tier2_ice_p2p",
+                            reason: "hevc_decode_failed_srt",
+                        },
+                        true
+                    );
+                    onTimeoutRef.current();
+                }
+                return true;
+            }
+            if (tile.webrtcViewer && !requestedH264) {
+                requestedH264 = true;
+                pacer.clear();
+                seenKeyframe = false;
+                if (tile.webrtcViewer.requestH264Fallback()) {
+                    if (!h264SwitchTimer) {
+                        h264SwitchTimer = setTimeout(() => {
+                            h264SwitchTimer = null;
+                            failFatal(reason);
+                        }, 6_000);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        };
+
         const createDecoder = (): VideoDecoder | null => {
             try {
                 const dec = new VideoDecoder({
@@ -506,39 +583,47 @@ function StreamTile({
                         }
                         seenKeyframe = false;
                         healthyFramesSinceRecovery = 0;
+                        if (requestedH264) return;
                         if (recoveries < MAX_DECODER_RECOVERIES) {
                             recoveries++;
                             totalRecoveries++;
                             decoder = createDecoder();
                         } else {
-                            failFatal(`Decoder error: ${err.message}`);
+                            const errMsg = `Decoder error: ${err.message}`;
+                            if (!handleHevcFailure(errMsg)) {
+                                failFatal(errMsg);
+                            }
                         }
                     },
                 });
                 dec.configure({
                     codec,
-                    hardwareAcceleration: "prefer-hardware",
+                    hardwareAcceleration: codec.startsWith("avc1.") ? "no-preference" : "prefer-hardware",
                     optimizeForLatency: true,
                 });
                 return dec;
             } catch (err) {
-                const msg = `Failed to configure HEVC decoder: ${err instanceof Error ? err.message : String(err)}`;
+                const msg = `Failed to configure video decoder: ${err instanceof Error ? err.message : String(err)}`;
                 logger.error(msg, err);
-                failFatal(msg);
+                if (!handleHevcFailure(msg)) {
+                    failFatal(msg);
+                }
                 return null;
             }
         };
 
         decoder = createDecoder();
         if (!decoder) {
-            clearTimers();
-            pacer.clear();
-            return;
+            if (!requestedH264) {
+                clearTimers();
+                pacer.clear();
+                return;
+            }
         }
         rafId = requestAnimationFrame(renderLoop);
 
         const feedEncodedFrame = (payload: Uint8Array, isKey: boolean, timestampUs: number) => {
-            if (closed) return;
+            if (closed || requestedH264) return;
             if (!seenKeyframe) {
                 if (!isKey) return;
                 seenKeyframe = true;
@@ -574,7 +659,10 @@ function StreamTile({
                     totalRecoveries++;
                     decoder = createDecoder();
                 } else {
-                    failFatal(`Decoder error: ${decErr instanceof Error ? decErr.message : String(decErr)}`);
+                    const errMsg = `Decoder error: ${decErr instanceof Error ? decErr.message : String(decErr)}`;
+                    if (!handleHevcFailure(errMsg)) {
+                        failFatal(errMsg);
+                    }
                 }
             }
         };
@@ -686,7 +774,7 @@ function StreamTile({
             thumbCanvas.width = 0;
             thumbCanvas.height = 0;
         };
-    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, tile.meta.codec, tile.meta.fps, tile.isPreview, tile.meta.streamerId]);
+    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, effectiveCodec, tile.meta.fps, tile.isPreview, tile.meta.streamerId]);
 
     const toggleFullscreen = (e: React.MouseEvent) => {
         e.stopPropagation();

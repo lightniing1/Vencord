@@ -52,6 +52,20 @@ export function isHevcKeyframe(au: Buffer): boolean {
     return false;
 }
 
+/** Scans H.264 Annex-B NAL units inside an Access Unit for IDR slices (NAL type 5). */
+export function isH264Keyframe(au: Buffer): boolean {
+    const len = au.length;
+    for (let i = 0; i <= len - 4; i++) {
+        if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1) {
+            const b0 = au[i + 3];
+            // H.264 forbidden_zero_bit (MSB) must be 0
+            if ((b0 & 0x80) !== 0) continue;
+            if ((b0 & 0x1f) === 5) return true;
+        }
+    }
+    return false;
+}
+
 export class HevcAuFramer extends Transform {
     private pending: Buffer = Buffer.alloc(0);
     private readonly startNs = process.hrtime.bigint();

@@ -47,6 +47,8 @@ export interface FfmpegCapabilities {
     vaapiDevice?: string;
     /** True when Linux FFmpeg supports PulseAudio/PipeWire monitor capture (`-f pulse`). */
     hasPulse?: boolean;
+    /** Available H.264 encoders for viewer compatibility fallback. */
+    availableH264Encoders?: string[];
 }
 
 const probeCache = new Map<string, FfmpegCapabilities>();
@@ -259,6 +261,8 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
         const vaapiDevice = findLinuxVaapiDevice();
         const candidates: ConcreteEncoderKind[] = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_vaapi", "libx265"];
         const availableEncoders = candidates.filter(enc => new RegExp(`\\b${enc}\\b`).test(encOut));
+        const h264Candidates = ["h264_nvenc", "h264_amf", "h264_qsv", "h264_vaapi", "libx264"];
+        const availableH264Encoders = h264Candidates.filter(enc => new RegExp(`\\b${enc}\\b`).test(encOut));
 
         if (process.platform === "win32" && !hasLibsrt) {
             return {
@@ -311,6 +315,7 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
             directD3d11DdagrabEncoders,
             vaapiDevice,
             hasPulse,
+            availableH264Encoders,
         };
         probeCache.set(binaryPath, caps);
         return caps;

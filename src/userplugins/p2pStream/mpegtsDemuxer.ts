@@ -1,5 +1,5 @@
 import { Transform, type TransformCallback } from "node:stream";
-import { isHevcKeyframe } from "./hevcFramer";
+import { isH264Keyframe, isHevcKeyframe } from "./hevcFramer";
 import {
     FRAME_FLAG_AUDIO,
     FRAME_FLAG_KEYFRAME,
@@ -26,6 +26,7 @@ export interface FramedMediaPacket {
 const TS_PACKET_BYTES = 188;
 const TS_SYNC_BYTE = 0x47;
 const PID_PAT = 0x0000;
+const STREAM_TYPE_H264 = 0x1b;
 const STREAM_TYPE_HEVC = 0x24;
 const STREAM_TYPE_PRIVATE_PES = 0x06;
 const MAX_AUDIO_PES_BYTES = 65_536;
@@ -96,6 +97,7 @@ export class MpegTsMediaDemuxer extends Transform {
     private pending: Buffer = Buffer.alloc(0);
     private pmtPid: number | null = null;
     private videoPid: number | null = null;
+    private videoCodec: "hevc" | "h264" = "hevc";
     private audioPid: number | null = null;
 
     private videoPesChunks: Buffer[] = [];
@@ -187,7 +189,7 @@ export class MpegTsMediaDemuxer extends Transform {
         if (body.length === 0 || body.length > MAX_FRAME_BYTES) return;
 
         const tsUs = this.ptsToRelativeUs(parsePesPts90k(pes));
-        const isKey = isHevcKeyframe(body);
+        const isKey = this.videoCodec === "h264" ? isH264Keyframe(body) : isHevcKeyframe(body);
         this.pushPacket(isKey ? FRAME_FLAG_KEYFRAME : 0, tsUs, body, isKey, false);
     }
 
@@ -256,6 +258,10 @@ export class MpegTsMediaDemuxer extends Transform {
 
             if (streamType === STREAM_TYPE_HEVC) {
                 this.videoPid = esPid;
+                this.videoCodec = "hevc";
+            } else if (streamType === STREAM_TYPE_H264) {
+                this.videoPid = esPid;
+                this.videoCodec = "h264";
             } else if (streamType === STREAM_TYPE_PRIVATE_PES) {
                 let isOpus = false;
                 let dPos = descStart;

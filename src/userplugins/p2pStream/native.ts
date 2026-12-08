@@ -9,6 +9,7 @@ import { P2PStreamEngine } from "./engine";
 import type {
     ActiveStreamInfo,
     CaptureSource,
+    CodecSwitchResult,
     EngineStatus,
     HardwareCapabilitiesInfo,
     IceServersResponse,
@@ -338,4 +339,8 @@ export function cancelWebRtcWatch(_: IpcMainInvokeEvent, streamId: string): void
 
 export function stepDownQuality(_: IpcMainInvokeEvent): QualityStepDownResult {
     return engine.stepDownBroadcastQuality();
+}
+
+export function switchToH264(_: IpcMainInvokeEvent): CodecSwitchResult {
+    return engine.switchBroadcastToH264();
 }

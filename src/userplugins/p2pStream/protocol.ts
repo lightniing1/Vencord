@@ -9,6 +9,7 @@ export const FRAME_FLAG_AUDIO = 0x02;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 export const MAX_AUDIO_PACKET_BYTES = 4096;
 export const DEFAULT_HEVC_CODEC = "hev1.1.6.L153.90"; // Main Profile, Level 5.1 (up to 4K60)
+export const DEFAULT_H264_CODEC = "avc1.640033"; // High Profile, Level 5.1 (up to 4K60)
 export const DEFAULT_OPUS_SAMPLE_RATE = 48_000;
 export const DEFAULT_OPUS_CHANNELS = 2;
 export const DEFAULT_AUDIO_BITRATE_KBPS = 192;
@@ -22,6 +23,30 @@ export type CaptureSourceKind = "screen" | "window";
 export type VideoEncoderKind = "auto" | "hevc_nvenc" | "hevc_amf" | "hevc_qsv" | "hevc_vaapi" | "libx265";
 
 export type ConcreteEncoderKind = Exclude<VideoEncoderKind, "auto">;
+
+export type VideoCodecKind = "hevc" | "h264";
+
+export interface CodecSwitchResult {
+    changed: boolean;
+    codec: VideoCodecKind;
+    codecString: string;
+}
+
+export function mapEncoderForCodec(hevcEncoder: ConcreteEncoderKind, codec: VideoCodecKind): string {
+    if (codec === "hevc") return hevcEncoder;
+    switch (hevcEncoder) {
+        case "hevc_nvenc":
+            return "h264_nvenc";
+        case "hevc_amf":
+            return "h264_amf";
+        case "hevc_qsv":
+            return "h264_qsv";
+        case "hevc_vaapi":
+            return "h264_vaapi";
+        case "libx265":
+            return "libx264";
+    }
+}
 
 export interface CaptureBounds {
     x: number;
@@ -132,6 +157,7 @@ export interface PendingWebRtcJoin {
     viewerId: string;
     joinNonce: string;
     sdpOffer: string;
+    supportsHevc?: boolean;
 }
 
 export interface WebRtcWatchOptions {
@@ -141,6 +167,7 @@ export interface WebRtcWatchOptions {
     viewerId: string;
     streamId: string;
     sdpOffer: string;
+    supportsHevc?: boolean;
 }
 
 export interface HardwareCapabilitiesInfo {
@@ -195,6 +222,7 @@ export interface JoinPayload {
     viewerId: string;
     ipv6?: string;
     sdpOffer?: string;
+    supportsHevc?: boolean;
     joinNonce: string;
     issuedAt: number;
 }
@@ -257,6 +285,7 @@ export interface EngineStatus {
     captureFallbackReason?: string | null;
     audioError?: string | null;
     quality?: StreamQualityPreset;
+    videoCodec?: VideoCodecKind;
 }
 
 export interface StartStreamOptions {
@@ -289,6 +318,7 @@ export interface WatchStreamOptions {
     viewerId: string;
     streamId: string;
     streamMeta: StreamMeta;
+    supportsHevc?: boolean;
     latencyMode?: StreamLatencyMode;
     ffmpegPath?: string;
 }
@@ -303,6 +333,7 @@ const PASSPHRASE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const HEVC_CODEC_RE = /^hev1\.[0-9A-Za-z.]{1,32}$/;
+const VIDEO_CODEC_RE = /^(?:hev1|avc1)\.[0-9A-Za-z.]{1,32}$/;
 const HWND_HEX_RE = /^0x[0-9a-fA-F]{1,16}$/;
 
 export function isValidId(value: unknown): value is string {
@@ -323,6 +354,10 @@ export function isValidPassphrase(pass: unknown): pass is string {
 
 export function isValidHevcCodec(codec: unknown): codec is string {
     return typeof codec === "string" && HEVC_CODEC_RE.test(codec);
+}
+
+export function isValidVideoCodec(codec: unknown): codec is string {
+    return typeof codec === "string" && VIDEO_CODEC_RE.test(codec);
 }
 
 export function isValidWindowHwnd(hwnd: unknown): hwnd is string {

@@ -24,6 +24,7 @@ import { MpegTsMediaDemuxer, type FramedMediaPacket } from "./mpegtsDemuxer";
 import { OggOpusExtractor } from "./oggOpusExtractor";
 import {
     DEFAULT_AUDIO_BITRATE_KBPS,
+    DEFAULT_H264_CODEC,
     DEFAULT_HEVC_CODEC,
     DEFAULT_OPUS_CHANNELS,
     DEFAULT_OPUS_SAMPLE_RATE,
@@ -32,14 +33,15 @@ import {
     MAX_AUDIO_PACKET_BYTES,
     isFreshTimestamp,
     isGlobalUnicastIpv6,
-    isValidHevcCodec,
     isValidId,
     isValidNonce,
     isValidPassphrase,
     isValidPort,
     isValidSdp,
     isValidSignalingUrl,
+    isValidVideoCodec,
     isValidWindowHwnd,
+    mapEncoderForCodec,
     nextLowerQuality,
     redactTelemetryString,
     type AcceptPayload,
@@ -47,6 +49,7 @@ import {
     type AudioBitrateKbps,
     type CaptureBounds,
     type CaptureSourceKind,
+    type CodecSwitchResult,
     type ConcreteEncoderKind,
     type EngineRole,
     type EngineStatus,
@@ -63,6 +66,7 @@ import {
     type StreamMeta,
     type StreamQualityPreset,
     type TelemetryEvent,
+    type VideoCodecKind,
     type VideoEncoderKind,
     type WatchedStreamStatus,
     type WatchStreamOptions,
@@ -141,6 +145,7 @@ interface LocalHttpBridge {
     readonly hasSentFrame: boolean;
     writeMpegTs(chunk: Buffer): void;
     writeAudioFrame(opusPayload: Buffer, timestampUs: bigint): void;
+    clearStaticKeyframe(): void;
     close(sync?: boolean): Promise<void>;
 }
 
@@ -410,7 +415,9 @@ export class P2PStreamEngine {
     private broadcastSrtLatencyUs = SRT_LATENCY_LOW_US;
     private broadcastEncoder: ConcreteEncoderKind | null = null;
     private broadcastQuality: StreamQualityPreset | null = null;
+    private broadcastVideoCodec: VideoCodecKind = "hevc";
     private relaunchCaptureForQuality: ((nextQuality: StreamQualityPreset) => void) | null = null;
+    private relaunchCaptureForCodec: ((nextCodec: VideoCodecKind) => void) | null = null;
     private broadcastCaptureBackend: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override" | null = null;
     private broadcastZeroCopy = false;
     private captureFallbackReason: string | null = null;
@@ -494,6 +501,7 @@ export class P2PStreamEngine {
             captureFallbackReason: this.captureFallbackReason,
             audioError: this.audioError,
             quality: this.broadcastQuality ?? undefined,
+            videoCodec: this.broadcastActive ? this.broadcastVideoCodec : undefined,
         };
     }
 
@@ -509,6 +517,23 @@ export class P2PStreamEngine {
         const prev = this.broadcastQuality;
         this.relaunchCaptureForQuality(next);
         return { changed: true, fromQuality: prev, toQuality: next };
+    }
+
+    /** Switches active broadcast from HEVC to H.264 when a viewer lacks H.265 decoding support. */
+    switchBroadcastToH264(): CodecSwitchResult {
+        if (!this.broadcastActive || !this.relaunchCaptureForCodec) {
+            const codec = this.broadcastVideoCodec;
+            return {
+                changed: false,
+                codec,
+                codecString: codec === "h264" ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC,
+            };
+        }
+        if (this.broadcastVideoCodec === "h264") {
+            return { changed: false, codec: "h264", codecString: DEFAULT_H264_CODEC };
+        }
+        this.relaunchCaptureForCodec("h264");
+        return { changed: true, codec: "h264", codecString: DEFAULT_H264_CODEC };
     }
 
     private spawnFfmpeg(
@@ -850,6 +875,9 @@ export class P2PStreamEngine {
                     }
                 }
             },
+            clearStaticKeyframe() {
+                latestStaticKeyframe = null;
+            },
             close,
         };
     }
@@ -1078,7 +1106,7 @@ export class P2PStreamEngine {
             try {
                 const aad = `${keys.roomId}:stream:${item.streamId}:${item.streamerId}`;
                 const meta = decryptPayload<StreamMeta>(keys.encKey, item.ciphertext, aad);
-                if (!isFreshTimestamp(meta.issuedAt) || !isValidHevcCodec(meta.codec)) {
+                if (!isFreshTimestamp(meta.issuedAt) || !isValidVideoCodec(meta.codec)) {
                     continue;
                 }
                 meta.thumbnailDataUrl = sanitizeThumbnail(meta.thumbnailDataUrl);
@@ -1179,8 +1207,10 @@ export class P2PStreamEngine {
                       ? "gdigrab"
                       : "x11grab";
 
+            let currentVideoCodec: VideoCodecKind = "hevc";
             this.broadcastEncoder = encoder;
             this.broadcastQuality = currentQuality;
+            this.broadcastVideoCodec = "hevc";
             this.captureFallbackReason = null;
             this.audioError = null;
             let ddaRecoveryCount = 0;
@@ -1188,7 +1218,8 @@ export class P2PStreamEngine {
 
             const launchCapture = (
                 backend: CaptureBackendKind,
-                qualityOverride?: StreamQualityPreset
+                qualityOverride?: StreamQualityPreset,
+                codecOverride?: VideoCodecKind
             ): { proc: ChildProcess; getStderrTail: () => string } => {
                 if (this.captureRecoveryTimer) {
                     clearTimeout(this.captureRecoveryTimer);
@@ -1210,7 +1241,8 @@ export class P2PStreamEngine {
                     latencyMode,
                     caps,
                     backend,
-                    opts.monitorBounds
+                    opts.monitorBounds,
+                    codecOverride ?? currentVideoCodec
                 );
                 const spawned = this.spawnFfmpeg(
                     caps.binaryPath,
@@ -1480,7 +1512,7 @@ export class P2PStreamEngine {
                 sourceName,
                 sourceKind,
                 thumbnailDataUrl: this.broadcastMeta?.thumbnailDataUrl ?? safeThumb,
-                codec: DEFAULT_HEVC_CODEC,
+                codec: currentVideoCodec === "h264" ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC,
                 width: 0,
                 height: 0,
                 fps,
@@ -1558,6 +1590,20 @@ export class P2PStreamEngine {
                     this.broadcastMeta = { ...this.broadcastMeta, quality: nextQuality };
                 }
                 activeCapture = launchCapture(this.broadcastCaptureBackend ?? initialBackend, nextQuality);
+                void announce().catch(() => {});
+            };
+            this.relaunchCaptureForCodec = (nextCodec: VideoCodecKind) => {
+                if (gen !== this.broadcastGen || !this.broadcastActive) return;
+                currentVideoCodec = nextCodec;
+                this.broadcastVideoCodec = nextCodec;
+                if (this.broadcastMeta) {
+                    this.broadcastMeta = {
+                        ...this.broadcastMeta,
+                        codec: nextCodec === "h264" ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC,
+                    };
+                }
+                this.previewBridge?.clearStaticKeyframe();
+                activeCapture = launchCapture(this.broadcastCaptureBackend ?? initialBackend, currentQuality, nextCodec);
                 void announce().catch(() => {});
             };
 
@@ -1801,17 +1847,30 @@ export class P2PStreamEngine {
         latencyMode: StreamLatencyMode,
         caps: FfmpegCapabilities,
         captureBackend: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override",
-        monitorBounds?: CaptureBounds
+        monitorBounds?: CaptureBounds,
+        videoCodec: VideoCodecKind = "hevc"
     ): { args: string[]; zeroCopy: boolean } {
         const isFidelity = latencyMode === "max_fidelity";
+        const isH264 = videoCodec === "h264";
+        const mappedEncoder = isH264 ? mapEncoderForCodec(encoder, "h264") : encoder;
+        const actualEncoder =
+            !isH264 ||
+            !caps.availableH264Encoders ||
+            caps.availableH264Encoders.includes(mappedEncoder)
+                ? mappedEncoder
+                : "libx264";
         const profile = QUALITY_PROFILES[quality] ?? QUALITY_PROFILES.high;
-        const gopSec = isFidelity || encoder === "hevc_amf" ? 2 : 1;
+        const gopSec = isFidelity || actualEncoder === "hevc_amf" || actualEncoder === "h264_amf" ? 2 : 1;
         const gop = fps * gopSec;
         const maxrateKbps = profile.maxrateKbps;
         const bufsizeKbps = Math.max(2000, Math.round(maxrateKbps / (isFidelity ? 1 : 2)));
 
-        // QSV maps BGRA to 4:4:4 (RGB4) which conflicts with `-profile:v main`; feed NV12 to QSV instead.
-        const acceptsBgraDirectly = encoder === "hevc_nvenc" || encoder === "hevc_amf";
+        // QSV maps BGRA to 4:4:4 (RGB4) which conflicts with `-profile:v main`/`high`; feed NV12 to QSV instead.
+        const acceptsBgraDirectly =
+            actualEncoder === "hevc_nvenc" ||
+            actualEncoder === "h264_nvenc" ||
+            actualEncoder === "hevc_amf" ||
+            actualEncoder === "h264_amf";
         // Jitter-proof VFR token bucket: yields exact target FPS across 59.94/60/120/144/165/240 Hz
         // without 144Hz -> 72fps overshoot, static frame duplication, or post-idle frame bursts.
         const frameIntervalSec = (1 / fps).toFixed(6);
@@ -1832,12 +1891,13 @@ export class P2PStreamEngine {
         } else if (captureBackend === "ddagrab") {
             const baseFilter = `ddagrab=output_idx=${monitorIdx}:framerate=${capturePollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1,${vfrSelectFilter}`;
             useVfrOutput = true;
-            if (caps.directD3d11DdagrabEncoders.includes(encoder)) {
+            if (actualEncoder !== "libx264" && caps.directD3d11DdagrabEncoders.includes(encoder)) {
                 inputArgs = ["-filter_complex", baseFilter];
                 needYuv420pFlag = false;
                 zeroCopy = true;
             } else {
-                const targetPixFmt = acceptsBgraDirectly || encoder === "hevc_qsv" ? "nv12" : "yuv420p";
+                const targetPixFmt =
+                    acceptsBgraDirectly || actualEncoder === "hevc_qsv" || actualEncoder === "h264_qsv" ? "nv12" : "yuv420p";
                 inputArgs = [
                     "-filter_complex",
                     `${baseFilter},hwdownload,format=bgra,scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear,format=${targetPixFmt}`,
@@ -1850,11 +1910,11 @@ export class P2PStreamEngine {
             const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
             const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${capturePollFps}:width=-2:height=-2:resize_mode=scale_aspect:scale_mode=bilinear,${vfrSelectFilter}`;
             useVfrOutput = true;
-            if (caps.directD3d11Encoders.includes(encoder)) {
+            if (actualEncoder !== "libx264" && caps.directD3d11Encoders.includes(encoder)) {
                 inputArgs = ["-filter_complex", baseFilter];
                 needYuv420pFlag = false;
                 zeroCopy = true;
-            } else if (acceptsBgraDirectly || encoder === "hevc_qsv") {
+            } else if (acceptsBgraDirectly || actualEncoder === "hevc_qsv" || actualEncoder === "h264_qsv") {
                 inputArgs = [
                     "-filter_complex",
                     `${baseFilter},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bilinear,format=nv12`,
@@ -1885,7 +1945,7 @@ export class P2PStreamEngine {
             const display = /^:[0-9]+(?:\.[0-9]+)?$/.test(process.env.DISPLAY ?? "") ? process.env.DISPLAY! : ":0.0";
             const safeBounds = sanitizeCaptureBounds(monitorBounds);
             const x11Args: string[] = [];
-            if (encoder === "hevc_vaapi" && caps.vaapiDevice) {
+            if ((actualEncoder === "hevc_vaapi" || actualEncoder === "h264_vaapi") && caps.vaapiDevice) {
                 x11Args.push("-vaapi_device", caps.vaapiDevice);
             }
             x11Args.push("-f", "x11grab", "-framerate", String(fps), "-draw_mouse", "1");
@@ -1899,7 +1959,7 @@ export class P2PStreamEngine {
             } else {
                 x11Args.push("-i", display);
             }
-            if (encoder === "hevc_vaapi") {
+            if (actualEncoder === "hevc_vaapi" || actualEncoder === "h264_vaapi") {
                 x11Args.push(
                     "-vf",
                     "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear,format=nv12,hwupload"
@@ -1925,8 +1985,8 @@ export class P2PStreamEngine {
             );
         }
         encoderArgs.push(
-            "-c:v", encoder,
-            "-profile:v", "main",
+            "-c:v", actualEncoder,
+            "-profile:v", isH264 ? "high" : "main",
             "-bf", "0",
             "-g", String(gop),
             "-color_range", "tv",
@@ -1935,7 +1995,7 @@ export class P2PStreamEngine {
             "-color_trc", "bt709"
         );
 
-        if (encoder === "hevc_nvenc") {
+        if (actualEncoder === "hevc_nvenc" || actualEncoder === "h264_nvenc") {
             // Keep NVENC off CUDA/3D shader cores (no spatial-aq/temporal-aq/rc-lookahead) so
             // games at 99% 3D GPU load cannot starve the dedicated NVENC hardware engine.
             encoderArgs.push(
@@ -1945,18 +2005,18 @@ export class P2PStreamEngine {
                 "-cq", String(profile.cq),
                 "-b:v", "0",
                 "-maxrate", `${maxrateKbps}k`,
-                "-bufsize", `${bufsizeKbps}k`,
-                "-qp_cb_offset", "-3",
-                "-qp_cr_offset", "-3",
-                "-spatial-aq", "0",
-                "-forced-idr", "1"
+                "-bufsize", `${bufsizeKbps}k`
             );
+            if (actualEncoder === "hevc_nvenc") {
+                encoderArgs.push("-qp_cb_offset", "-3", "-qp_cr_offset", "-3");
+            }
+            encoderArgs.push("-spatial-aq", "0", "-forced-idr", "1");
             if (isFidelity) {
                 encoderArgs.push("-multipass", "qres");
             } else {
                 encoderArgs.push("-zerolatency", "1", "-multipass", "disabled");
             }
-        } else if (encoder === "hevc_amf") {
+        } else if (actualEncoder === "hevc_amf") {
             const amfTargetKbps = Math.round(maxrateKbps * 0.75);
             const amfBufsizeKbps = maxrateKbps;
             const minQpP = Math.max(12, profile.cq);
@@ -1982,7 +2042,22 @@ export class P2PStreamEngine {
                 "-forced_idr", "1",
                 "-async_depth", isFidelity ? "4" : "2"
             );
-        } else if (encoder === "hevc_qsv") {
+        } else if (actualEncoder === "h264_amf") {
+            const amfTargetKbps = Math.round(maxrateKbps * 0.75);
+            const amfBufsizeKbps = maxrateKbps;
+            encoderArgs.push(
+                "-usage", isFidelity ? "lowlatency_high_quality" : "lowlatency",
+                "-quality", "balanced",
+                "-rc", "vbr_peak",
+                "-b:v", `${amfTargetKbps}k`,
+                "-maxrate", `${maxrateKbps}k`,
+                "-bufsize", `${amfBufsizeKbps}k`,
+                "-enforce_hrd", "0",
+                "-vbaq", "0",
+                "-forced_idr", "1",
+                "-async_depth", isFidelity ? "4" : "2"
+            );
+        } else if (actualEncoder === "hevc_qsv" || actualEncoder === "h264_qsv") {
             // Hint gamestreaming and omit EU-heavy RDO / lookahead / P-pyramid analysis under 99% GPU load.
             encoderArgs.push(
                 "-preset", isFidelity ? "faster" : "veryfast",
@@ -1999,7 +2074,7 @@ export class P2PStreamEngine {
             } else {
                 encoderArgs.push("-low_delay_brc", "1");
             }
-        } else if (encoder === "hevc_vaapi") {
+        } else if (actualEncoder === "hevc_vaapi" || actualEncoder === "h264_vaapi") {
             const vaapiTargetKbps = Math.round(maxrateKbps * 0.75);
             encoderArgs.push(
                 "-rc_mode", "VBR",
@@ -2007,6 +2082,15 @@ export class P2PStreamEngine {
                 "-maxrate", `${maxrateKbps}k`,
                 "-bufsize", `${bufsizeKbps}k`,
                 "-async_depth", isFidelity ? "4" : "2"
+            );
+        } else if (actualEncoder === "libx264") {
+            encoderArgs.push(
+                "-preset", isFidelity ? "veryfast" : "ultrafast",
+                "-tune", "zerolatency",
+                "-crf", String(profile.cq),
+                "-forced-idr", "1",
+                "-x264-params",
+                `vbv-maxrate=${maxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
             );
         } else {
             // Software libx265 (universal CPU fallback with Variance AQ + VBV cap)
@@ -2019,10 +2103,9 @@ export class P2PStreamEngine {
             );
         }
 
-        // AMD AMF writes extradata with SPS before VPS (33,34,32), which breaks `hevc_metadata`
-        // if prepended via `dump_extra`; AMF's `-header_insertion_mode idr` already emits spec-order
-        // [AUD, VPS, SPS, PPS, IDR] inline on every keyframe.
-        if (encoder !== "hevc_amf") {
+        // AMD AMF HEVC writes extradata with SPS before VPS (33,34,32), which breaks `hevc_metadata`
+        // if prepended via `dump_extra`; AMF HEVC's `-header_insertion_mode idr` emits spec-order headers inline.
+        if (actualEncoder !== "hevc_amf") {
             encoderArgs.push("-bsf:v", "dump_extra");
         }
 
@@ -2152,6 +2235,7 @@ export class P2PStreamEngine {
                     viewerId,
                     joinNonce: join.joinNonce,
                     sdpOffer: join.sdpOffer,
+                    supportsHevc: join.supportsHevc,
                 });
             }
             return;
@@ -2163,6 +2247,10 @@ export class P2PStreamEngine {
         }
         if (this.seenJoinNonces.has(join.joinNonce)) return;
         markJoinNonce(join.joinNonce);
+
+        if (join.supportsHevc === false && this.broadcastVideoCodec !== "h264") {
+            this.switchBroadcastToH264();
+        }
 
         cleanupExistingSrtRelay();
         if (this.viewerRelays.size >= MAX_VIEWERS) return;
@@ -2328,6 +2416,7 @@ export class P2PStreamEngine {
                 mode: "srt_ipv6",
                 viewerId: opts.viewerId,
                 ipv6,
+                supportsHevc: opts.supportsHevc,
                 joinNonce,
                 issuedAt: Date.now(),
             };
@@ -2444,6 +2533,7 @@ export class P2PStreamEngine {
                 mode: "webrtc_dc",
                 viewerId: opts.viewerId,
                 sdpOffer: opts.sdpOffer,
+                supportsHevc: opts.supportsHevc,
                 joinNonce,
                 issuedAt: Date.now(),
             };
@@ -2722,7 +2812,9 @@ export class P2PStreamEngine {
         this.broadcastMeta = null;
         this.broadcastEncoder = null;
         this.broadcastQuality = null;
+        this.broadcastVideoCodec = "hevc";
         this.relaunchCaptureForQuality = null;
+        this.relaunchCaptureForCodec = null;
         this.broadcastCaptureBackend = null;
         this.broadcastZeroCopy = false;
         this.captureFallbackReason = null;
