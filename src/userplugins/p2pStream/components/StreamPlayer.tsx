@@ -34,7 +34,7 @@ import {
     type TransportTier,
 } from "../protocol";
 import { p2pTelemetry } from "../telemetry";
-import { SharpVideoRenderer, type VideoScaleMode } from "../videoRenderer";
+import { detectLocalGpuName, SharpVideoRenderer, type VideoScaleMode } from "../videoRenderer";
 import type { WebRtcMetaSnapshot, WebRtcStreamViewer } from "../webrtcTransport";
 
 const logger = new Logger("P2PStream:Stage");
@@ -989,6 +989,16 @@ function StreamTile({
           : "Mute Stream";
 
     const activeStats = showInfo ? (streamStats ?? latestStatsRef.current) : null;
+    const localGpuName = showInfo ? detectLocalGpuName() : null;
+    const statsDecoderText = !activeStats
+        ? "—"
+        : activeStats.hwAccelMode === "SW Fallback"
+          ? "CPU Software (Fallback)"
+          : localGpuName && localGpuName.includes("(Software)")
+            ? localGpuName
+            : localGpuName
+              ? `HW Preferred · ${localGpuName}`
+              : "HW Preferred";
     const statsCodecStr = activeStats?.codec ?? effectiveCodec;
     const statsIsH264 = statsCodecStr.startsWith("avc1.");
     const statsQualityPreset = tile.meta.quality as StreamQualityPreset | undefined;
@@ -1024,7 +1034,19 @@ function StreamTile({
                     <div className="vc-p2p-stats-grid">
                         <span className="vc-p2p-stats-label">Codec</span>
                         <span className="vc-p2p-stats-value">
-                            {statsIsH264 ? "H.264 (AVC)" : "H.265 (HEVC)"} · {activeStats.hwAccelMode}
+                            {statsIsH264 ? "H.264 (AVC)" : "H.265 (HEVC)"}
+                        </span>
+                        {tile.meta.encoderLabel && (
+                            <>
+                                <span className="vc-p2p-stats-label">Encoder</span>
+                                <span className="vc-p2p-stats-value" title={tile.meta.encoderLabel}>
+                                    {tile.meta.encoderLabel}
+                                </span>
+                            </>
+                        )}
+                        <span className="vc-p2p-stats-label">Decoder</span>
+                        <span className="vc-p2p-stats-value" title={statsDecoderText}>
+                            {statsDecoderText}
                         </span>
                         <span className="vc-p2p-stats-label">Resolution</span>
                         <span className="vc-p2p-stats-value">

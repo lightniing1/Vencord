@@ -13,7 +13,9 @@
     background: var(--background-secondary);
     border: 1px solid var(--background-modifier-accent);
     cursor: pointer;
-    transition: background-color 120ms ease, border-color 120ms ease;
+    transition:
+        background-color 120ms ease,
+        border-color 120ms ease;
 }
 
 .vc-p2p-method-card:hover {
@@ -100,7 +102,9 @@
     background: var(--background-secondary);
     border: 2px solid transparent;
     cursor: pointer;
-    transition: border-color 120ms ease, background-color 120ms ease;
+    transition:
+        border-color 120ms ease,
+        background-color 120ms ease;
     min-width: 0;
 }
 
@@ -453,7 +457,9 @@
     font-size: 13px;
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 120ms ease, border-color 120ms ease;
+    transition:
+        background-color 120ms ease,
+        border-color 120ms ease;
 }
 
 .vc-p2p-watch-chip:hover:not(:disabled) {
@@ -546,7 +552,7 @@
     font-size: 11px;
     line-height: 1.4;
     min-width: 240px;
-    max-width: min(340px, calc(100% - 20px));
+    max-width: min(400px, calc(100% - 20px));
     pointer-events: auto;
 }
 

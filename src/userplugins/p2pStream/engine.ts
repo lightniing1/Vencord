@@ -31,6 +31,7 @@ import {
     FRAME_FLAG_AUDIO,
     FRAME_HEADER_BYTES,
     MAX_AUDIO_PACKET_BYTES,
+    formatEncoderHardwareLabel,
     isFreshTimestamp,
     isGlobalUnicastIpv6,
     isValidId,
@@ -43,6 +44,7 @@ import {
     isValidWindowHwnd,
     mapEncoderForCodec,
     nextLowerQuality,
+    parseGpuRendererName,
     redactTelemetryString,
     type AcceptPayload,
     type ActiveStreamInfo,
@@ -1113,6 +1115,12 @@ export class P2PStreamEngine {
                     continue;
                 }
                 meta.thumbnailDataUrl = sanitizeThumbnail(meta.thumbnailDataUrl);
+                if (typeof meta.encoderLabel === "string") {
+                    const cleanedLabel = meta.encoderLabel.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 96);
+                    meta.encoderLabel = cleanedLabel || undefined;
+                } else {
+                    meta.encoderLabel = undefined;
+                }
                 results.push({
                     streamId: item.streamId,
                     streamerId: item.streamerId,
@@ -1224,6 +1232,15 @@ export class P2PStreamEngine {
                       : "x11grab";
 
             let currentVideoCodec: VideoCodecKind = "hevc";
+            const safeEncoderGpu = parseGpuRendererName(opts.encoderGpu);
+            const resolveActiveEncoderName = (codec: VideoCodecKind): string => {
+                const mapped = mapEncoderForCodec(encoder, codec);
+                return codec !== "h264" ||
+                    !caps.availableH264Encoders ||
+                    caps.availableH264Encoders.includes(mapped)
+                    ? mapped
+                    : "libx264";
+            };
             this.broadcastEncoder = encoder;
             this.broadcastQuality = currentQuality;
             this.broadcastVideoCodec = "hevc";
@@ -1278,6 +1295,16 @@ export class P2PStreamEngine {
                 this.captureProc = proc;
                 this.broadcastCaptureBackend = backend;
                 this.broadcastZeroCopy = zeroCopy;
+                if (this.broadcastMeta) {
+                    this.broadcastMeta = {
+                        ...this.broadcastMeta,
+                        encoderLabel: formatEncoderHardwareLabel(
+                            resolveActiveEncoderName(codecOverride ?? currentVideoCodec),
+                            zeroCopy,
+                            safeEncoderGpu
+                        ),
+                    };
+                }
 
                 if (proc.pid) {
                     try {
@@ -1532,6 +1559,11 @@ export class P2PStreamEngine {
                 sourceKind,
                 thumbnailDataUrl: this.broadcastMeta?.thumbnailDataUrl ?? safeThumb,
                 codec: currentVideoCodec === "h264" ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC,
+                encoderLabel: formatEncoderHardwareLabel(
+                    resolveActiveEncoderName(currentVideoCodec),
+                    this.broadcastZeroCopy,
+                    safeEncoderGpu
+                ),
                 width: 0,
                 height: 0,
                 fps,
@@ -1545,7 +1577,6 @@ export class P2PStreamEngine {
                 issuedAt: Date.now(),
             });
 
-            const meta = buildMeta();
             const announce = async () => {
                 const freshMeta = buildMeta();
                 const aad = `${keys.roomId}:stream:${streamId}:${opts.streamerId}`;
@@ -1598,7 +1629,7 @@ export class P2PStreamEngine {
             this.broadcastStreamId = streamId;
             this.broadcastSrtLatencyUs = srtLatencyUs;
             this.ipv6 = ipv6;
-            this.broadcastMeta = meta;
+            this.broadcastMeta = buildMeta();
             this.activeSignalingUrl = opts.signalingUrl;
             this.activeRoomKeys = keys;
             this.activeStreamerSecret = streamerSecret;
@@ -1616,14 +1647,19 @@ export class P2PStreamEngine {
                 if (gen !== this.broadcastGen || !this.broadcastActive) return;
                 currentVideoCodec = nextCodec;
                 this.broadcastVideoCodec = nextCodec;
+                this.previewBridge?.clearStaticKeyframe();
+                activeCapture = launchCapture(this.broadcastCaptureBackend ?? initialBackend, currentQuality, nextCodec);
                 if (this.broadcastMeta) {
                     this.broadcastMeta = {
                         ...this.broadcastMeta,
                         codec: nextCodec === "h264" ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC,
+                        encoderLabel: formatEncoderHardwareLabel(
+                            resolveActiveEncoderName(nextCodec),
+                            this.broadcastZeroCopy,
+                            safeEncoderGpu
+                        ),
                     };
                 }
-                this.previewBridge?.clearStaticKeyframe();
-                activeCapture = launchCapture(this.broadcastCaptureBackend ?? initialBackend, currentQuality, nextCodec);
                 void announce().catch(() => {});
             };
 

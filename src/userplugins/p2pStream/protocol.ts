@@ -49,6 +49,139 @@ export function mapEncoderForCodec(hevcEncoder: ConcreteEncoderKind, codec: Vide
     }
 }
 
+/**
+ * Normalizes a raw WebGL/ANGLE `RENDERER` string into a clean GPU model name
+ * (e.g. `"ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)"` -> `"NVIDIA GeForce RTX 3080"`).
+ */
+export function parseGpuRendererName(raw: string | null | undefined): string | null {
+    if (typeof raw !== "string") return null;
+    let s = raw.replace(/[\x00-\x1f\x7f]/g, "").trim();
+    if (!s) return null;
+    if (/swiftshader/i.test(s)) return "SwiftShader (Software)";
+    if (/llvmpipe|softpipe/i.test(s)) return "llvmpipe (Software)";
+    if (/microsoft basic render driver/i.test(s)) return "Basic Render Driver (Software)";
+    if (/^WebKit WebGL$/i.test(s) || /^Google Inc\.$/i.test(s)) return null;
+
+    if (/^ANGLE\s*\(/i.test(s) && s.endsWith(")")) {
+        const inner = s.slice(s.indexOf("(") + 1, -1).trim();
+        const segments: string[] = [];
+        let depth = 0;
+        let segStart = 0;
+        for (let i = 0; i < inner.length; i++) {
+            const ch = inner[i];
+            if (ch === "(") depth++;
+            else if (ch === ")" && depth > 0) depth--;
+            else if (ch === "," && depth === 0) {
+                segments.push(inner.slice(segStart, i).trim());
+                segStart = i + 1;
+            }
+        }
+        segments.push(inner.slice(segStart).trim());
+
+        if (segments.length >= 3) {
+            s = segments[1];
+        } else if (segments.length === 2) {
+            s = segments[0];
+        } else {
+            s = inner;
+        }
+    }
+
+    const cleaned = s
+        .replace(/\s+Direct3D\d+.*$/i, "")
+        .replace(/\s+D3D\d+.*$/i, "")
+        .replace(/\s+OpenGL.*$/i, "")
+        .replace(/\s+Vulkan.*$/i, "")
+        .replace(/\s+Metal.*$/i, "")
+        .replace(/\s*\(0x[0-9a-f]+\)/gi, "")
+        .replace(
+            /\s*\((?:radeonsi|navi\d*|raven|renoir|cezanne|rembrandt|raphael|phoenix|polaris\d*|vega\d*|LLVM|DRM|TGL|ADL|RPL|MTL|Gen\d+)[^)]*\)/gi,
+            ""
+        )
+        .replace(/\((?:R|TM)\)/gi, "")
+        .replace(/^Mesa\s+/i, "")
+        .replace(/\s{2,}/g, " ")
+        .trim()
+        .slice(0, 64)
+        .trim();
+
+    return cleaned || null;
+}
+
+const ENCODER_HW_SPECS: Record<
+    string,
+    { base: string; vendorPrefix: string; vendorRe: RegExp }
+> = {
+    hevc_nvenc: {
+        base: "NVIDIA NVENC",
+        vendorPrefix: "NVIDIA ",
+        vendorRe: /nvidia|geforce|rtx|gtx|quadro|tesla/i,
+    },
+    h264_nvenc: {
+        base: "NVIDIA NVENC",
+        vendorPrefix: "NVIDIA ",
+        vendorRe: /nvidia|geforce|rtx|gtx|quadro|tesla/i,
+    },
+    hevc_amf: {
+        base: "AMD AMF",
+        vendorPrefix: "AMD ",
+        vendorRe: /amd|radeon|rx\s*\d|vega/i,
+    },
+    h264_amf: {
+        base: "AMD AMF",
+        vendorPrefix: "AMD ",
+        vendorRe: /amd|radeon|rx\s*\d|vega/i,
+    },
+    hevc_qsv: {
+        base: "Intel QSV",
+        vendorPrefix: "Intel ",
+        vendorRe: /intel|uhd|iris|arc|hd graphics/i,
+    },
+    h264_qsv: {
+        base: "Intel QSV",
+        vendorPrefix: "Intel ",
+        vendorRe: /intel|uhd|iris|arc|hd graphics/i,
+    },
+    hevc_vaapi: {
+        base: "VA-API",
+        vendorPrefix: "",
+        vendorRe: /amd|radeon|intel|uhd|iris|arc|nvidia|geforce/i,
+    },
+    h264_vaapi: {
+        base: "VA-API",
+        vendorPrefix: "",
+        vendorRe: /amd|radeon|intel|uhd|iris|arc|nvidia|geforce/i,
+    },
+};
+
+/**
+ * Formats a concise human-readable encoder hardware badge for Stream Info HUD
+ * (e.g. `"NVIDIA NVENC (Zero-Copy) · GeForce RTX 3080"`), guarding against
+ * dual-GPU mismatches where WebGL runs on a different vendor than the encoder.
+ */
+export function formatEncoderHardwareLabel(
+    encoder: string,
+    zeroCopy = false,
+    gpuName?: string | null
+): string {
+    if (encoder === "libx265") return "CPU Software (x265)";
+    if (encoder === "libx264") return "CPU Software (x264)";
+    const spec = ENCODER_HW_SPECS[encoder];
+    if (!spec) return encoder.slice(0, 48);
+
+    let label = zeroCopy ? `${spec.base} (Zero-Copy)` : spec.base;
+    const cleanGpu = parseGpuRendererName(gpuName);
+    if (cleanGpu && !cleanGpu.includes("(Software)") && spec.vendorRe.test(cleanGpu)) {
+        let displayGpu = cleanGpu;
+        if (spec.vendorPrefix && cleanGpu.toLowerCase().startsWith(spec.vendorPrefix.toLowerCase())) {
+            const trimmedGpu = cleanGpu.slice(spec.vendorPrefix.length).trim();
+            if (trimmedGpu) displayGpu = trimmedGpu;
+        }
+        label = `${label} · ${displayGpu}`;
+    }
+    return label.slice(0, 96);
+}
+
 export interface CaptureBounds {
     x: number;
     y: number;
@@ -275,6 +408,7 @@ export interface StreamMeta {
     /** Small E2E-encrypted JPEG data URL for Discord's native hover-over-LIVE preview popout */
     thumbnailDataUrl?: string | null;
     codec: string;
+    encoderLabel?: string;
     width: number;
     height: number;
     fps: number;
@@ -376,6 +510,7 @@ export interface StartStreamOptions {
     windowHwnd?: string;
     fps: number;
     encoder: VideoEncoderKind;
+    encoderGpu?: string;
     quality?: StreamQualityPreset;
     resolution?: StreamResolutionPreset;
     sourceWidth?: number;

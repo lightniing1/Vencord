@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { parseGpuRendererName } from "./protocol";
+
 export interface PhysicalCanvasSize {
     width: number;
     height: number;
@@ -220,6 +222,56 @@ function linkProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): 
 }
 
 let cachedWebGl2Support: boolean | null = null;
+let cachedLocalGpuName: string | null | undefined;
+
+/**
+ * Probes WebGL `UNMASKED_RENDERER_WEBGL` once per renderer process to report the
+ * GPU device backing WebCodecs/WebGL2 playback (cached across tiles).
+ */
+export function detectLocalGpuName(): string | null {
+    if (cachedLocalGpuName !== undefined) return cachedLocalGpuName;
+    if (typeof document === "undefined") {
+        cachedLocalGpuName = null;
+        return null;
+    }
+    let probe: HTMLCanvasElement | null = null;
+    let gl: WebGL2RenderingContext | WebGLRenderingContext | null = null;
+    try {
+        probe = document.createElement("canvas");
+        probe.width = 1;
+        probe.height = 1;
+        const glOpts: WebGLContextAttributes = {
+            alpha: false,
+            antialias: false,
+            depth: false,
+            stencil: false,
+        };
+        gl =
+            (probe.getContext("webgl2", glOpts) as WebGL2RenderingContext | null) ??
+            (probe.getContext("webgl", glOpts) as WebGLRenderingContext | null);
+        if (!gl) {
+            cachedLocalGpuName = null;
+            return null;
+        }
+        const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+        const raw = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+        cachedLocalGpuName = parseGpuRendererName(typeof raw === "string" ? raw : null);
+        return cachedLocalGpuName;
+    } catch {
+        cachedLocalGpuName = null;
+        return null;
+    } finally {
+        try {
+            gl?.getExtension("WEBGL_lose_context")?.loseContext();
+        } catch {
+            // ignore
+        }
+        if (probe) {
+            probe.width = 0;
+            probe.height = 0;
+        }
+    }
+}
 
 function canInitializeWebGl2(): boolean {
     if (cachedWebGl2Support !== null) return cachedWebGl2Support;

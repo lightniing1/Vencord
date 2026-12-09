@@ -49,6 +49,7 @@ import {
     type WebRtcWatchOptions,
 } from "./protocol";
 import { p2pTelemetry } from "./telemetry";
+import { detectLocalGpuName } from "./videoRenderer";
 import { WebRtcStreamHost, WebRtcStreamViewer } from "./webrtcTransport";
 
 const logger = new Logger("P2PStream");
@@ -204,6 +205,7 @@ const srtBlockedStreamers = new Map<string, number>();
 const watchGenerations = new Map<string, number>();
 const missingPollCounts = new Map<string, number>();
 const lastKnownWatchedQuality = new Map<string, StreamQualityPreset>();
+const lastKnownWatchedEncoder = new Map<string, string>();
 const lastKnownWatchedCodec = new Map<string, string>();
 const notifiedCodecFallback = new Set<string>();
 let cachedHevcDecodeSupport: boolean | null = null;
@@ -450,7 +452,14 @@ function computeStageFingerprint(channelId: string | null): string {
     if (snap.tiles.length === 0 && snap.unwatchedRemotes.length === 0) return "";
     return JSON.stringify({
         c: channelId,
-        t: snap.tiles.map(t => [t.id, t.playerUrl ?? "rtc", t.meta.sourceName, t.meta.codec, t.meta.quality]),
+        t: snap.tiles.map(t => [
+            t.id,
+            t.playerUrl ?? "rtc",
+            t.meta.sourceName,
+            t.meta.codec,
+            t.meta.quality,
+            t.meta.encoderLabel,
+        ]),
         u: snap.unwatchedRemotes.map(r => [r.streamId, r.meta.sourceName]),
     });
 }
@@ -915,6 +924,7 @@ function startWebRtcViewerTile(
             webrtcViewers.delete(target.streamId);
             missingPollCounts.delete(target.streamId);
             lastKnownWatchedQuality.delete(target.streamId);
+            lastKnownWatchedEncoder.delete(target.streamId);
             lastKnownWatchedCodec.delete(target.streamId);
             notifiedCodecFallback.delete(target.streamId);
             recentlyEndedStreamers.set(target.streamerId, {
@@ -1169,6 +1179,7 @@ export async function stopWatchingRemoteStream(streamId: string) {
     bumpWatchGen(streamId);
     missingPollCounts.delete(streamId);
     lastKnownWatchedQuality.delete(streamId);
+    lastKnownWatchedEncoder.delete(streamId);
     lastKnownWatchedCodec.delete(streamId);
     notifiedCodecFallback.delete(streamId);
     const rtcEntry = webrtcViewers.get(streamId);
@@ -1251,6 +1262,7 @@ function handleVoiceChannelChange() {
                   recentlyEndedStreamers.clear();
                   missingPollCounts.clear();
                   lastKnownWatchedQuality.clear();
+                  lastKnownWatchedEncoder.clear();
                   lastKnownWatchedCodec.clear();
                   notifiedCodecFallback.clear();
                   lastNotifiedHostCodec = "hevc";
@@ -1274,8 +1286,15 @@ function handleVoiceChannelChange() {
             if (gen !== pollGen || actionGen !== broadcastActionGen) return;
             for (const w of s.watched) {
                 const knownQuality = lastKnownWatchedQuality.get(w.streamId);
-                if (knownQuality) {
-                    w.streamMeta = { ...w.streamMeta, quality: knownQuality };
+                const knownEncoder = lastKnownWatchedEncoder.get(w.streamId);
+                const knownCodec = lastKnownWatchedCodec.get(w.streamId);
+                if (knownQuality || knownEncoder || knownCodec) {
+                    w.streamMeta = {
+                        ...w.streamMeta,
+                        ...(knownQuality ? { quality: knownQuality } : {}),
+                        ...(knownEncoder ? { encoderLabel: knownEncoder } : {}),
+                        ...(knownCodec ? { codec: knownCodec } : {}),
+                    };
                 }
             }
             localStatus = s;
@@ -1381,6 +1400,7 @@ function handleVoiceChannelChange() {
                         if (misses >= 2) {
                             missingPollCounts.delete(sid);
                             lastKnownWatchedQuality.delete(sid);
+                            lastKnownWatchedEncoder.delete(sid);
                             lastKnownWatchedCodec.delete(sid);
                             notifiedCodecFallback.delete(sid);
                             webrtcViewers.delete(sid);
@@ -1417,12 +1437,33 @@ function handleVoiceChannelChange() {
                             lastKnownWatchedQuality.set(remote.streamId, remote.meta.quality);
                         }
                     }
+                    if (remote.meta.encoderLabel) {
+                        lastKnownWatchedEncoder.set(remote.streamId, remote.meta.encoderLabel);
+                        const rtcWatched = webrtcViewers.get(remote.streamId);
+                        if (rtcWatched && rtcWatched.streamMeta.encoderLabel !== remote.meta.encoderLabel) {
+                            rtcWatched.streamMeta = {
+                                ...rtcWatched.streamMeta,
+                                encoderLabel: remote.meta.encoderLabel,
+                            };
+                        }
+                        const srtWatched = localStatus?.watched.find(w => w.streamId === remote.streamId);
+                        if (srtWatched && srtWatched.streamMeta.encoderLabel !== remote.meta.encoderLabel) {
+                            srtWatched.streamMeta = {
+                                ...srtWatched.streamMeta,
+                                encoderLabel: remote.meta.encoderLabel,
+                            };
+                        }
+                    }
                     if (remote.meta.codec) {
                         const prevCodec = lastKnownWatchedCodec.get(remote.streamId);
                         if (!prevCodec) {
                             lastKnownWatchedCodec.set(remote.streamId, remote.meta.codec);
                         } else if (prevCodec.startsWith("hev1.") && remote.meta.codec.startsWith("avc1.")) {
                             lastKnownWatchedCodec.set(remote.streamId, remote.meta.codec);
+                            const srtWatched = localStatus?.watched.find(w => w.streamId === remote.streamId);
+                            if (srtWatched && srtWatched.streamMeta.codec !== remote.meta.codec) {
+                                srtWatched.streamMeta = { ...srtWatched.streamMeta, codec: remote.meta.codec };
+                            }
                             if (!notifiedCodecFallback.has(remote.streamId)) {
                                 notifiedCodecFallback.add(remote.streamId);
                                 showToast({
@@ -1526,6 +1567,7 @@ export function stopNativeBridge() {
     recentlyEndedStreamers.clear();
     missingPollCounts.clear();
     lastKnownWatchedQuality.clear();
+    lastKnownWatchedEncoder.clear();
     lastKnownWatchedCodec.clear();
     notifiedCodecFallback.clear();
     lastNotifiedHostCodec = "hevc";
@@ -1658,6 +1700,7 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                         windowHwnd: source.windowHwnd,
                         fps,
                         encoder,
+                        encoderGpu: detectLocalGpuName() ?? undefined,
                         quality,
                         resolution,
                         sourceWidth: source.bounds?.width ?? source.width,
