@@ -163,6 +163,10 @@
     gap: 6px;
 }
 
+.vc-p2p-picker-option-full {
+    grid-column: 1 / -1;
+}
+
 .vc-p2p-option-label-row {
     display: flex;
     align-items: center;
@@ -526,4 +530,54 @@
     font-size: 11px;
     font-weight: 600;
     color: rgba(255, 255, 255, 0.85);
+}
+
+.vc-p2p-stats-hud {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    z-index: 4;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(15, 16, 20, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(6px);
+    color: #fff;
+    font-size: 11px;
+    line-height: 1.4;
+    min-width: 240px;
+    max-width: min(340px, calc(100% - 20px));
+    pointer-events: auto;
+}
+
+.vc-p2p-stats-header {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: rgba(255, 255, 255, 0.65);
+    margin-bottom: 5px;
+}
+
+.vc-p2p-stats-grid {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 2px 10px;
+    align-items: baseline;
+}
+
+.vc-p2p-stats-label {
+    color: rgba(255, 255, 255, 0.6);
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.vc-p2p-stats-value {
+    color: #fff;
+    font-weight: 600;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }

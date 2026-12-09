@@ -4,23 +4,25 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { execFile } from "node:child_process";
 import { app, desktopCapturer, type IpcMainInvokeEvent, screen } from "electron";
 import { P2PStreamEngine } from "./engine";
-import type {
-    ActiveStreamInfo,
-    CaptureSource,
-    CodecSwitchResult,
-    EngineStatus,
-    HardwareCapabilitiesInfo,
-    IceServersResponse,
-    LocalPlayerEndpoint,
-    PendingWebRtcJoin,
-    PollStreamOptions,
-    QualityStepDownResult,
-    StartStreamOptions,
-    TelemetryEvent,
-    WatchStreamOptions,
-    WebRtcWatchOptions,
+import {
+    isValidWindowHwnd,
+    type ActiveStreamInfo,
+    type CaptureSource,
+    type CodecSwitchResult,
+    type EngineStatus,
+    type HardwareCapabilitiesInfo,
+    type IceServersResponse,
+    type LocalPlayerEndpoint,
+    type PendingWebRtcJoin,
+    type PollStreamOptions,
+    type QualityStepDownResult,
+    type StartStreamOptions,
+    type TelemetryEvent,
+    type WatchStreamOptions,
+    type WebRtcWatchOptions,
 } from "./protocol";
 
 // Singleton engine inside Electron's main process.
@@ -177,6 +179,37 @@ export async function pollActiveStreams(
     return engine.pollActiveStreams(opts);
 }
 
+async function resolveWin32WindowClientSize(windowHwnd: string): Promise<{ width: number; height: number } | null> {
+    if (process.platform !== "win32" || !isValidWindowHwnd(windowHwnd)) return null;
+    const hwndDecimal = BigInt(windowHwnd).toString(10);
+    const script = [
+        `Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class WR{[StructLayout(LayoutKind.Sequential)]public struct RECT{public int L,T,R,B;}[DllImport("user32.dll")]public static extern bool SetProcessDpiAwarenessContext(IntPtr v);[DllImport("user32.dll")]public static extern bool GetClientRect(IntPtr h,out RECT r);}'`,
+        "[void][WR]::SetProcessDpiAwarenessContext([IntPtr](-4))",
+        `$r=New-Object WR+RECT;if([WR]::GetClientRect([IntPtr]${hwndDecimal},[ref]$r)){Write-Output "$($r.R-$r.L)x$($r.B-$r.T)"}`,
+    ].join("; ");
+    return await new Promise(resolve => {
+        execFile(
+            "powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-Command", script],
+            { windowsHide: true, timeout: 1500 },
+            (err, stdout) => {
+                if (err || !stdout) {
+                    resolve(null);
+                    return;
+                }
+                const m = /^(\d{2,5})x(\d{2,5})$/.exec(stdout.trim());
+                if (!m) {
+                    resolve(null);
+                    return;
+                }
+                const width = Number(m[1]);
+                const height = Number(m[2]);
+                resolve(width > 0 && height > 0 ? { width, height } : null);
+            }
+        );
+    });
+}
+
 /**
  * Resolves the source selected in Discord's native Go Live picker (`sourceId` or `sourceName`)
  * into exact capture parameters (`displayIndex` or `windowHwnd`) plus a compact 240x135 JPEG hover preview.
@@ -230,6 +263,8 @@ export async function startStreaming(
                 if (!resolved.monitorBounds && matched.bounds) {
                     resolved.monitorBounds = matched.bounds;
                 }
+                resolved.sourceWidth ??= matched.bounds?.width ?? matched.width;
+                resolved.sourceHeight ??= matched.bounds?.height ?? matched.height;
                 resolved.windowHwnd = undefined;
             } else {
                 resolved.windowHwnd = matched.windowHwnd;
@@ -238,6 +273,21 @@ export async function startStreaming(
             if (!resolved.thumbnailDataUrl && matched.thumbnailDataUrl) {
                 resolved.thumbnailDataUrl = matched.thumbnailDataUrl;
             }
+        }
+    }
+
+    if (
+        process.platform === "win32" &&
+        resolved.sourceKind === "window" &&
+        resolved.windowHwnd &&
+        resolved.resolution &&
+        resolved.resolution !== "native" &&
+        (!resolved.sourceWidth || !resolved.sourceHeight)
+    ) {
+        const size = await resolveWin32WindowClientSize(resolved.windowHwnd);
+        if (size) {
+            resolved.sourceWidth = size.width;
+            resolved.sourceHeight = size.height;
         }
     }
 

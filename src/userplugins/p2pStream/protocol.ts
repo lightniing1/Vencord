@@ -56,23 +56,88 @@ export interface CaptureBounds {
     height: number;
 }
 
-export type StreamQualityPreset = "low" | "balanced" | "high" | "ultra";
+export type StreamQualityPreset = "very_low" | "low" | "balanced" | "high" | "ultra";
+
+export type StreamResolutionPreset = "720p" | "1080p" | "1440p" | "4k" | "native";
+
+export const RESOLUTION_CAPS: Record<Exclude<StreamResolutionPreset, "native">, { width: number; height: number }> = {
+    "720p": { width: 1280, height: 720 },
+    "1080p": { width: 1920, height: 1080 },
+    "1440p": { width: 2560, height: 1440 },
+    "4k": { width: 3840, height: 2160 },
+};
+
+export const RESOLUTION_LABELS: Record<StreamResolutionPreset, string> = {
+    "720p": "720p (1280×720)",
+    "1080p": "1080p (Recommended)",
+    "1440p": "1440p (2560×1440)",
+    "4k": "4K (3840×2160)",
+    native: "Native (Source)",
+};
+
+/**
+ * Computes aspect-preserving even dimensions capped to `preset` without ever upscaling smaller sources.
+ * Returns `null` when `preset === "native"`.
+ */
+export function computeScaledDimensions(
+    srcWidth: number | undefined,
+    srcHeight: number | undefined,
+    preset: StreamResolutionPreset
+): { width: number; height: number; scaled: boolean } | null {
+    if (preset === "native") return null;
+    const cap = RESOLUTION_CAPS[preset];
+    if (!cap) return null;
+    if (
+        typeof srcWidth === "number" &&
+        typeof srcHeight === "number" &&
+        Number.isFinite(srcWidth) &&
+        Number.isFinite(srcHeight) &&
+        srcWidth > 0 &&
+        srcHeight > 0
+    ) {
+        if (srcWidth <= cap.width && srcHeight <= cap.height) {
+            return {
+                width: Math.max(2, Math.floor(srcWidth / 2) * 2),
+                height: Math.max(2, Math.floor(srcHeight / 2) * 2),
+                scaled: false,
+            };
+        }
+        const ratio = Math.min(cap.width / srcWidth, cap.height / srcHeight);
+        return {
+            width: Math.max(2, Math.floor((srcWidth * ratio) / 2) * 2),
+            height: Math.max(2, Math.floor((srcHeight * ratio) / 2) * 2),
+            scaled: true,
+        };
+    }
+    return { width: cap.width, height: cap.height, scaled: true };
+}
 
 export const QUALITY_LABELS: Record<StreamQualityPreset, string> = {
+    very_low: "Very Low (4 Mbps)",
     low: "Low (7 Mbps)",
     balanced: "Balanced (12 Mbps)",
     high: "High (20 Mbps)",
     ultra: "Ultra (35 Mbps)",
 };
 
-export const QUALITY_RANK: Record<StreamQualityPreset, number> = {
-    low: 0,
-    balanced: 1,
-    high: 2,
-    ultra: 3,
+export const QUALITY_MAXRATE_KBPS: Record<StreamQualityPreset, number> = {
+    very_low: 4_000,
+    low: 7_000,
+    balanced: 12_000,
+    high: 20_000,
+    ultra: 35_000,
 };
 
-const QUALITY_CODES: readonly StreamQualityPreset[] = ["low", "balanced", "high", "ultra"];
+export const QUALITY_RANK: Record<StreamQualityPreset, number> = {
+    very_low: 0,
+    low: 1,
+    balanced: 2,
+    high: 3,
+    ultra: 4,
+};
+
+// Keep index 0..3 unchanged for backward wire compatibility with existing clients; append new presets.
+const QUALITY_CODES: readonly StreamQualityPreset[] = ["low", "balanced", "high", "ultra", "very_low"];
 
 export function nextLowerQuality(q: StreamQualityPreset): StreamQualityPreset | null {
     switch (q) {
@@ -83,6 +148,8 @@ export function nextLowerQuality(q: StreamQualityPreset): StreamQualityPreset | 
         case "balanced":
             return "low";
         case "low":
+            return "very_low";
+        case "very_low":
             return null;
     }
 }
@@ -212,6 +279,7 @@ export interface StreamMeta {
     height: number;
     fps: number;
     quality?: StreamQualityPreset;
+    resolutionPreset?: StreamResolutionPreset;
     /** True when the streamer has a global unicast IPv6 address capable of Tier 1 SRT Rendezvous. */
     hasIpv6?: boolean;
     hasAudio?: boolean;
@@ -309,6 +377,9 @@ export interface StartStreamOptions {
     fps: number;
     encoder: VideoEncoderKind;
     quality?: StreamQualityPreset;
+    resolution?: StreamResolutionPreset;
+    sourceWidth?: number;
+    sourceHeight?: number;
     latencyMode?: StreamLatencyMode;
     enableAudio?: boolean;
     audioBitrateKbps?: AudioBitrateKbps;

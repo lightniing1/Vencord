@@ -23,6 +23,7 @@ import {
     type HardwareCapabilitiesInfo,
     type StreamLatencyMode,
     type StreamQualityPreset,
+    type StreamResolutionPreset,
     type VideoEncoderKind,
 } from "../protocol";
 
@@ -34,6 +35,7 @@ export interface ShareModalProps extends RenderModalProps {
     defaultFps: number;
     defaultEncoder: VideoEncoderKind;
     defaultQuality: StreamQualityPreset;
+    defaultResolution: StreamResolutionPreset;
     defaultLatencyMode: StreamLatencyMode;
     defaultShareAudio: boolean;
     audioBitrateKbps: AudioBitrateKbps;
@@ -42,6 +44,7 @@ export interface ShareModalProps extends RenderModalProps {
         fps: number,
         encoder: VideoEncoderKind,
         quality: StreamQualityPreset,
+        resolution: StreamResolutionPreset,
         latencyMode: StreamLatencyMode,
         shareAudio: boolean
     ) => void;
@@ -52,7 +55,16 @@ const FPS_OPTIONS = [
     { label: "60 FPS", value: 60 },
 ];
 
+const RESOLUTION_OPTIONS: Array<{ label: string; value: StreamResolutionPreset }> = [
+    { label: "720p (1280×720)", value: "720p" },
+    { label: "1080p (Recommended)", value: "1080p" },
+    { label: "1440p (2560×1440)", value: "1440p" },
+    { label: "4K (3840×2160)", value: "4k" },
+    { label: "Native (Source)", value: "native" },
+];
+
 const QUALITY_OPTIONS: Array<{ label: string; value: StreamQualityPreset }> = [
+    { label: "Very Low (4 Mbps)", value: "very_low" },
     { label: "Low (7 Mbps)", value: "low" },
     { label: "Balanced (12 Mbps)", value: "balanced" },
     { label: "High Fidelity (20 Mbps)", value: "high" },
@@ -80,6 +92,7 @@ export function ShareModal({
     defaultFps,
     defaultEncoder,
     defaultQuality,
+    defaultResolution,
     defaultLatencyMode,
     defaultShareAudio,
     audioBitrateKbps,
@@ -96,6 +109,7 @@ export function ShareModal({
     const [fps, setFps] = useState<number>(defaultFps);
     const [encoder, setEncoder] = useState<VideoEncoderKind>(defaultEncoder);
     const [quality, setQuality] = useState<StreamQualityPreset>(defaultQuality);
+    const [resolution, setResolution] = useState<StreamResolutionPreset>(defaultResolution);
     const [latencyMode, setLatencyMode] = useState<StreamLatencyMode>(defaultLatencyMode);
     const [shareAudio, setShareAudio] = useState<boolean>(defaultShareAudio);
 
@@ -252,7 +266,7 @@ export function ShareModal({
 
     const submit = (src: CaptureSource | null) => {
         if (!src || loading) return;
-        onConfirm(src, fps, encoder, quality, latencyMode, shareAudio);
+        onConfirm(src, fps, encoder, quality, resolution, latencyMode, shareAudio);
         modalProps.onClose();
     };
 
@@ -371,6 +385,15 @@ export function ShareModal({
 
                 <div className="vc-p2p-picker-options">
                     <div className="vc-p2p-picker-option">
+                        <Heading tag="h5">Resolution</Heading>
+                        <Select
+                            options={RESOLUTION_OPTIONS}
+                            select={setResolution}
+                            isSelected={v => v === resolution}
+                            serialize={String}
+                        />
+                    </div>
+                    <div className="vc-p2p-picker-option">
                         <Heading tag="h5">Frame Rate</Heading>
                         <Select
                             options={FPS_OPTIONS}
@@ -397,7 +420,7 @@ export function ShareModal({
                             serialize={String}
                         />
                     </div>
-                    <div className="vc-p2p-picker-option">
+                    <div className="vc-p2p-picker-option vc-p2p-picker-option-full">
                         <div className="vc-p2p-option-label-row">
                             <Heading tag="h5">Encoder</Heading>
                             <Tooltip text={capabilitiesTooltip}>

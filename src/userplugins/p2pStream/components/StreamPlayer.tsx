@@ -26,8 +26,11 @@ import {
     FRAME_HEADER_BYTES,
     isValidVideoCodec,
     MAX_FRAME_BYTES,
+    QUALITY_LABELS,
+    QUALITY_MAXRATE_KBPS,
     type ActiveStreamInfo,
     type StreamMeta,
+    type StreamQualityPreset,
     type TransportTier,
 } from "../protocol";
 import { p2pTelemetry } from "../telemetry";
@@ -73,6 +76,40 @@ const HEALTH_TELEMETRY_INTERVAL_MS = 60_000;
 const THUMB_INTERVAL_MS = 8_000;
 const THUMB_W = 240;
 const THUMB_H = 135;
+
+/** Process-local memory so H.264 HW->SW fallback isn't retried needlessly on subsequent tiles. */
+let cachedH264HwFailed = false;
+
+interface LiveStreamStats {
+    width: number;
+    height: number;
+    fps: number;
+    videoKbps: number;
+    audioKbps: number;
+    codec: string;
+    hwAccelMode: "HW Preferred" | "SW Fallback";
+    decodeDrops: number;
+    decodeQueueSize: number;
+    recoveries: number;
+}
+
+function formatBitrateKbps(kbps: number): string {
+    if (kbps <= 0) return "0 kbps";
+    if (kbps >= 1000) return `${(kbps / 1000).toFixed(1)} Mbps`;
+    return `${Math.round(kbps)} kbps`;
+}
+
+function formatTransportStat(tier: TransportTier, rttMs: number | null): string {
+    const base =
+        tier === "preview"
+            ? "Local Preview"
+            : tier === "tier1_ipv6_srt"
+              ? "Direct P2P (SRT)"
+              : tier === "tier3_ice_turn"
+                ? "TURN Relay"
+                : "WebRTC P2P";
+    return rttMs !== null && tier !== "preview" ? `${base} · ${rttMs} ms` : base;
+}
 
 /** Growable byte buffer avoiding O(N^2) copy per read chunk. */
 class ByteAccumulator {
@@ -196,6 +233,11 @@ function StreamTile({
     scaleModeRef.current = scaleMode;
     const rendererRef = useRef<SharpVideoRenderer | null>(null);
     const [error, setError] = useState<string | null>(null);
+    const [showInfo, setShowInfo] = useState<boolean>(false);
+    const showInfoRef = useRef<boolean>(false);
+    showInfoRef.current = showInfo;
+    const [streamStats, setStreamStats] = useState<LiveStreamStats | null>(null);
+    const latestStatsRef = useRef<LiveStreamStats | null>(null);
     const [rtcMeta, setRtcMeta] = useState<WebRtcMetaSnapshot | null>(() => tile.webrtcViewer?.snapshotMeta ?? null);
     const audioState = useStateFromStores(
         [MediaEngineStore],
@@ -271,6 +313,7 @@ function StreamTile({
         let lastFpsTick = 0;
         let lastFrameAt = 0;
         let lastFpsVal = 0;
+        let lastW = 0;
         let lastH = 0;
         let lastDimsStr = "";
         let renderer: SharpVideoRenderer | null = null;
@@ -280,6 +323,14 @@ function StreamTile({
         let healthyFramesSinceRecovery = 0;
         let totalDecodeQueueDrops = 0;
         let peakDecodeQueueSize = 0;
+        let lastQueueSize = 0;
+        let videoBytesInInterval = 0;
+        let audioBytesInInterval = 0;
+        let lastStatsTick = performance.now();
+        let smoothedVideoKbps = 0;
+        let smoothedAudioKbps = 0;
+        let h264ForceSoftware = cachedH264HwFailed;
+        let liveSwitchPendingFirstFrame = false;
         let seenKeyframe = false;
         let loggedFirstFrame = false;
         let triggeredFallback = false;
@@ -295,8 +346,29 @@ function StreamTile({
         let firstFrameTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
         let earlyHealthTimer: ReturnType<typeof setTimeout> | null = null;
         let h264SwitchTimer: ReturnType<typeof setTimeout> | null = null;
-        let stallTimer: ReturnType<typeof setInterval> | null = null;
+        let statsTimer: ReturnType<typeof setInterval> | null = null;
         let healthTimer: ReturnType<typeof setInterval> | null = null;
+
+        const syncLatestStatsSnapshot = () => {
+            const snap: LiveStreamStats = {
+                width: lastW,
+                height: lastH,
+                fps: lastFpsVal,
+                videoKbps: smoothedVideoKbps,
+                audioKbps: smoothedAudioKbps,
+                codec: activeDecoderCodec,
+                hwAccelMode:
+                    activeDecoderCodec.startsWith("avc1.") && h264ForceSoftware ? "SW Fallback" : "HW Preferred",
+                decodeDrops: totalDecodeQueueDrops,
+                decodeQueueSize: lastQueueSize,
+                recoveries: totalRecoveries,
+            };
+            latestStatsRef.current = snap;
+            if (showInfoRef.current) {
+                setStreamStats(snap);
+            }
+        };
+        syncLatestStatsSnapshot();
 
         const thumbCanvas = document.createElement("canvas");
         thumbCanvas.width = THUMB_W;
@@ -320,9 +392,9 @@ function StreamTile({
                 clearTimeout(h264SwitchTimer);
                 h264SwitchTimer = null;
             }
-            if (stallTimer) {
-                clearInterval(stallTimer);
-                stallTimer = null;
+            if (statsTimer) {
+                clearInterval(statsTimer);
+                statsTimer = null;
             }
             if (healthTimer) {
                 clearInterval(healthTimer);
@@ -438,7 +510,8 @@ function StreamTile({
                     }
                     renderer.draw(frame, scaleModeRef.current);
 
-                    if (frame.displayHeight !== lastH) {
+                    if (frame.displayHeight !== lastH || frame.displayWidth !== lastW) {
+                        lastW = frame.displayWidth;
                         lastH = frame.displayHeight;
                         lastDimsStr = `${frame.displayWidth}x${frame.displayHeight}`;
                         setHeightP(frame.displayHeight);
@@ -551,14 +624,38 @@ function StreamTile({
             return false;
         };
 
-        const createDecoder = (): VideoDecoder | null => {
+        const tryH264SoftwareFallback = (reason: string): boolean => {
+            if (closed || !activeDecoderCodec.startsWith("avc1.") || h264ForceSoftware) {
+                return false;
+            }
+            h264ForceSoftware = true;
+            cachedH264HwFailed = true;
+            logger.warn("H.264 hardware decoder failed, falling back to software decoding:", reason);
+            pacer.clear();
+            seenKeyframe = false;
+            recoveries = 0;
+            healthyFramesSinceRecovery = 0;
             try {
-                const dec = new VideoDecoder({
+                if (decoder && decoder.state !== "closed") decoder.close();
+            } catch {
+                // ignore
+            }
+            decoder = createDecoder();
+            syncLatestStatsSnapshot();
+            return decoder !== null;
+        };
+
+        const createDecoder = (): VideoDecoder | null => {
+            if (closed) return null;
+            let dec: VideoDecoder | null = null;
+            try {
+                dec = new VideoDecoder({
                     output(frame) {
                         if (closed || decoder !== dec) {
                             frame.close();
                             return;
                         }
+                        liveSwitchPendingFirstFrame = false;
                         if (firstFrameTimeoutTimer) {
                             clearTimeout(firstFrameTimeoutTimer);
                             firstFrameTimeoutTimer = null;
@@ -587,13 +684,20 @@ function StreamTile({
                         logger.warn("VideoDecoder error:", err);
                         pacer.clear();
                         try {
-                            if (dec.state !== "closed") dec.close();
+                            if (dec && dec.state !== "closed") dec.close();
                         } catch {
                             // ignore
                         }
                         seenKeyframe = false;
                         healthyFramesSinceRecovery = 0;
-                        if (requestedH264) return;
+                        if (requestedH264 || closed) return;
+                        if (
+                            activeDecoderCodec.startsWith("avc1.") &&
+                            (liveSwitchPendingFirstFrame || !loggedFirstFrame || recoveries >= 2)
+                        ) {
+                            if (tryH264SoftwareFallback(err.message)) return;
+                            if (closed) return;
+                        }
                         if (recoveries < MAX_DECODER_RECOVERIES) {
                             recoveries++;
                             totalRecoveries++;
@@ -608,12 +712,23 @@ function StreamTile({
                 });
                 dec.configure({
                     codec: activeDecoderCodec,
-                    hardwareAcceleration: activeDecoderCodec.startsWith("avc1.") ? "no-preference" : "prefer-hardware",
+                    hardwareAcceleration:
+                        activeDecoderCodec.startsWith("avc1.") && h264ForceSoftware
+                            ? "no-preference"
+                            : "prefer-hardware",
                     optimizeForLatency: true,
                 });
                 return dec;
             } catch (err) {
+                try {
+                    if (dec && dec.state !== "closed") dec.close();
+                } catch {
+                    // ignore
+                }
                 const msg = `Failed to configure video decoder: ${err instanceof Error ? err.message : String(err)}`;
+                if (tryH264SoftwareFallback(msg)) {
+                    return decoder;
+                }
                 logger.error(msg, err);
                 if (!handleHevcFailure(msg)) {
                     failFatal(msg);
@@ -634,6 +749,7 @@ function StreamTile({
 
         const feedEncodedFrame = (payload: Uint8Array, isKey: boolean, timestampUs: number) => {
             if (closed || requestedH264) return;
+            videoBytesInInterval += payload.byteLength;
             if (!seenKeyframe) {
                 if (!isKey) return;
                 seenKeyframe = true;
@@ -643,6 +759,7 @@ function StreamTile({
                 return;
             }
             const qSize = decoder.decodeQueueSize;
+            lastQueueSize = qSize;
             if (qSize > peakDecodeQueueSize) {
                 peakDecodeQueueSize = qSize;
             }
@@ -669,12 +786,20 @@ function StreamTile({
                 } catch {
                     // ignore
                 }
+                const errDetail = decErr instanceof Error ? decErr.message : String(decErr);
+                if (
+                    activeDecoderCodec.startsWith("avc1.") &&
+                    (liveSwitchPendingFirstFrame || !loggedFirstFrame || recoveries >= 2)
+                ) {
+                    if (tryH264SoftwareFallback(errDetail)) return;
+                    if (closed) return;
+                }
                 if (recoveries < MAX_DECODER_RECOVERIES) {
                     recoveries++;
                     totalRecoveries++;
                     decoder = createDecoder();
                 } else {
-                    const errMsg = `Decoder error: ${decErr instanceof Error ? decErr.message : String(decErr)}`;
+                    const errMsg = `Decoder error: ${errDetail}`;
                     if (!handleHevcFailure(errMsg)) {
                         failFatal(errMsg);
                     }
@@ -682,13 +807,37 @@ function StreamTile({
             }
         };
 
-        stallTimer = setInterval(() => {
-            if (closed || lastFrameAt === 0) return;
-            if (performance.now() - lastFrameAt > 2000) {
+        statsTimer = setInterval(() => {
+            if (closed) return;
+            const now = performance.now();
+            if (lastFrameAt > 0 && now - lastFrameAt > 2000) {
                 lastFpsVal = 0;
                 setFps(0);
             }
-        }, 1500);
+            const elapsedSec = Math.max(0.25, (now - lastStatsTick) / 1000);
+            const rawVideoKbps = (videoBytesInInterval * 8) / (elapsedSec * 1000);
+            const rawAudioKbps = (audioBytesInInterval * 8) / (elapsedSec * 1000);
+            videoBytesInInterval = 0;
+            audioBytesInInterval = 0;
+            lastStatsTick = now;
+
+            smoothedVideoKbps =
+                rawVideoKbps <= 0
+                    ? 0
+                    : smoothedVideoKbps <= 0
+                      ? Math.round(rawVideoKbps)
+                      : Math.round(smoothedVideoKbps * 0.55 + rawVideoKbps * 0.45);
+            smoothedAudioKbps =
+                rawAudioKbps <= 0
+                    ? 0
+                    : smoothedAudioKbps <= 0
+                      ? Math.round(rawAudioKbps)
+                      : Math.round(smoothedAudioKbps * 0.55 + rawAudioKbps * 0.45);
+            if (decoder && decoder.state === "configured") {
+                lastQueueSize = decoder.decodeQueueSize;
+            }
+            syncLatestStatsSnapshot();
+        }, 1000);
 
         healthTimer = setInterval(() => {
             emitStreamHealth(false);
@@ -698,6 +847,7 @@ function StreamTile({
             unsubscribeRtcFrames = tile.webrtcViewer.subscribeFrames(feedEncodedFrame);
             if (!tile.isPreview && audioPlayer && tile.webrtcViewer.subscribeAudio) {
                 unsubscribeRtcAudio = tile.webrtcViewer.subscribeAudio((payload, tsUs) => {
+                    audioBytesInInterval += payload.byteLength;
                     audioPlayer?.feedOpusPacket(payload, tsUs);
                 });
             }
@@ -744,6 +894,7 @@ function StreamTile({
 
                             const payload = pending.subarray(FRAME_HEADER_BYTES, payloadLen);
                             if ((flags & FRAME_FLAG_AUDIO) !== 0) {
+                                audioBytesInInterval += payload.byteLength;
                                 if (!tile.isPreview && audioPlayer) {
                                     audioPlayer.feedOpusPacket(payload.slice(), timestampUs);
                                 }
@@ -755,6 +906,7 @@ function StreamTile({
                                 if (pktCodec === DEFAULT_H264_CODEC) {
                                     logger.info("Detected live H.264 switch on HTTP stream bridge; reconfiguring VideoDecoder.");
                                     activeDecoderCodec = DEFAULT_H264_CODEC;
+                                    liveSwitchPendingFirstFrame = true;
                                     pacer.clear();
                                     seenKeyframe = false;
                                     recoveries = 0;
@@ -765,6 +917,7 @@ function StreamTile({
                                         // ignore
                                     }
                                     decoder = createDecoder();
+                                    syncLatestStatsSnapshot();
                                 } else {
                                     // One-way HEVC -> H.264 transition: drop trailing pre-switch HEVC frames
                                     pending.consume(FRAME_HEADER_BYTES + payloadLen);
@@ -835,6 +988,24 @@ function StreamTile({
           ? "Unmute Stream"
           : "Mute Stream";
 
+    const activeStats = showInfo ? (streamStats ?? latestStatsRef.current) : null;
+    const statsCodecStr = activeStats?.codec ?? effectiveCodec;
+    const statsIsH264 = statsCodecStr.startsWith("avc1.");
+    const statsQualityPreset = tile.meta.quality as StreamQualityPreset | undefined;
+    const statsBitrateCapKbps = statsQualityPreset ? QUALITY_MAXRATE_KBPS[statsQualityPreset] : null;
+    const statsBitrateText = activeStats
+        ? activeStats.videoKbps > 0
+            ? `${formatBitrateKbps(activeStats.videoKbps)} VBR${statsBitrateCapKbps ? ` (cap ${Math.round(statsBitrateCapKbps / 1000)} Mbps)` : ""}`
+            : statsBitrateCapKbps
+              ? `Measuring… (cap ${Math.round(statsBitrateCapKbps / 1000)} Mbps VBR)`
+              : "Measuring…"
+        : "—";
+    const statsAudioText = !hostHasAudio
+        ? "Off"
+        : activeStats && activeStats.audioKbps > 0
+          ? `Opus ~${Math.round(activeStats.audioKbps)} kbps`
+          : "Opus 48 kHz";
+
     return (
         <div
             ref={tileRef}
@@ -842,6 +1013,49 @@ function StreamTile({
             onDoubleClick={toggleFullscreen}
         >
             <canvas ref={canvasRef} className="vc-p2p-tile-canvas" />
+
+            {showInfo && activeStats && (
+                <div
+                    className="vc-p2p-stats-hud"
+                    onClick={e => e.stopPropagation()}
+                    onDoubleClick={e => e.stopPropagation()}
+                >
+                    <div className="vc-p2p-stats-header">Stream Info</div>
+                    <div className="vc-p2p-stats-grid">
+                        <span className="vc-p2p-stats-label">Codec</span>
+                        <span className="vc-p2p-stats-value">
+                            {statsIsH264 ? "H.264 (AVC)" : "H.265 (HEVC)"} · {activeStats.hwAccelMode}
+                        </span>
+                        <span className="vc-p2p-stats-label">Resolution</span>
+                        <span className="vc-p2p-stats-value">
+                            {activeStats.width > 0 && activeStats.height > 0
+                                ? `${activeStats.width}×${activeStats.height}`
+                                : "Connecting…"}
+                            {` @ ${activeStats.fps} / ${tile.meta.fps || 60} FPS`}
+                        </span>
+                        <span className="vc-p2p-stats-label">Video Bitrate</span>
+                        <span className="vc-p2p-stats-value">{statsBitrateText}</span>
+                        <span className="vc-p2p-stats-label">Audio</span>
+                        <span className="vc-p2p-stats-value">{statsAudioText}</span>
+                        {statsQualityPreset && (
+                            <>
+                                <span className="vc-p2p-stats-label">Quality Preset</span>
+                                <span className="vc-p2p-stats-value">
+                                    {QUALITY_LABELS[statsQualityPreset] ?? statsQualityPreset}
+                                </span>
+                            </>
+                        )}
+                        <span className="vc-p2p-stats-label">Transport</span>
+                        <span className="vc-p2p-stats-value">
+                            {formatTransportStat(effectiveTier, rtcMeta?.rttMs ?? null)}
+                        </span>
+                        <span className="vc-p2p-stats-label">Drops / Queue</span>
+                        <span className="vc-p2p-stats-value">
+                            {`Net: ${tile.webrtcViewer?.droppedFramesCount ?? 0} · Dec: ${activeStats.decodeDrops} (q: ${activeStats.decodeQueueSize}) · Rec: ${activeStats.recoveries}`}
+                        </span>
+                    </div>
+                </div>
+            )}
 
             {!connected && !error && (
                 <div className="vc-p2p-tile-center">
@@ -971,6 +1185,20 @@ function StreamTile({
                     }}
                 >
                     {scaleMode === "native" ? "1:1 Pixels" : "Fit"}
+                </Button>
+                <Button
+                    size="small"
+                    variant={showInfo ? "primary" : "secondary"}
+                    onClick={e => {
+                        e.stopPropagation();
+                        const next = !showInfo;
+                        setShowInfo(next);
+                        if (next && latestStatsRef.current) {
+                            setStreamStats(latestStatsRef.current);
+                        }
+                    }}
+                >
+                    Info
                 </Button>
                 <Button size="small" variant="secondary" onClick={toggleFullscreen}>
                     {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}

@@ -65,12 +65,14 @@ import {
     type StreamLatencyMode,
     type StreamMeta,
     type StreamQualityPreset,
+    type StreamResolutionPreset,
     type TelemetryEvent,
     type VideoCodecKind,
     type VideoEncoderKind,
     type WatchedStreamStatus,
     type WatchStreamOptions,
     type WebRtcWatchOptions,
+    computeScaledDimensions,
 } from "./protocol";
 
 const MAX_VIEWERS = 8;
@@ -89,6 +91,7 @@ const JOIN_POLL_MS = 600;
 const ACCEPT_TIMEOUT_MS = 15_000;
 
 const QUALITY_PROFILES: Record<StreamQualityPreset, { cq: number; maxrateKbps: number }> = {
+    very_low: { cq: 28, maxrateKbps: 4_000 },
     low: { cq: 24, maxrateKbps: 7_000 },
     balanced: { cq: 20, maxrateKbps: 12_000 },
     high: { cq: 16, maxrateKbps: 20_000 },
@@ -1160,7 +1163,20 @@ export class P2PStreamEngine {
             if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
 
             let currentQuality: StreamQualityPreset =
-                opts.quality === "low" || opts.quality === "balanced" || opts.quality === "ultra" ? opts.quality : "high";
+                opts.quality === "very_low" ||
+                opts.quality === "low" ||
+                opts.quality === "balanced" ||
+                opts.quality === "ultra"
+                    ? opts.quality
+                    : "high";
+            const resolutionPreset: StreamResolutionPreset =
+                opts.resolution === "720p" ||
+                opts.resolution === "1080p" ||
+                opts.resolution === "1440p" ||
+                opts.resolution === "4k"
+                    ? opts.resolution
+                    : "native";
+            const scaledTarget = computeScaledDimensions(opts.sourceWidth, opts.sourceHeight, resolutionPreset);
             const latencyMode: StreamLatencyMode =
                 opts.latencyMode === "max_fidelity" ? "max_fidelity" : "low_latency";
             const srtLatencyUs = latencyMode === "max_fidelity" ? SRT_LATENCY_FIDELITY_US : SRT_LATENCY_LOW_US;
@@ -1199,7 +1215,7 @@ export class P2PStreamEngine {
             type CaptureBackendKind = "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override";
             const initialBackend: CaptureBackendKind = this.callbacks.captureInputOverride
                 ? "override"
-                : process.platform === "win32" && sourceKind === "screen" && caps.ddagrabWorking
+                : process.platform === "win32" && sourceKind === "screen" && caps.ddagrabWorking && (!scaledTarget?.scaled || !caps.hasGfxcapture)
                   ? "ddagrab"
                   : process.platform === "win32" && caps.hasGfxcapture
                     ? "gfxcapture"
@@ -1242,7 +1258,10 @@ export class P2PStreamEngine {
                     caps,
                     backend,
                     opts.monitorBounds,
-                    codecOverride ?? currentVideoCodec
+                    codecOverride ?? currentVideoCodec,
+                    resolutionPreset,
+                    opts.sourceWidth,
+                    opts.sourceHeight
                 );
                 const spawned = this.spawnFfmpeg(
                     caps.binaryPath,
@@ -1517,6 +1536,7 @@ export class P2PStreamEngine {
                 height: 0,
                 fps,
                 quality: currentQuality,
+                resolutionPreset,
                 hasIpv6: canUseSrt,
                 hasAudio: audioEnabled,
                 audioCodec: audioEnabled ? "opus" : undefined,
@@ -1848,8 +1868,15 @@ export class P2PStreamEngine {
         caps: FfmpegCapabilities,
         captureBackend: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override",
         monitorBounds?: CaptureBounds,
-        videoCodec: VideoCodecKind = "hevc"
+        videoCodec: VideoCodecKind = "hevc",
+        resolution: StreamResolutionPreset = "native",
+        sourceWidth?: number,
+        sourceHeight?: number
     ): { args: string[]; zeroCopy: boolean } {
+        const scaledTarget = computeScaledDimensions(sourceWidth, sourceHeight, resolution);
+        const cpuScaleExpr = scaledTarget?.scaled
+            ? `scale=w='min(iw,${scaledTarget.width})':h='min(ih,${scaledTarget.height})':force_original_aspect_ratio=decrease:force_divisible_by=2:out_color_matrix=bt709:out_range=tv:flags=bilinear`
+            : "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear";
         const isFidelity = latencyMode === "max_fidelity";
         const isH264 = videoCodec === "h264";
         const mappedEncoder = isH264 ? mapEncoderForCodec(encoder, "h264") : encoder;
@@ -1891,7 +1918,7 @@ export class P2PStreamEngine {
         } else if (captureBackend === "ddagrab") {
             const baseFilter = `ddagrab=output_idx=${monitorIdx}:framerate=${capturePollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1,${vfrSelectFilter}`;
             useVfrOutput = true;
-            if (actualEncoder !== "libx264" && caps.directD3d11DdagrabEncoders.includes(encoder)) {
+            if (!scaledTarget?.scaled && actualEncoder !== "libx264" && caps.directD3d11DdagrabEncoders.includes(encoder)) {
                 inputArgs = ["-filter_complex", baseFilter];
                 needYuv420pFlag = false;
                 zeroCopy = true;
@@ -1900,15 +1927,18 @@ export class P2PStreamEngine {
                     acceptsBgraDirectly || actualEncoder === "hevc_qsv" || actualEncoder === "h264_qsv" ? "nv12" : "yuv420p";
                 inputArgs = [
                     "-filter_complex",
-                    `${baseFilter},hwdownload,format=bgra,scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear,format=${targetPixFmt}`,
+                    `${baseFilter},hwdownload,format=bgra,${cpuScaleExpr},format=${targetPixFmt}`,
                 ];
                 needYuv420pFlag = false;
             }
         } else if (captureBackend === "gfxcapture") {
             // Windows Graphics Capture (FFmpeg 8.1+): capture VFR (only encoding changed frames)
-            // with fixed-function bilinear scaling instead of 16-tap bicubic shaders on 99%-GPU games.
+            // with fixed-function bilinear scaling (and optional GPU downscale) on 99%-GPU games.
             const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
-            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${capturePollFps}:width=-2:height=-2:resize_mode=scale_aspect:scale_mode=bilinear,${vfrSelectFilter}`;
+            const gfxSizeOpt = scaledTarget?.scaled
+                ? `width=${scaledTarget.width}:height=${scaledTarget.height}`
+                : "width=-2:height=-2";
+            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${capturePollFps}:${gfxSizeOpt}:resize_mode=scale_aspect:scale_mode=bilinear,${vfrSelectFilter}`;
             useVfrOutput = true;
             if (actualEncoder !== "libx264" && caps.directD3d11Encoders.includes(encoder)) {
                 inputArgs = ["-filter_complex", baseFilter];
@@ -1933,12 +1963,12 @@ export class P2PStreamEngine {
                     "-framerate", String(fps),
                     "-draw_mouse", "1",
                     "-i", `hwnd=${windowHwnd}`,
-                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear,format=yuv420p",
+                    "-vf", `${cpuScaleExpr},format=yuv420p`,
                 ];
             } else {
                 inputArgs = [
                     "-filter_complex",
-                    `ddagrab=output_idx=${monitorIdx}:framerate=${fps},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bilinear,format=yuv420p`,
+                    `ddagrab=output_idx=${monitorIdx}:framerate=${fps},hwdownload,format=bgra,${cpuScaleExpr},format=yuv420p`,
                 ];
             }
         } else {
@@ -1962,12 +1992,12 @@ export class P2PStreamEngine {
             if (actualEncoder === "hevc_vaapi" || actualEncoder === "h264_vaapi") {
                 x11Args.push(
                     "-vf",
-                    "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear,format=nv12,hwupload"
+                    `${cpuScaleExpr},format=nv12,hwupload`
                 );
             } else {
                 x11Args.push(
                     "-vf",
-                    "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear,format=yuv420p"
+                    `${cpuScaleExpr},format=yuv420p`
                 );
             }
             inputArgs = x11Args;

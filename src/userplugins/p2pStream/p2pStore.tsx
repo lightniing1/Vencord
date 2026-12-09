@@ -41,6 +41,7 @@ import {
     type StreamLatencyMode,
     type StreamMeta,
     type StreamQualityPreset,
+    type StreamResolutionPreset,
     type TelemetryEvent,
     type VideoCodecKind,
     type VideoEncoderKind,
@@ -105,6 +106,7 @@ export interface P2PSettingsSnapshot {
     groupKey: string;
     defaultFps: number;
     defaultQuality: StreamQualityPreset;
+    defaultResolution: StreamResolutionPreset;
     defaultLatencyMode: StreamLatencyMode;
     encoder: VideoEncoderKind;
     defaultShareAudio: boolean;
@@ -323,6 +325,7 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
                         .getStatus()
                         .then(s => {
                             localStatus = s;
+                            syncDiscordStores();
                         })
                         .catch(() => {});
                 }
@@ -447,7 +450,7 @@ function computeStageFingerprint(channelId: string | null): string {
     if (snap.tiles.length === 0 && snap.unwatchedRemotes.length === 0) return "";
     return JSON.stringify({
         c: channelId,
-        t: snap.tiles.map(t => [t.id, t.playerUrl ?? "rtc", t.meta.sourceName, t.meta.codec]),
+        t: snap.tiles.map(t => [t.id, t.playerUrl ?? "rtc", t.meta.sourceName, t.meta.codec, t.meta.quality]),
         u: snap.unwatchedRemotes.map(r => [r.streamId, r.meta.sourceName]),
     });
 }
@@ -883,6 +886,11 @@ function startWebRtcViewerTile(
         negotiateWatch: opts => nativeApi!.negotiateWebRtcWatch(opts),
         cancelWatch: sid => void nativeApi?.cancelWebRtcWatch(sid).catch(() => {}),
         onQualityDowngraded: toQuality => {
+            const cur = webrtcViewers.get(target.streamId);
+            if (cur?.viewer === viewer && cur.streamMeta.quality !== toQuality) {
+                cur.streamMeta = { ...cur.streamMeta, quality: toQuality };
+                syncDiscordStores();
+            }
             notifyViewerQualityDowngraded(target.streamId, target.meta.streamerName, toQuality);
         },
         onCodecSwitched: codecString => {
@@ -1264,6 +1272,12 @@ function handleVoiceChannelChange() {
             const actionGen = broadcastActionGen;
             const s = await nativeApi.getStatus();
             if (gen !== pollGen || actionGen !== broadcastActionGen) return;
+            for (const w of s.watched) {
+                const knownQuality = lastKnownWatchedQuality.get(w.streamId);
+                if (knownQuality) {
+                    w.streamMeta = { ...w.streamMeta, quality: knownQuality };
+                }
+            }
             localStatus = s;
 
             if (s.lastError && s.lastError !== lastLoggedEngineError) {
@@ -1382,6 +1396,14 @@ function handleVoiceChannelChange() {
                         Boolean(localStatus?.watched.some(w => w.streamId === remote.streamId));
                     if (!isWatching) continue;
                     if (remote.meta.quality) {
+                        const rtcWatched = webrtcViewers.get(remote.streamId);
+                        if (rtcWatched && rtcWatched.streamMeta.quality !== remote.meta.quality) {
+                            rtcWatched.streamMeta = { ...rtcWatched.streamMeta, quality: remote.meta.quality };
+                        }
+                        const srtWatched = localStatus?.watched.find(w => w.streamId === remote.streamId);
+                        if (srtWatched && srtWatched.streamMeta.quality !== remote.meta.quality) {
+                            srtWatched.streamMeta = { ...srtWatched.streamMeta, quality: remote.meta.quality };
+                        }
                         const prev = lastKnownWatchedQuality.get(remote.streamId);
                         if (!prev) {
                             lastKnownWatchedQuality.set(remote.streamId, remote.meta.quality);
@@ -1391,6 +1413,8 @@ function handleVoiceChannelChange() {
                                 remote.meta.streamerName,
                                 remote.meta.quality
                             );
+                        } else {
+                            lastKnownWatchedQuality.set(remote.streamId, remote.meta.quality);
                         }
                     }
                     if (remote.meta.codec) {
@@ -1580,10 +1604,11 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
             defaultFps={cfg.defaultFps}
             defaultEncoder={cfg.encoder}
             defaultQuality={cfg.defaultQuality}
+            defaultResolution={cfg.defaultResolution}
             defaultLatencyMode={cfg.defaultLatencyMode}
             defaultShareAudio={cfg.defaultShareAudio}
             audioBitrateKbps={cfg.audioBitrateKbps}
-            onConfirm={async (source, fps, encoder, quality, latencyMode, shareAudio) => {
+            onConfirm={async (source, fps, encoder, quality, resolution, latencyMode, shareAudio) => {
                 if (!nativeApi || busy || currentVoiceChannelId !== targetChannelId) return;
                 const latestCfg = settingsGetter?.() ?? cfg;
                 busy = true;
@@ -1597,6 +1622,7 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                     fps,
                     encoder,
                     quality,
+                    resolution,
                     latencyMode,
                     shareAudio,
                     audioBitrateKbps: latestCfg.audioBitrateKbps,
@@ -1633,6 +1659,9 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                         fps,
                         encoder,
                         quality,
+                        resolution,
+                        sourceWidth: source.bounds?.width ?? source.width,
+                        sourceHeight: source.bounds?.height ?? source.height,
                         latencyMode,
                         enableAudio: shareAudio,
                         audioBitrateKbps: latestCfg.audioBitrateKbps,
