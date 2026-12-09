@@ -25,9 +25,12 @@ export interface RoomPresenceClientOptions {
     decrypt: (raw: RawEncryptedStreamRecord[]) => Promise<ActiveStreamInfo[]>;
     pollHttp: () => Promise<ActiveStreamInfo[]>;
     onStreams: (streams: ActiveStreamInfo[], source: "ws" | "http") => void;
+    onFallback?: (reason: string) => void;
     httpFallbackIntervalMs: number;
+    connectTimeoutMs?: number;
     pingIntervalMs?: number;
     pongTimeoutMs?: number;
+    reconnectBackoffMs?: readonly number[];
     webSocketFactory?: (url: string, protocols: string[]) => PresenceWebSocketLike;
 }
 
@@ -40,24 +43,30 @@ const RECONNECT_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000] as const;
  */
 export class RoomPresenceClient {
     private readonly opts: RoomPresenceClientOptions;
+    private readonly connectTimeoutMs: number;
     private readonly pingIntervalMs: number;
     private readonly pongTimeoutMs: number;
+    private readonly reconnectBackoffMs: readonly number[];
     private ws: PresenceWebSocketLike | null = null;
+    private connectTimer: ReturnType<typeof setTimeout> | null = null;
     private pingTimer: ReturnType<typeof setInterval> | null = null;
     private pongTimer: ReturnType<typeof setTimeout> | null = null;
     private stableTimer: ReturnType<typeof setTimeout> | null = null;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     private httpTimer: ReturnType<typeof setTimeout> | null = null;
     private backoffIdx = 0;
-    private gen = 0;
+    private wsGen = 0;
+    private httpGen = 0;
     private msgSeq = 0;
     private closed = false;
     private inHttpFallback = false;
 
     constructor(opts: RoomPresenceClientOptions) {
         this.opts = opts;
+        this.connectTimeoutMs = opts.connectTimeoutMs ?? 8_000;
         this.pingIntervalMs = opts.pingIntervalMs ?? 45_000;
         this.pongTimeoutMs = opts.pongTimeoutMs ?? 15_000;
+        this.reconnectBackoffMs = opts.reconnectBackoffMs ?? RECONNECT_BACKOFF_MS;
     }
 
     start(): void {
@@ -66,6 +75,10 @@ export class RoomPresenceClient {
     }
 
     private clearWsTimers(): void {
+        if (this.connectTimer) {
+            clearTimeout(this.connectTimer);
+            this.connectTimer = null;
+        }
         if (this.pingTimer) {
             clearInterval(this.pingTimer);
             this.pingTimer = null;
@@ -93,29 +106,38 @@ export class RoomPresenceClient {
     }
 
     private stopHttpFallback(): void {
+        if (!this.inHttpFallback && !this.httpTimer) return;
         this.inHttpFallback = false;
+        this.httpGen++;
         if (this.httpTimer) {
             clearTimeout(this.httpTimer);
             this.httpTimer = null;
         }
     }
 
-    private enterHttpFallback(myGen: number): void {
-        if (this.closed || myGen !== this.gen) return;
-        if (this.inHttpFallback) return;
+    private enterHttpFallback(reason: string): void {
+        if (this.closed || this.inHttpFallback) return;
         this.inHttpFallback = true;
+        const myHttpGen = ++this.httpGen;
+
+        try {
+            this.opts.onFallback?.(reason);
+        } catch {
+            // ignore callback errors
+        }
 
         const tick = async () => {
-            if (this.closed || myGen !== this.gen || !this.inHttpFallback) return;
+            if (this.closed || !this.inHttpFallback || myHttpGen !== this.httpGen) return;
             try {
                 const list = await this.opts.pollHttp();
-                if (this.closed || myGen !== this.gen || !this.inHttpFallback) return;
+                if (this.closed || !this.inHttpFallback || myHttpGen !== this.httpGen) return;
                 this.opts.onStreams(list, "http");
             } catch {
                 // Keep retrying until WS reconnects or client closes
             } finally {
-                if (!this.closed && myGen === this.gen && this.inHttpFallback) {
+                if (!this.closed && this.inHttpFallback && myHttpGen === this.httpGen) {
                     this.httpTimer = setTimeout(() => {
+                        this.httpTimer = null;
                         void tick();
                     }, this.opts.httpFallbackIntervalMs);
                 }
@@ -125,13 +147,15 @@ export class RoomPresenceClient {
         void tick();
     }
 
-    private scheduleReconnect(myGen: number): void {
-        if (this.closed || myGen !== this.gen || this.reconnectTimer) return;
-        const delayMs = RECONNECT_BACKOFF_MS[Math.min(this.backoffIdx, RECONNECT_BACKOFF_MS.length - 1)];
-        this.backoffIdx = Math.min(this.backoffIdx + 1, RECONNECT_BACKOFF_MS.length - 1);
+    private scheduleReconnect(myWsGen: number): void {
+        if (this.closed || myWsGen !== this.wsGen || this.reconnectTimer) return;
+        const schedule =
+            this.reconnectBackoffMs.length > 0 ? this.reconnectBackoffMs : RECONNECT_BACKOFF_MS;
+        const delayMs = schedule[Math.min(this.backoffIdx, schedule.length - 1)];
+        this.backoffIdx = Math.min(this.backoffIdx + 1, schedule.length - 1);
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
-            if (!this.closed && myGen === this.gen) {
+            if (!this.closed && myWsGen === this.wsGen) {
                 this.connectWs();
             }
         }, delayMs);
@@ -141,8 +165,14 @@ export class RoomPresenceClient {
         if (this.opts.webSocketFactory) {
             return this.opts.webSocketFactory(url, protocols);
         }
-        const Ctor = (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => PresenceWebSocketLike })
-            .WebSocket;
+        const Ctor = (
+            globalThis as {
+                WebSocket?: new (
+                    url: string,
+                    protocols?: string | string[],
+                ) => PresenceWebSocketLike;
+            }
+        ).WebSocket;
         if (typeof Ctor !== "function") {
             throw new Error("WebSocket API is unavailable in this environment.");
         }
@@ -151,7 +181,7 @@ export class RoomPresenceClient {
 
     private connectWs(): void {
         if (this.closed) return;
-        const myGen = ++this.gen;
+        const myWsGen = ++this.wsGen;
         this.clearWsTimers();
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
@@ -173,14 +203,23 @@ export class RoomPresenceClient {
         void (async () => {
             try {
                 const session = await this.opts.connect();
-                if (this.closed || myGen !== this.gen) return;
+                if (this.closed || myWsGen !== this.wsGen) return;
 
-                const sock = this.createWebSocket(session.wsUrl, [WS_SUBPROTOCOL, `auth.${session.roomAuth}`]);
+                const sock = this.createWebSocket(session.wsUrl, [
+                    WS_SUBPROTOCOL,
+                    `auth.${session.roomAuth}`,
+                ]);
                 this.ws = sock;
 
                 let handedOffFailure = false;
-                const handleFailure = () => {
-                    if (handedOffFailure || this.closed || myGen !== this.gen || this.ws !== sock) return;
+                const handleFailure = (reason: string) => {
+                    if (
+                        handedOffFailure ||
+                        this.closed ||
+                        myWsGen !== this.wsGen ||
+                        this.ws !== sock
+                    )
+                        return;
                     handedOffFailure = true;
                     this.clearWsTimers();
                     sock.onopen = null;
@@ -193,37 +232,46 @@ export class RoomPresenceClient {
                     } catch {
                         // ignore
                     }
-                    this.enterHttpFallback(myGen);
-                    this.scheduleReconnect(myGen);
+                    this.enterHttpFallback(reason);
+                    this.scheduleReconnect(myWsGen);
                 };
 
+                this.connectTimer = setTimeout(() => {
+                    this.connectTimer = null;
+                    handleFailure("connect_timeout");
+                }, this.connectTimeoutMs);
+
                 sock.onopen = () => {
-                    if (this.closed || myGen !== this.gen || this.ws !== sock) return;
+                    if (this.closed || myWsGen !== this.wsGen || this.ws !== sock) return;
+                    if (this.connectTimer) {
+                        clearTimeout(this.connectTimer);
+                        this.connectTimer = null;
+                    }
                     this.stopHttpFallback();
                     this.stableTimer = setTimeout(() => {
                         this.stableTimer = null;
-                        if (!this.closed && myGen === this.gen && this.ws === sock) {
+                        if (!this.closed && myWsGen === this.wsGen && this.ws === sock) {
                             this.backoffIdx = 0;
                         }
                     }, 5_000);
                     this.pingTimer = setInterval(() => {
-                        if (this.closed || myGen !== this.gen || this.ws !== sock) return;
+                        if (this.closed || myWsGen !== this.wsGen || this.ws !== sock) return;
                         try {
                             sock.send("ping");
                         } catch {
-                            handleFailure();
+                            handleFailure("send_error");
                             return;
                         }
                         if (this.pongTimer) clearTimeout(this.pongTimer);
                         this.pongTimer = setTimeout(() => {
                             this.pongTimer = null;
-                            handleFailure();
+                            handleFailure("pong_timeout");
                         }, this.pongTimeoutMs);
                     }, this.pingIntervalMs);
                 };
 
                 sock.onmessage = ev => {
-                    if (this.closed || myGen !== this.gen || this.ws !== sock) return;
+                    if (this.closed || myWsGen !== this.wsGen || this.ws !== sock) return;
                     if (this.pongTimer) {
                         clearTimeout(this.pongTimer);
                         this.pongTimer = null;
@@ -244,7 +292,12 @@ export class RoomPresenceClient {
                     void this.opts
                         .decrypt(rawRecords)
                         .then(decrypted => {
-                            if (this.closed || myGen !== this.gen || this.ws !== sock || mySeq !== this.msgSeq) {
+                            if (
+                                this.closed ||
+                                myWsGen !== this.wsGen ||
+                                this.ws !== sock ||
+                                mySeq !== this.msgSeq
+                            ) {
                                 return;
                             }
                             this.opts.onStreams(decrypted, "ws");
@@ -254,11 +307,13 @@ export class RoomPresenceClient {
                         });
                 };
 
-                sock.onerror = handleFailure;
-                sock.onclose = handleFailure;
-            } catch {
-                this.enterHttpFallback(myGen);
-                this.scheduleReconnect(myGen);
+                sock.onerror = () => handleFailure("ws_error");
+                sock.onclose = () => handleFailure("ws_close");
+            } catch (err) {
+                if (this.closed || myWsGen !== this.wsGen) return;
+                const reason = err instanceof Error && err.message ? err.message : "connect_error";
+                this.enterHttpFallback(reason);
+                this.scheduleReconnect(myWsGen);
             }
         })();
     }
@@ -266,7 +321,8 @@ export class RoomPresenceClient {
     close(): void {
         if (this.closed) return;
         this.closed = true;
-        this.gen++;
+        this.wsGen++;
+        this.httpGen++;
         this.inHttpFallback = false;
         this.clearAllTimers();
         if (this.ws) {

@@ -5,16 +5,20 @@
  */
 
 import { execFile } from "node:child_process";
+
+import { ConnectSrc, CspPolicies } from "@main/csp";
+import { RendererSettings } from "@main/settings";
 import { app, desktopCapturer, type IpcMainInvokeEvent, screen } from "electron";
+
 import { P2PStreamEngine } from "./engine";
 import {
-    isValidWindowHwnd,
     type ActiveStreamInfo,
     type CaptureSource,
     type CodecSwitchResult,
     type EngineStatus,
     type HardwareCapabilitiesInfo,
     type IceServersResponse,
+    isValidWindowHwnd,
     type LocalPlayerEndpoint,
     type PendingWebRtcJoin,
     type PollStreamOptions,
@@ -31,6 +35,49 @@ import {
 // Singleton engine inside Electron's main process.
 // IMPORTANT: Vencord's `ipcPlugins.ts` registers every named export in `native.ts` via `ipcMain.handle()`.
 // Only export IPC handler functions from this file!
+function allowConnectSrc(source: string): void {
+    const existing = CspPolicies[source];
+    if (!existing) {
+        CspPolicies[source] = [...ConnectSrc];
+    } else if (!existing.includes("connect-src")) {
+        CspPolicies[source] = [...existing, "connect-src"];
+    }
+}
+
+function registerSignalingCsp(urlString?: string): void {
+    allowConnectSrc("wss://*.workers.dev");
+    allowConnectSrc("*.workers.dev");
+    allowConnectSrc("ws://127.0.0.1:*");
+    allowConnectSrc("ws://localhost:*");
+    if (typeof urlString !== "string" || !urlString.trim()) return;
+    try {
+        const parsed = new URL(urlString.trim());
+        if (parsed.protocol === "https:" && parsed.host) {
+            allowConnectSrc(`wss://${parsed.host}`);
+            allowConnectSrc(parsed.origin);
+        } else if (
+            parsed.protocol === "http:" &&
+            (parsed.hostname === "127.0.0.1" ||
+                parsed.hostname === "localhost" ||
+                parsed.hostname === "[::1]")
+        ) {
+            allowConnectSrc(`ws://${parsed.host}`);
+            allowConnectSrc(parsed.origin);
+        }
+    } catch {
+        // ignore invalid URLs
+    }
+}
+
+try {
+    const p2pSettings = RendererSettings.plain.plugins?.P2PStream as
+        | { signalingUrl?: string }
+        | undefined;
+    registerSignalingCsp(p2pSettings?.signalingUrl);
+} catch {
+    registerSignalingCsp();
+}
+
 const engine = new P2PStreamEngine();
 const watchedSenders = new WeakSet<Electron.WebContents>();
 
@@ -41,12 +88,14 @@ function attachSenderTeardown(sender: Electron.WebContents): void {
         engine.stopSync();
     };
     sender.on("did-start-navigation", (navEvent, _url, isInPlace, isMainFrame) => {
-        const mainFrame = typeof isMainFrame === "boolean"
-            ? isMainFrame
-            : (navEvent as unknown as { isMainFrame?: boolean })?.isMainFrame !== false;
-        const inPlace = typeof isInPlace === "boolean"
-            ? isInPlace
-            : Boolean((navEvent as unknown as { isInPlace?: boolean })?.isInPlace);
+        const mainFrame =
+            typeof isMainFrame === "boolean"
+                ? isMainFrame
+                : (navEvent as unknown as { isMainFrame?: boolean })?.isMainFrame !== false;
+        const inPlace =
+            typeof isInPlace === "boolean"
+                ? isInPlace
+                : Boolean((navEvent as unknown as { isInPlace?: boolean })?.isInPlace);
         if (mainFrame && !inPlace) cleanup();
     });
     sender.once("destroyed", cleanup);
@@ -62,7 +111,7 @@ export function getStatus(_: IpcMainInvokeEvent): EngineStatus {
 
 export async function getHardwareCapabilities(
     _: IpcMainInvokeEvent,
-    customPath?: string
+    customPath?: string,
 ): Promise<HardwareCapabilitiesInfo> {
     return engine.getHardwareCapabilities(customPath);
 }
@@ -74,7 +123,7 @@ async function enumerateSources(
     thumbWidth: number,
     thumbHeight: number,
     quality: number,
-    fetchWindowIcons: boolean
+    fetchWindowIcons: boolean,
 ): Promise<CaptureSource[]> {
     const displays = screen.getAllDisplays();
     const primaryDisplay = screen.getPrimaryDisplay();
@@ -101,7 +150,12 @@ async function enumerateSources(
         }));
     }
 
-    const IGNORED_EMPTY_WINDOWS = new Set(["Program Manager", "Windows Input Experience", "Default IME", "MSCTFIME UI"]);
+    const IGNORED_EMPTY_WINDOWS = new Set([
+        "Program Manager",
+        "Windows Input Experience",
+        "Default IME",
+        "MSCTFIME UI",
+    ]);
     const results: CaptureSource[] = [];
     let fallbackScreenIdx = 0;
 
@@ -170,23 +224,25 @@ export async function getCaptureSources(_: IpcMainInvokeEvent): Promise<CaptureS
 
 export async function pollActiveStream(
     _: IpcMainInvokeEvent,
-    opts: PollStreamOptions
+    opts: PollStreamOptions,
 ): Promise<ActiveStreamInfo | null> {
     return engine.pollActiveStream(opts);
 }
 
 export async function pollActiveStreams(
     _: IpcMainInvokeEvent,
-    opts: PollStreamOptions
+    opts: PollStreamOptions,
 ): Promise<ActiveStreamInfo[]> {
     return engine.pollActiveStreams(opts);
 }
 
-async function resolveWin32WindowClientSize(windowHwnd: string): Promise<{ width: number; height: number } | null> {
+async function resolveWin32WindowClientSize(
+    windowHwnd: string,
+): Promise<{ width: number; height: number } | null> {
     if (process.platform !== "win32" || !isValidWindowHwnd(windowHwnd)) return null;
     const hwndDecimal = BigInt(windowHwnd).toString(10);
     const script = [
-        `Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class WR{[StructLayout(LayoutKind.Sequential)]public struct RECT{public int L,T,R,B;}[DllImport("user32.dll")]public static extern bool SetProcessDpiAwarenessContext(IntPtr v);[DllImport("user32.dll")]public static extern bool GetClientRect(IntPtr h,out RECT r);}'`,
+        "Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class WR{[StructLayout(LayoutKind.Sequential)]public struct RECT{public int L,T,R,B;}[DllImport(\"user32.dll\")]public static extern bool SetProcessDpiAwarenessContext(IntPtr v);[DllImport(\"user32.dll\")]public static extern bool GetClientRect(IntPtr h,out RECT r);}'",
         "[void][WR]::SetProcessDpiAwarenessContext([IntPtr](-4))",
         `$r=New-Object WR+RECT;if([WR]::GetClientRect([IntPtr]${hwndDecimal},[ref]$r)){Write-Output "$($r.R-$r.L)x$($r.B-$r.T)"}`,
     ].join("; ");
@@ -208,7 +264,7 @@ async function resolveWin32WindowClientSize(windowHwnd: string): Promise<{ width
                 const width = Number(m[1]);
                 const height = Number(m[2]);
                 resolve(width > 0 && height > 0 ? { width, height } : null);
-            }
+            },
         );
     });
 }
@@ -219,7 +275,7 @@ async function resolveWin32WindowClientSize(windowHwnd: string): Promise<{ width
  */
 export async function startStreaming(
     event: IpcMainInvokeEvent,
-    opts: StartStreamOptions
+    opts: StartStreamOptions,
 ): Promise<EngineStatus> {
     attachSenderTeardown(event.sender);
     const resolved: StartStreamOptions = { ...opts };
@@ -230,7 +286,9 @@ export async function startStreaming(
         (resolved.sourceKind === "window" && typeof resolved.windowHwnd === "string");
 
     if (!alreadyResolved) {
-        const sources = await enumerateSources(240, 135, 65, false).catch(() => [] as CaptureSource[]);
+        const sources = await enumerateSources(240, 135, 65, false).catch(
+            () => [] as CaptureSource[],
+        );
         let matched: CaptureSource | undefined;
 
         if (opts.sourceId) {
@@ -311,7 +369,7 @@ export async function stopPreview(_: IpcMainInvokeEvent): Promise<EngineStatus> 
 
 export async function watchStream(
     event: IpcMainInvokeEvent,
-    opts: WatchStreamOptions
+    opts: WatchStreamOptions,
 ): Promise<EngineStatus> {
     attachSenderTeardown(event.sender);
     return engine.watchStream(opts);
@@ -335,10 +393,15 @@ export async function hasIpv6Connectivity(_: IpcMainInvokeEvent): Promise<boolea
 
 export async function getIceServers(
     _: IpcMainInvokeEvent,
-    opts: PollStreamOptions
+    opts: PollStreamOptions,
 ): Promise<IceServersResponse> {
     if (!opts || typeof opts !== "object") {
-        return { iceServers: [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }], turnEnabled: false };
+        return {
+            iceServers: [
+                { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] },
+            ],
+            turnEnabled: false,
+        };
     }
     return engine.getIceServers(opts);
 }
@@ -346,7 +409,7 @@ export async function getIceServers(
 export async function sendTelemetry(
     _: IpcMainInvokeEvent,
     opts: PollStreamOptions,
-    events: TelemetryEvent[]
+    events: TelemetryEvent[],
 ): Promise<void> {
     if (!opts || typeof opts !== "object" || !Array.isArray(events)) return;
     return engine.sendTelemetry(opts, events);
@@ -358,7 +421,7 @@ export function drainPendingWebRtcJoins(_: IpcMainInvokeEvent): PendingWebRtcJoi
 
 export async function submitWebRtcAnswer(
     _: IpcMainInvokeEvent,
-    opts: { streamId: string; viewerId: string; joinNonce: string; sdpAnswer: string }
+    opts: { streamId: string; viewerId: string; joinNonce: string; sdpAnswer: string },
 ): Promise<void> {
     if (!opts || typeof opts !== "object") {
         throw new Error("Invalid WebRTC answer parameters.");
@@ -366,7 +429,9 @@ export async function submitWebRtcAnswer(
     return engine.submitWebRtcAnswer(opts);
 }
 
-export async function acquireWebRtcFrameBridge(_: IpcMainInvokeEvent): Promise<LocalPlayerEndpoint> {
+export async function acquireWebRtcFrameBridge(
+    _: IpcMainInvokeEvent,
+): Promise<LocalPlayerEndpoint> {
     return engine.acquireWebRtcFrameBridge();
 }
 
@@ -376,7 +441,7 @@ export async function releaseWebRtcFrameBridge(_: IpcMainInvokeEvent): Promise<v
 
 export async function negotiateWebRtcWatch(
     event: IpcMainInvokeEvent,
-    opts: WebRtcWatchOptions
+    opts: WebRtcWatchOptions,
 ): Promise<{ sdpAnswer: string }> {
     if (!opts || typeof opts !== "object") {
         throw new Error("Invalid WebRTC watch parameters.");
@@ -400,22 +465,23 @@ export function switchToH264(_: IpcMainInvokeEvent): CodecSwitchResult {
 
 export function getPresenceSession(
     _: IpcMainInvokeEvent,
-    opts: PresenceRoomOptions
+    opts: PresenceRoomOptions,
 ): PresenceSessionInfo {
+    registerSignalingCsp(opts?.signalingUrl);
     return engine.getPresenceSession(opts);
 }
 
 export function decryptPresenceStreams(
     _: IpcMainInvokeEvent,
     opts: { groupKey: string; scopeId: string },
-    rawList: RawEncryptedStreamRecord[]
+    rawList: RawEncryptedStreamRecord[],
 ): ActiveStreamInfo[] {
     return engine.decryptRoomStreams(opts, rawList);
 }
 
 export async function pollPresenceStreams(
     _: IpcMainInvokeEvent,
-    opts: PresenceRoomOptions
+    opts: PresenceRoomOptions,
 ): Promise<ActiveStreamInfo[]> {
     return engine.pollPresenceStreams(opts);
 }
