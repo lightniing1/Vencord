@@ -40,7 +40,7 @@ import {
     startNativeBridge,
     stopNativeBridge,
     stopWatchingRemoteStream,
-    watchRemoteStream,
+    watchOrJoinRemoteStream,
 } from "./p2pStore";
 import type { AudioBitrateKbps, StreamLatencyMode, StreamQualityPreset, StreamResolutionPreset, VideoEncoderKind } from "./protocol";
 import style from "./styles.css?managed";
@@ -305,7 +305,7 @@ const userContextPatch: NavContextMenuPatchCallback = (children, props: { user?:
                 } else if (info.active && info.streamId) {
                     void stopWatchingRemoteStream(info.streamId);
                 } else if (info.stream) {
-                    void watchRemoteStream(info.stream);
+                    watchOrJoinRemoteStream(info.stream);
                 }
             }}
         />,

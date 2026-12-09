@@ -403,6 +403,7 @@ export interface CaptureSource {
 export interface StreamMeta {
     streamerName: string;
     streamerId: string;
+    channelId?: string;
     sourceName: string;
     sourceKind: CaptureSourceKind;
     /** Small E2E-encrypted JPEG data URL for Discord's native hover-over-LIVE preview popout */
@@ -498,6 +499,8 @@ export interface StartStreamOptions {
     signalingUrl: string;
     groupKey: string;
     channelId: string;
+    guildId?: string | null;
+    guildGroupKey?: string;
     streamerId: string;
     streamerName: string;
     sourceKind: CaptureSourceKind;
@@ -539,8 +542,28 @@ export interface PollStreamOptions {
     channelId: string;
 }
 
+export interface PresenceRoomOptions {
+    signalingUrl: string;
+    groupKey: string;
+    scopeId: string;
+}
+
+export interface PresenceSessionInfo {
+    wsUrl: string;
+    roomId: string;
+    roomAuth: string;
+}
+
+export interface RawEncryptedStreamRecord {
+    streamId: string;
+    streamerId: string;
+    ciphertext: string;
+    updatedAt: number;
+}
+
 const PASSPHRASE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const SCOPE_ID_RE = /^[A-Za-z0-9_:-]{1,64}$/;
 const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const HEVC_CODEC_RE = /^hev1\.[0-9A-Za-z.]{1,32}$/;
 const VIDEO_CODEC_RE = /^(?:hev1|avc1)\.[0-9A-Za-z.]{1,32}$/;
@@ -548,6 +571,10 @@ const HWND_HEX_RE = /^0x[0-9a-fA-F]{1,16}$/;
 
 export function isValidId(value: unknown): value is string {
     return typeof value === "string" && ID_RE.test(value);
+}
+
+export function isValidScopeId(value: unknown): value is string {
+    return typeof value === "string" && SCOPE_ID_RE.test(value);
 }
 
 export function isValidNonce(value: unknown): value is string {

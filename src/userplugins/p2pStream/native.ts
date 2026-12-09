@@ -18,7 +18,10 @@ import {
     type LocalPlayerEndpoint,
     type PendingWebRtcJoin,
     type PollStreamOptions,
+    type PresenceRoomOptions,
+    type PresenceSessionInfo,
     type QualityStepDownResult,
+    type RawEncryptedStreamRecord,
     type StartStreamOptions,
     type TelemetryEvent,
     type WatchStreamOptions,
@@ -393,4 +396,26 @@ export function stepDownQuality(_: IpcMainInvokeEvent): QualityStepDownResult {
 
 export function switchToH264(_: IpcMainInvokeEvent): CodecSwitchResult {
     return engine.switchBroadcastToH264();
+}
+
+export function getPresenceSession(
+    _: IpcMainInvokeEvent,
+    opts: PresenceRoomOptions
+): PresenceSessionInfo {
+    return engine.getPresenceSession(opts);
+}
+
+export function decryptPresenceStreams(
+    _: IpcMainInvokeEvent,
+    opts: { groupKey: string; scopeId: string },
+    rawList: RawEncryptedStreamRecord[]
+): ActiveStreamInfo[] {
+    return engine.decryptRoomStreams(opts, rawList);
+}
+
+export async function pollPresenceStreams(
+    _: IpcMainInvokeEvent,
+    opts: PresenceRoomOptions
+): Promise<ActiveStreamInfo[]> {
+    return engine.pollPresenceStreams(opts);
 }

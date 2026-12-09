@@ -38,6 +38,7 @@ import {
     isValidNonce,
     isValidPassphrase,
     isValidPort,
+    isValidScopeId,
     isValidSdp,
     isValidSignalingUrl,
     isValidVideoCodec,
@@ -62,7 +63,10 @@ import {
     type LocalPlayerEndpoint,
     type PendingWebRtcJoin,
     type PollStreamOptions,
+    type PresenceRoomOptions,
+    type PresenceSessionInfo,
     type QualityStepDownResult,
+    type RawEncryptedStreamRecord,
     type StartStreamOptions,
     type StreamLatencyMode,
     type StreamMeta,
@@ -447,6 +451,7 @@ export class P2PStreamEngine {
     private joinPollTimer: ReturnType<typeof setTimeout> | null = null;
     private activeSignalingUrl: string | null = null;
     private activeRoomKeys: DerivedRoomKeys | null = null;
+    private activeGuildKeys: DerivedRoomKeys | null = null;
     private activeStreamerSecret: string | null = null;
     private previewBridge: LocalHttpBridge | null = null;
     private pendingPreviewPromise: Promise<LocalPlayerEndpoint> | null = null;
@@ -1079,33 +1084,58 @@ export class P2PStreamEngine {
         }
     }
 
-    /** Polls the signaling server for all active P2P streams in this voice channel. */
-    async pollActiveStreams(opts: PollStreamOptions): Promise<ActiveStreamInfo[]> {
+    /** Builds authenticated WebSocket push session info for a channel or `guild:<id>` presence scope. */
+    getPresenceSession(opts: PresenceRoomOptions): PresenceSessionInfo {
+        if (
+            !opts ||
+            typeof opts !== "object" ||
+            typeof opts.signalingUrl !== "string" ||
+            typeof opts.groupKey !== "string" ||
+            !isValidSignalingUrl(opts.signalingUrl) ||
+            opts.groupKey.trim().length < 12 ||
+            !isValidScopeId(opts.scopeId)
+        ) {
+            throw new Error("Invalid presence room parameters.");
+        }
+        const keys = deriveRoomKeys(opts.groupKey, opts.scopeId);
+        const base = new URL(opts.signalingUrl);
+        const wsProto = base.protocol === "http:" ? "ws:" : "wss:";
+        const pathPrefix = base.pathname.replace(/\/+$/, "");
+        return {
+            wsUrl: `${wsProto}//${base.host}${pathPrefix}/rooms/${keys.roomId}/ws`,
+            roomId: keys.roomId,
+            roomAuth: keys.roomAuth,
+        };
+    }
+
+    /** Decrypts and strictly validates raw encrypted stream records from WebSocket push or HTTP poll. */
+    decryptRoomStreams(
+        opts: { groupKey: string; scopeId: string },
+        rawList: RawEncryptedStreamRecord[]
+    ): ActiveStreamInfo[] {
         if (
             !opts ||
             typeof opts !== "object" ||
             typeof opts.groupKey !== "string" ||
-            typeof opts.signalingUrl !== "string" ||
-            typeof opts.channelId !== "string" ||
             opts.groupKey.trim().length < 12 ||
-            !isValidSignalingUrl(opts.signalingUrl)
+            !isValidScopeId(opts.scopeId) ||
+            !Array.isArray(rawList)
         ) {
             return [];
         }
-        const keys = deriveRoomKeys(opts.groupKey, opts.channelId);
-        const res = await this.signalingFetch(opts.signalingUrl, keys, "/streams", { method: "GET" });
-        if (!res.ok) {
-            throw new Error(`Signaling poll failed (HTTP ${res.status}).`);
-        }
-        const data = (await res.json()) as {
-            streams?: Array<{ streamId: string; streamerId: string; ciphertext: string; updatedAt: number }>;
-            stream?: { streamId: string; streamerId: string; ciphertext: string; updatedAt: number } | null;
-        };
-        const rawList = Array.isArray(data.streams) ? data.streams : data.stream ? [data.stream] : [];
+        const keys = deriveRoomKeys(opts.groupKey, opts.scopeId);
         const results: ActiveStreamInfo[] = [];
 
-        for (const item of rawList) {
-            if (!item || !isValidId(item.streamId) || !isValidId(item.streamerId) || typeof item.ciphertext !== "string") {
+        for (const item of rawList.slice(0, 16)) {
+            if (
+                !item ||
+                typeof item !== "object" ||
+                !isValidId(item.streamId) ||
+                !isValidId(item.streamerId) ||
+                typeof item.ciphertext !== "string" ||
+                item.ciphertext.length === 0 ||
+                item.ciphertext.length > 81_920
+            ) {
                 continue;
             }
             try {
@@ -1115,6 +1145,7 @@ export class P2PStreamEngine {
                     continue;
                 }
                 meta.thumbnailDataUrl = sanitizeThumbnail(meta.thumbnailDataUrl);
+                meta.channelId = isValidId(meta.channelId) ? meta.channelId : undefined;
                 if (typeof meta.encoderLabel === "string") {
                     const cleanedLabel = meta.encoderLabel.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 96);
                     meta.encoderLabel = cleanedLabel || undefined;
@@ -1125,13 +1156,51 @@ export class P2PStreamEngine {
                     streamId: item.streamId,
                     streamerId: item.streamerId,
                     meta,
-                    updatedAt: item.updatedAt,
+                    updatedAt: typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) ? item.updatedAt : Date.now(),
                 });
             } catch {
                 // ignore streams failing decryption/validation
             }
         }
         return results;
+    }
+
+    /** Polls the signaling server for all active P2P streams in a channel or `guild:<id>` presence scope. */
+    async pollPresenceStreams(opts: PresenceRoomOptions): Promise<ActiveStreamInfo[]> {
+        if (
+            !opts ||
+            typeof opts !== "object" ||
+            typeof opts.groupKey !== "string" ||
+            typeof opts.signalingUrl !== "string" ||
+            !isValidScopeId(opts.scopeId) ||
+            opts.groupKey.trim().length < 12 ||
+            !isValidSignalingUrl(opts.signalingUrl)
+        ) {
+            return [];
+        }
+        const keys = deriveRoomKeys(opts.groupKey, opts.scopeId);
+        const res = await this.signalingFetch(opts.signalingUrl, keys, "/streams", { method: "GET" });
+        if (!res.ok) {
+            throw new Error(`Signaling poll failed (HTTP ${res.status}).`);
+        }
+        const data = (await res.json()) as {
+            streams?: RawEncryptedStreamRecord[];
+            stream?: RawEncryptedStreamRecord | null;
+        };
+        const rawList = Array.isArray(data.streams) ? data.streams : data.stream ? [data.stream] : [];
+        return this.decryptRoomStreams({ groupKey: opts.groupKey, scopeId: opts.scopeId }, rawList);
+    }
+
+    /** Polls the signaling server for all active P2P streams in this voice channel. */
+    async pollActiveStreams(opts: PollStreamOptions): Promise<ActiveStreamInfo[]> {
+        if (!opts || typeof opts !== "object" || typeof opts.channelId !== "string") {
+            return [];
+        }
+        return this.pollPresenceStreams({
+            signalingUrl: opts.signalingUrl,
+            groupKey: opts.groupKey,
+            scopeId: opts.channelId,
+        });
     }
 
     /** Convenience wrapper returning the first active P2P stream (legacy compatibility). */
@@ -1552,9 +1621,18 @@ export class P2PStreamEngine {
 
             const safeThumb = sanitizeThumbnail(opts.thumbnailDataUrl);
 
+            const guildKeys =
+                opts.guildId &&
+                isValidId(opts.guildId) &&
+                typeof opts.guildGroupKey === "string" &&
+                opts.guildGroupKey.trim().length >= 12
+                    ? deriveRoomKeys(opts.guildGroupKey, `guild:${opts.guildId}`)
+                    : null;
+
             const buildMeta = (): StreamMeta => ({
                 streamerName: opts.streamerName.slice(0, 64),
                 streamerId: opts.streamerId,
+                channelId: opts.channelId,
                 sourceName,
                 sourceKind,
                 thumbnailDataUrl: this.broadcastMeta?.thumbnailDataUrl ?? safeThumb,
@@ -1595,7 +1673,32 @@ export class P2PStreamEngine {
                 if (!res.ok) {
                     throw new Error(`Signaling announce failed (HTTP ${res.status}).`);
                 }
+                if (guildKeys) {
+                    const guildAad = `${guildKeys.roomId}:stream:${streamId}:${opts.streamerId}`;
+                    const guildCiphertext = encryptPayload(guildKeys.encKey, freshMeta, guildAad);
+                    void this.signalingFetch(
+                        opts.signalingUrl,
+                        guildKeys,
+                        "/stream",
+                        {
+                            method: "POST",
+                            body: JSON.stringify({
+                                streamId,
+                                streamerId: opts.streamerId,
+                                ciphertext: guildCiphertext,
+                            }),
+                        },
+                        { "x-streamer-secret": streamerSecret },
+                        abort.signal
+                    ).catch(() => {});
+                }
             };
+
+            this.broadcastStreamId = streamId;
+            this.activeSignalingUrl = opts.signalingUrl;
+            this.activeRoomKeys = keys;
+            this.activeGuildKeys = guildKeys;
+            this.activeStreamerSecret = streamerSecret;
 
             try {
                 await announce();
@@ -1626,13 +1729,9 @@ export class P2PStreamEngine {
 
             this.broadcastActive = true;
             this.broadcastChannelId = opts.channelId;
-            this.broadcastStreamId = streamId;
             this.broadcastSrtLatencyUs = srtLatencyUs;
             this.ipv6 = ipv6;
             this.broadcastMeta = buildMeta();
-            this.activeSignalingUrl = opts.signalingUrl;
-            this.activeRoomKeys = keys;
-            this.activeStreamerSecret = streamerSecret;
             this.relaunchCaptureForQuality = (nextQuality: StreamQualityPreset) => {
                 if (gen !== this.broadcastGen || !this.broadcastActive) return;
                 currentQuality = nextQuality;
@@ -2799,13 +2898,13 @@ export class P2PStreamEngine {
     /** Stops ONLY the outgoing broadcast (and its local preview), leaving watched remote streams active. */
     async stopStreaming(): Promise<EngineStatus> {
         const shouldNotifyDelete =
-            this.broadcastActive &&
-            this.activeSignalingUrl &&
-            this.activeRoomKeys &&
-            this.activeStreamerSecret &&
-            this.broadcastStreamId;
+            Boolean(this.activeSignalingUrl) &&
+            Boolean(this.activeRoomKeys) &&
+            Boolean(this.activeStreamerSecret) &&
+            Boolean(this.broadcastStreamId);
         const delUrl = this.activeSignalingUrl;
         const delKeys = this.activeRoomKeys;
+        const delGuildKeys = this.activeGuildKeys;
         const delSecret = this.activeStreamerSecret;
         const delStreamId = this.broadcastStreamId;
 
@@ -2819,6 +2918,15 @@ export class P2PStreamEngine {
                 { method: "DELETE" },
                 { "x-streamer-secret": delSecret }
             ).catch(() => {});
+            if (delGuildKeys) {
+                this.signalingFetch(
+                    delUrl,
+                    delGuildKeys,
+                    `/stream?streamId=${encodeURIComponent(delStreamId)}`,
+                    { method: "DELETE" },
+                    { "x-streamer-secret": delSecret }
+                ).catch(() => {});
+            }
         }
 
         await Promise.all(kills);
@@ -2887,6 +2995,7 @@ export class P2PStreamEngine {
         this.audioError = null;
         this.activeSignalingUrl = null;
         this.activeRoomKeys = null;
+        this.activeGuildKeys = null;
         this.activeStreamerSecret = null;
     }
 }
