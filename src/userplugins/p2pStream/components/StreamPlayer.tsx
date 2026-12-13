@@ -10,6 +10,7 @@ import { ScreenshareIcon } from "@components/Icons";
 import { Text } from "@components/Text";
 import { Logger } from "@utils/Logger";
 import { MediaEngineStore, React, useEffect, useRef, useState, useStateFromStores } from "@webpack/common";
+
 import {
     getDiscordStreamAudioState,
     P2PAudioPlayer,
@@ -18,6 +19,7 @@ import {
 } from "../audioPlayer";
 import { FramePacer } from "../framePacer";
 import {
+    type ActiveStreamInfo,
     DEFAULT_H264_CODEC,
     DEFAULT_HEVC_CODEC,
     FRAME_FLAG_AUDIO,
@@ -28,7 +30,6 @@ import {
     MAX_FRAME_BYTES,
     QUALITY_LABELS,
     QUALITY_MAXRATE_KBPS,
-    type ActiveStreamInfo,
     type StreamMeta,
     type StreamQualityPreset,
     type TransportTier,
@@ -169,13 +170,15 @@ function formatTierLabel(tier: TransportTier, rttMs: number | null, state?: stri
     const base =
         tier === "preview"
             ? "PREVIEW"
-            : tier === "tier1_ipv6_srt"
-              ? "Direct P2P"
-              : tier === "tier3_ice_turn"
-                ? "TURN"
-                : state === "connecting"
-                  ? "WebRTC"
-                  : "P2P";
+            : state === "reconnecting"
+              ? "Reconnecting"
+              : tier === "tier1_ipv6_srt"
+                ? "Direct P2P"
+                : tier === "tier3_ice_turn"
+                  ? "TURN"
+                  : state === "connecting"
+                    ? "WebRTC"
+                    : "P2P";
     return rttMs !== null && tier !== "preview" ? `${base} · ${rttMs}ms` : base;
 }
 
@@ -664,7 +667,7 @@ function StreamTile({
                         if (recoveries > 0 && healthyFramesSinceRecovery >= HEALTHY_FRAMES_TO_RESET_RECOVERIES) {
                             recoveries = 0;
                         }
-                        const hidden = document.hidden;
+                        const { hidden } = document;
                         const now = performance.now();
                         if (hidden) {
                             lastFrameAt = now;
@@ -1079,7 +1082,16 @@ function StreamTile({
                 </div>
             )}
 
-            {!connected && !error && (
+            {rtcMeta?.state === "reconnecting" && !error && (
+                <div className="vc-p2p-tile-center">
+                    <div className="vc-p2p-spinner" />
+                    <Text size="sm" weight="medium">
+                        Reconnecting to {tile.meta.streamerName}...
+                    </Text>
+                </div>
+            )}
+
+            {!connected && !error && rtcMeta?.state !== "reconnecting" && (
                 <div className="vc-p2p-tile-center">
                     <div className="vc-p2p-spinner" />
                     <Text size="sm" weight="medium">

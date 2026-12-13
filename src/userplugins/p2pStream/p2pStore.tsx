@@ -114,6 +114,7 @@ export interface P2PNativeApi {
     negotiateWebRtcWatch(opts: WebRtcWatchOptions): Promise<{ sdpAnswer: string }>;
     cancelWebRtcWatch(streamId: string): Promise<void>;
     stepDownQuality(): Promise<QualityStepDownResult>;
+    resetQualityIfIdle(): Promise<QualityStepDownResult>;
     switchToH264(): Promise<CodecSwitchResult>;
     getPresenceSession(opts: PresenceRoomOptions): Promise<PresenceSessionInfo>;
     decryptPresenceStreams(
@@ -408,6 +409,38 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
                         .then(s => {
                             localStatus = s;
                             syncDiscordStores();
+                        })
+                        .catch(() => {});
+                }
+                return res;
+            },
+            onResetQualityIfIdle: async () => {
+                if (!nativeApi) return { changed: false, fromQuality: null, toQuality: null };
+                const res = await nativeApi.resetQualityIfIdle();
+                if (!nativeApi) return { changed: false, fromQuality: null, toQuality: null };
+                if (res.changed && res.toQuality) {
+                    p2pTelemetry.emit(
+                        {
+                            event: "quality_restored",
+                            role: "streamer",
+                            quality: res.toQuality,
+                            reason: `${res.fromQuality}_to_${res.toQuality}`,
+                        },
+                        true
+                    );
+                    showToast({
+                        text: `No viewers remaining — restored stream quality to ${QUALITY_LABELS[res.toQuality]}.`,
+                        variant: "default",
+                        position: "bottom",
+                        duration: 4000,
+                    });
+                    void nativeApi
+                        .getStatus()
+                        .then(s => {
+                            if (nativeApi) {
+                                localStatus = s;
+                                syncDiscordStores();
+                            }
                         })
                         .catch(() => {});
                 }
@@ -954,7 +987,7 @@ export function getStreamForContextMenu(userId: string): ContextMenuStreamInfo |
 
 export async function openOwnStreamPreview() {
     if (!nativeApi || !localStatus?.streaming || !localStatus.channelId) return;
-    const {channelId} = localStatus;
+    const { channelId } = localStatus;
     try {
         await nativeApi.startPreview();
         if (currentVoiceChannelId !== channelId || !nativeApi) return;
@@ -1017,6 +1050,8 @@ function startWebRtcViewerTile(
         viewerId,
         streamId: target.streamId,
         supportsHevc,
+        canReconnect: () =>
+            currentVoiceChannelId === channelId && remoteStreams.some(r => r.streamId === target.streamId),
         getIceServers: opts => nativeApi!.getIceServers(opts),
         negotiateWatch: opts => nativeApi!.negotiateWebRtcWatch(opts),
         cancelWatch: sid => void nativeApi?.cancelWebRtcWatch(sid).catch(() => {}),

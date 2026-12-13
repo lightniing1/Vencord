@@ -1,37 +1,55 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { type ChildProcess,execFileSync, spawn } from "node:child_process";
 import dgram from "node:dgram";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+
 import { ensureAudioHelper, resolveAudioHelper } from "./audioHelperManager";
 import {
     decryptPayload,
+    type DerivedRoomKeys,
     deriveRoomKeys,
     encryptPayload,
     randomSrtPassphrase,
     randomToken,
     timingSafeEqualStr,
-    type DerivedRoomKeys,
 } from "./crypto";
 import {
     downloadManagedFfmpeg,
+    type FfmpegCapabilities,
     resolveFfmpeg,
     selectBestEncoder,
-    type FfmpegCapabilities,
 } from "./ffmpegManager";
 import { MpegTsAudioInjector } from "./mpegtsAudioInjector";
-import { MpegTsMediaDemuxer, type FramedMediaPacket } from "./mpegtsDemuxer";
+import { type FramedMediaPacket,MpegTsMediaDemuxer } from "./mpegtsDemuxer";
 import { OggOpusExtractor } from "./oggOpusExtractor";
 import {
+    type AcceptPayload,
+    type ActiveStreamInfo,
+    type AudioBitrateKbps,
+    type CaptureBounds,
+    type CaptureSourceKind,
+    type CodecSwitchResult,
+    computeScaledDimensions,
+    type ConcreteEncoderKind,
     DEFAULT_AUDIO_BITRATE_KBPS,
     DEFAULT_H264_CODEC,
     DEFAULT_HEVC_CODEC,
     DEFAULT_OPUS_CHANNELS,
     DEFAULT_OPUS_SAMPLE_RATE,
+    type EngineRole,
+    type EngineStatus,
+    formatEncoderHardwareLabel,
     FRAME_FLAG_AUDIO,
     FRAME_HEADER_BYTES,
-    MAX_AUDIO_PACKET_BYTES,
-    formatEncoderHardwareLabel,
+    type HardwareCapabilitiesInfo,
+    type IceServersResponse,
     isFreshTimestamp,
     isGlobalUnicastIpv6,
     isValidId,
@@ -43,30 +61,20 @@ import {
     isValidSignalingUrl,
     isValidVideoCodec,
     isValidWindowHwnd,
-    mapEncoderForCodec,
-    nextLowerQuality,
-    parseGpuRendererName,
-    redactTelemetryString,
-    type AcceptPayload,
-    type ActiveStreamInfo,
-    type AudioBitrateKbps,
-    type CaptureBounds,
-    type CaptureSourceKind,
-    type CodecSwitchResult,
-    type ConcreteEncoderKind,
-    type EngineRole,
-    type EngineStatus,
-    type HardwareCapabilitiesInfo,
-    type IceServersResponse,
     type JoinPayload,
     type JoinTransportMode,
     type LocalPlayerEndpoint,
+    mapEncoderForCodec,
+    MAX_AUDIO_PACKET_BYTES,
+    nextLowerQuality,
+    parseGpuRendererName,
     type PendingWebRtcJoin,
     type PollStreamOptions,
     type PresenceRoomOptions,
     type PresenceSessionInfo,
     type QualityStepDownResult,
     type RawEncryptedStreamRecord,
+    redactTelemetryString,
     type StartStreamOptions,
     type StreamLatencyMode,
     type StreamMeta,
@@ -74,11 +82,9 @@ import {
     type StreamResolutionPreset,
     type TelemetryEvent,
     type VideoCodecKind,
-    type VideoEncoderKind,
     type WatchedStreamStatus,
     type WatchStreamOptions,
     type WebRtcWatchOptions,
-    computeScaledDimensions,
 } from "./protocol";
 
 const MAX_VIEWERS = 8;
@@ -266,7 +272,7 @@ function killProcessTree(proc: ChildProcess, sync = false): Promise<void> {
         proc.unref();
         return Promise.resolve();
     }
-    const pid = proc.pid;
+    const { pid } = proc;
     proc.unref();
 
     // On Windows, ALWAYS terminate the full process tree FIRST via `taskkill /t /f`.
@@ -424,6 +430,7 @@ export class P2PStreamEngine {
     private broadcastSrtLatencyUs = SRT_LATENCY_LOW_US;
     private broadcastEncoder: ConcreteEncoderKind | null = null;
     private broadcastQuality: StreamQualityPreset | null = null;
+    private initialBroadcastQuality: StreamQualityPreset | null = null;
     private broadcastVideoCodec: VideoCodecKind = "hevc";
     private relaunchCaptureForQuality: ((nextQuality: StreamQualityPreset) => void) | null = null;
     private relaunchCaptureForCodec: ((nextCodec: VideoCodecKind) => void) | null = null;
@@ -527,6 +534,24 @@ export class P2PStreamEngine {
         const prev = this.broadcastQuality;
         this.relaunchCaptureForQuality(next);
         return { changed: true, fromQuality: prev, toQuality: next };
+    }
+
+    /** Restores broadcast bitrate quality back to the streamer's initial preset when no viewers remain. */
+    resetBroadcastQualityIfIdle(): QualityStepDownResult {
+        if (
+            !this.broadcastActive ||
+            !this.broadcastQuality ||
+            !this.initialBroadcastQuality ||
+            !this.relaunchCaptureForQuality ||
+            this.viewerRelays.size > 0 ||
+            this.broadcastQuality === this.initialBroadcastQuality
+        ) {
+            return { changed: false, fromQuality: this.broadcastQuality, toQuality: null };
+        }
+        const prev = this.broadcastQuality;
+        const target = this.initialBroadcastQuality;
+        this.relaunchCaptureForQuality(target);
+        return { changed: true, fromQuality: prev, toQuality: target };
     }
 
     /** Switches active broadcast from HEVC to H.264 when a viewer lacks H.265 decoding support. */
@@ -657,7 +682,7 @@ export class P2PStreamEngine {
                 return;
             }
 
-            const origin = req.headers.origin;
+            const { origin } = req.headers;
             if (origin && !ALLOWED_DISCORD_ORIGINS.has(origin)) {
                 res.writeHead(403);
                 res.end();
@@ -1026,7 +1051,7 @@ export class P2PStreamEngine {
                     const rawUrls = (entry as { urls?: unknown }).urls;
                     const urlsList = Array.isArray(rawUrls) ? rawUrls : typeof rawUrls === "string" ? [rawUrls] : null;
                     if (!urlsList || urlsList.length === 0 || urlsList.length > 8) return false;
-                    if (!urlsList.every(u => typeof u === "string" && /^(?:stun|turns?):[A-Za-z0-9._:?=&@\[\]-]{1,256}$/i.test(u))) {
+                    if (!urlsList.every(u => typeof u === "string" && /^(?:stun|turns?):[A-Za-z0-9._:?=&@[\]-]{1,256}$/i.test(u))) {
                         return false;
                     }
                     const uName = (entry as { username?: unknown }).username;
@@ -1312,6 +1337,7 @@ export class P2PStreamEngine {
             };
             this.broadcastEncoder = encoder;
             this.broadcastQuality = currentQuality;
+            this.initialBroadcastQuality = currentQuality;
             this.broadcastVideoCodec = "hevc";
             this.captureFallbackReason = null;
             this.audioError = null;
@@ -1360,7 +1386,7 @@ export class P2PStreamEngine {
                         }
                     }
                 );
-                const proc = spawned.proc;
+                const { proc } = spawned;
                 this.captureProc = proc;
                 this.broadcastCaptureBackend = backend;
                 this.broadcastZeroCopy = zeroCopy;
@@ -1418,7 +1444,7 @@ export class P2PStreamEngine {
                     if (this.viewerRelays.size > 0) {
                         const relayChunk = injector ? injector.processVideoTsChunk(toSend) : toSend;
                         for (const relay of this.viewerRelays.values()) {
-                            const stdin = relay.process.stdin;
+                            const { stdin } = relay.process;
                             if (stdin && !stdin.destroyed && stdin.writable && stdin.writableLength < PIPE_BACKPRESSURE_LIMIT_BYTES) {
                                 stdin.write(relayChunk);
                             }
@@ -1547,7 +1573,7 @@ export class P2PStreamEngine {
                             const tsAudio = injector.packetizeOpusPacket(opusPayload, (timestampUs * 90n) / 1000n);
                             if (tsAudio.length > 0) {
                                 for (const relay of this.viewerRelays.values()) {
-                                    const stdin = relay.process.stdin;
+                                    const { stdin } = relay.process;
                                     if (stdin && !stdin.destroyed && stdin.writable && stdin.writableLength < PIPE_BACKPRESSURE_LIMIT_BYTES) {
                                         stdin.write(tsAudio);
                                     }
@@ -1588,7 +1614,7 @@ export class P2PStreamEngine {
                             }
                         });
                         audioProc.stdout?.on("data", (pcm: Buffer) => {
-                            const stdin = audioEncProc.stdin;
+                            const { stdin } = audioEncProc;
                             if (stdin && !stdin.destroyed && stdin.writable && stdin.writableLength < 262_144) {
                                 stdin.write(pcm);
                             }
@@ -2022,9 +2048,9 @@ export class P2PStreamEngine {
                 ? mappedEncoder
                 : "libx264";
         const profile = QUALITY_PROFILES[quality] ?? QUALITY_PROFILES.high;
-        const gopSec = isFidelity || actualEncoder === "hevc_amf" || actualEncoder === "h264_amf" ? 2 : 1;
+        const gopSec = 2;
         const gop = fps * gopSec;
-        const maxrateKbps = profile.maxrateKbps;
+        const { maxrateKbps } = profile;
         const bufsizeKbps = Math.max(2000, Math.round(maxrateKbps / (isFidelity ? 1 : 2)));
 
         // QSV maps BGRA to 4:4:4 (RGB4) which conflicts with `-profile:v main`/`high`; feed NV12 to QSV instead.
@@ -2033,12 +2059,12 @@ export class P2PStreamEngine {
             actualEncoder === "h264_nvenc" ||
             actualEncoder === "hevc_amf" ||
             actualEncoder === "h264_amf";
-        // Jitter-proof VFR token bucket: yields exact target FPS across 59.94/60/120/144/165/240 Hz
-        // without 144Hz -> 72fps overshoot, static frame duplication, or post-idle frame bursts.
+        // Bresenham VFR token bucket with idle-gap reset: locks 65-80 FPS games to exact 60 FPS
+        // without phase slippage (56 FPS cap), 144 Hz -> 72 FPS overshoot, or post-idle frame bursts.
         const frameIntervalSec = (1 / fps).toFixed(6);
         const triggerIntervalSec = (0.75 / fps).toFixed(6);
-        const jitterGraceSec = (0.25 / fps).toFixed(6);
-        const vfrSelectFilter = `select=if(isnan(prev_selected_t)\\,st(0\\,t)+1\\,if(gte(t\\,ld(0)+${triggerIntervalSec})\\,st(0\\,max(ld(0)+${frameIntervalSec}\\,t-${jitterGraceSec}))+1\\,0))`;
+        const maxLagSec = (1.75 / fps).toFixed(6);
+        const vfrSelectFilter = `select=if(isnan(prev_selected_t)\\,st(0\\,t)+1\\,if(gte(t\\,ld(0)+${triggerIntervalSec})\\,st(0\\,if(gt(t-ld(0)\\,${maxLagSec})\\,t\\,ld(0)+${frameIntervalSec}))+1\\,0))`;
         // Oversample modestly (99 Hz @ 60fps, 50 Hz @ 30fps) so VFR select() avoids vsync beat-dropping
         // without hammering D3D11/WGC at 240-300 Hz while games saturate the GPU at 99%.
         const capturePollFps = Math.min(120, Math.max(fps + 10, Math.round(fps * 1.65)));
@@ -2163,14 +2189,15 @@ export class P2PStreamEngine {
         if (actualEncoder === "hevc_nvenc" || actualEncoder === "h264_nvenc") {
             // Keep NVENC off CUDA/3D shader cores (no spatial-aq/temporal-aq/rc-lookahead) so
             // games at 99% 3D GPU load cannot starve the dedicated NVENC hardware engine.
+            // Use `-tune ll` + 1.0s VBV (`bufsize = maxrate`) to avoid 1 Hz IDR pulsing at low bitrates.
             encoderArgs.push(
                 "-preset", isFidelity ? "p5" : "p4",
-                "-tune", isFidelity ? "ll" : "ull",
+                "-tune", "ll",
                 "-rc", "vbr",
                 "-cq", String(profile.cq),
                 "-b:v", "0",
                 "-maxrate", `${maxrateKbps}k`,
-                "-bufsize", `${bufsizeKbps}k`
+                "-bufsize", `${maxrateKbps}k`
             );
             if (actualEncoder === "hevc_nvenc") {
                 encoderArgs.push("-qp_cb_offset", "-3", "-qp_cr_offset", "-3");
@@ -2986,6 +3013,7 @@ export class P2PStreamEngine {
         this.broadcastMeta = null;
         this.broadcastEncoder = null;
         this.broadcastQuality = null;
+        this.initialBroadcastQuality = null;
         this.broadcastVideoCodec = "hevc";
         this.relaunchCaptureForQuality = null;
         this.relaunchCaptureForCodec = null;

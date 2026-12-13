@@ -459,6 +459,10 @@ export function stepDownQuality(_: IpcMainInvokeEvent): QualityStepDownResult {
     return engine.stepDownBroadcastQuality();
 }
 
+export function resetQualityIfIdle(_: IpcMainInvokeEvent): QualityStepDownResult {
+    return engine.resetBroadcastQualityIfIdle();
+}
+
 export function switchToH264(_: IpcMainInvokeEvent): CodecSwitchResult {
     return engine.switchBroadcastToH264();
 }

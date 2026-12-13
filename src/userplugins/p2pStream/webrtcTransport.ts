@@ -5,7 +5,9 @@
  */
 
 import { Logger } from "@utils/Logger";
+
 import {
+    type CodecSwitchResult,
     decodeQualityCode,
     DEFAULT_H264_CODEC,
     encodeQualityCode,
@@ -13,11 +15,9 @@ import {
     FRAME_FLAG_H264,
     FRAME_FLAG_KEYFRAME,
     FRAME_HEADER_BYTES,
+    type IceServersResponse,
     MAX_AUDIO_PACKET_BYTES,
     MAX_FRAME_BYTES,
-    type CodecSwitchResult,
-    type IceServerConfig,
-    type IceServersResponse,
     type PendingWebRtcJoin,
     type PollStreamOptions,
     type QualityStepDownResult,
@@ -75,7 +75,7 @@ function buildQualityDowngradedPacket(toQuality: StreamQualityPreset, fromQualit
 export interface WebRtcMetaSnapshot {
     tier: TransportTier;
     rttMs: number | null;
-    state: string;
+    state: "connecting" | "reconnecting" | "connected" | "error";
     error?: string | null;
     activeCodec?: string;
 }
@@ -259,6 +259,7 @@ export interface WebRtcHostDeps {
     acquireBridge: () => Promise<{ playerUrl: string; playerToken: string }>;
     releaseBridge: () => Promise<void>;
     onRequestQualityStepDown?: () => Promise<QualityStepDownResult>;
+    onResetQualityIfIdle?: () => Promise<QualityStepDownResult>;
     onRequestSwitchToH264?: (reason: string) => Promise<CodecSwitchResult>;
 }
 
@@ -300,6 +301,7 @@ export class WebRtcStreamHost {
     private hostHealthTimer: ReturnType<typeof setInterval> | null = null;
     private adaptingQuality = false;
     private lastQualityAdaptAt = 0;
+    private idleQualityResetTimer: ReturnType<typeof setTimeout> | null = null;
     private activeCodec: VideoCodecKind = "hevc";
     private switchingToH264 = false;
 
@@ -320,7 +322,7 @@ export class WebRtcStreamHost {
                 this.latestStaticKeyframe = null;
                 for (const entry of this.peers.values()) {
                     entry.needsKeyframe = true;
-                    const dc = entry.dc;
+                    const { dc } = entry;
                     if (!dc || dc.readyState !== "open") continue;
                     try {
                         dc.send(DC_CODEC_H264_PACKET);
@@ -350,10 +352,29 @@ export class WebRtcStreamHost {
         return next;
     }
 
+    private scheduleIdleQualityReset(): void {
+        if (this.closed || this.peers.size > 0 || !this.deps.onResetQualityIfIdle || this.idleQualityResetTimer) {
+            return;
+        }
+        this.idleQualityResetTimer = setTimeout(() => {
+            this.idleQualityResetTimer = null;
+            if (!this.closed && this.peers.size === 0) {
+                void this.deps.onResetQualityIfIdle?.().catch(() => {});
+            }
+        }, 3_000);
+    }
+
     async handleJoin(join: PendingWebRtcJoin): Promise<void> {
         if (this.closed) return;
+        if (this.idleQualityResetTimer) {
+            clearTimeout(this.idleQualityResetTimer);
+            this.idleQualityResetTimer = null;
+        }
         const ctx = this.deps.getSignalingContext();
-        if (!ctx) return;
+        if (!ctx) {
+            this.scheduleIdleQualityReset();
+            return;
+        }
 
         if (!this.peers.has(join.viewerId) && this.peers.size >= MAX_HOST_WEBRTC_VIEWERS) {
             p2pTelemetry.emit({
@@ -362,6 +383,7 @@ export class WebRtcStreamHost {
                 error: "webrtc_viewer_cap_reached",
                 ok: false,
             });
+            this.scheduleIdleQualityReset();
             return;
         }
 
@@ -372,9 +394,16 @@ export class WebRtcStreamHost {
         }
 
         const startedAt = performance.now();
-        const ice = await this.deps.getIceServers(ctx);
+        let ice: IceServersResponse;
+        try {
+            ice = await this.deps.getIceServers(ctx);
+        } catch {
+            this.scheduleIdleQualityReset();
+            return;
+        }
         if (this.closed) return;
         if (!this.peers.has(join.viewerId) && this.peers.size >= MAX_HOST_WEBRTC_VIEWERS) {
+            this.scheduleIdleQualityReset();
             return;
         }
         this.removePeer(join.viewerId, "rejoined");
@@ -649,7 +678,23 @@ export class WebRtcStreamHost {
         }
         if (this.peers.size === 0) {
             this.stopFrameLoop();
+            if (!this.closed && reason !== "rejoined" && reason !== "host_stopped" && reason !== "source_switched") {
+                this.scheduleIdleQualityReset();
+            }
         }
+    }
+
+    private isPeerHealthyForCongestion(entry: HostPeerEntry): boolean {
+        const { dc, pc } = entry;
+        if (!dc || dc.readyState !== "open") return false;
+        const ice = pc.iceConnectionState;
+        const conn = pc.connectionState;
+        return (
+            (ice === "connected" || ice === "completed") &&
+            conn !== "disconnected" &&
+            conn !== "failed" &&
+            conn !== "closed"
+        );
     }
 
     private emitHostHealth(flushNow: boolean): void {
@@ -786,7 +831,7 @@ export class WebRtcStreamHost {
                             this.latestStaticKeyframe = null;
                             for (const entry of this.peers.values()) {
                                 entry.needsKeyframe = true;
-                                const dc = entry.dc;
+                                const { dc } = entry;
                                 if (!dc || dc.readyState !== "open") continue;
                                 try {
                                     dc.send(DC_CODEC_H264_PACKET);
@@ -864,7 +909,7 @@ export class WebRtcStreamHost {
     }
 
     private sendFragmentsToPeer(entry: HostPeerEntry, fragments: Uint8Array<ArrayBuffer>[]): boolean {
-        const dc = entry.dc;
+        const { dc } = entry;
         if (!dc || dc.readyState !== "open") return false;
         const peerSeq = (entry.frameSeq = (entry.frameSeq + 1) >>> 0);
         try {
@@ -894,8 +939,8 @@ export class WebRtcStreamHost {
         let congestedPeers = 0;
         let maxBuffered = 0;
         for (const entry of this.peers.values()) {
-            const dc = entry.dc;
-            if (!dc || dc.readyState !== "open") continue;
+            if (!this.isPeerHealthyForCongestion(entry)) continue;
+            const dc = entry.dc!;
             openPeers++;
             if (dc.bufferedAmount > maxBuffered) {
                 maxBuffered = dc.bufferedAmount;
@@ -923,7 +968,7 @@ export class WebRtcStreamHost {
                 if (!this.closed && res.changed && res.toQuality && res.fromQuality) {
                     const pkt = buildQualityDowngradedPacket(res.toQuality, res.fromQuality);
                     for (const entry of this.peers.values()) {
-                        const dc = entry.dc;
+                        const { dc } = entry;
                         if (!dc || dc.readyState !== "open") continue;
                         try {
                             dc.send(pkt);
@@ -973,13 +1018,13 @@ export class WebRtcStreamHost {
             recordedDrop = true;
         };
         for (const entry of this.peers.values()) {
-            const dc = entry.dc;
+            const { dc } = entry;
             if (!dc || dc.readyState !== "open") continue;
             if (dc.bufferedAmount > entry.peakBufferedBytes) {
                 entry.peakBufferedBytes = dc.bufferedAmount;
             }
             if (dc.bufferedAmount > DC_BACKPRESSURE_LIMIT_BYTES) {
-                if (!entry.needsKeyframe || isKey) {
+                if ((!entry.needsKeyframe || isKey) && this.isPeerHealthyForCongestion(entry)) {
                     recordBackpressureDrop(entry);
                 }
                 entry.needsKeyframe = true;
@@ -988,7 +1033,9 @@ export class WebRtcStreamHost {
             if (entry.needsKeyframe) {
                 if (!isKey) continue;
                 if (dc.bufferedAmount > DC_BACKPRESSURE_RESUME_BYTES) {
-                    recordBackpressureDrop(entry);
+                    if (this.isPeerHealthyForCongestion(entry)) {
+                        recordBackpressureDrop(entry);
+                    }
                     continue;
                 }
             }
@@ -1003,7 +1050,7 @@ export class WebRtcStreamHost {
         if (!fragments) return;
 
         for (const entry of this.peers.values()) {
-            const dc = entry.dc;
+            const { dc } = entry;
             if (!dc || dc.readyState !== "open") continue;
             if (dc.bufferedAmount > DC_BACKPRESSURE_LIMIT_BYTES) {
                 if (!entry.needsKeyframe) {
@@ -1067,12 +1114,18 @@ export class WebRtcStreamHost {
     close(reason = "host_stopped"): void {
         if (this.closed) return;
         this.closed = true;
+        if (this.idleQualityResetTimer) {
+            clearTimeout(this.idleQualityResetTimer);
+            this.idleQualityResetTimer = null;
+        }
         for (const viewerId of Array.from(this.peers.keys())) {
             this.removePeer(viewerId, reason);
         }
         this.stopFrameLoop();
     }
 }
+
+const DEFAULT_VIEWER_RECONNECT_DELAYS_MS = [1_500, 3_000, 6_000] as const;
 
 export interface WebRtcViewerDeps {
     signalingCtx: PollStreamOptions;
@@ -1086,6 +1139,8 @@ export interface WebRtcViewerDeps {
     onQualityDowngraded?: (toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset) => void;
     supportsHevc?: boolean;
     onCodecSwitched?: (codecString: string) => void;
+    canReconnect?: () => boolean;
+    reconnectDelaysMs?: readonly number[];
 }
 
 /**
@@ -1102,6 +1157,10 @@ export class WebRtcStreamViewer implements FrameSource {
     private dc: RTCDataChannel | null = null;
     private audioDc: RTCDataChannel | null = null;
     private statsTimer: ReturnType<typeof setInterval> | null = null;
+    private stableTimer: ReturnType<typeof setTimeout> | null = null;
+    private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private connectGen = 0;
+    private reconnectAttempts = 0;
     private closed = false;
     private failed = false;
     private meta: WebRtcMetaSnapshot = {
@@ -1177,11 +1236,57 @@ export class WebRtcStreamViewer implements FrameSource {
         }
     }
 
+    private cleanupConnection(): void {
+        if (this.statsTimer) {
+            clearInterval(this.statsTimer);
+            this.statsTimer = null;
+        }
+        if (this.stableTimer) {
+            clearTimeout(this.stableTimer);
+            this.stableTimer = null;
+        }
+        if (this.dc) {
+            this.dc.onopen = null;
+            this.dc.onmessage = null;
+            this.dc.onclose = null;
+            this.dc.onerror = null;
+            try {
+                this.dc.close();
+            } catch {
+                // ignore
+            }
+            this.dc = null;
+        }
+        if (this.audioDc) {
+            this.audioDc.onmessage = null;
+            try {
+                this.audioDc.close();
+            } catch {
+                // ignore
+            }
+            this.audioDc = null;
+        }
+        if (this.pc) {
+            this.pc.oniceconnectionstatechange = null;
+            this.pc.onconnectionstatechange = null;
+            try {
+                this.pc.close();
+            } catch {
+                // ignore
+            }
+            this.pc = null;
+        }
+        this.lastDeliveredSeq = -1;
+        this.needKeyframe = true;
+        this.resetAssembly();
+    }
+
     private async connect(): Promise<void> {
+        const myGen = ++this.connectGen;
         const startedAt = performance.now();
         try {
             const ice = await this.deps.getIceServers(this.deps.signalingCtx);
-            if (this.closed) return;
+            if (this.closed || this.failed || myGen !== this.connectGen) return;
 
             const iceServers = ice.iceServers as RTCIceServer[];
             const pc = new RTCPeerConnection({ iceServers });
@@ -1201,18 +1306,29 @@ export class WebRtcStreamViewer implements FrameSource {
             this.audioDc = audioDc;
 
             audioDc.onmessage = ev => {
-                if (this.closed || this.failed || !(ev.data instanceof ArrayBuffer)) return;
+                if (this.closed || this.failed || myGen !== this.connectGen || !(ev.data instanceof ArrayBuffer)) return;
                 this.handleAudioPacket(new Uint8Array(ev.data));
             };
 
             dc.onopen = () => {
-                if (this.closed || this.failed) return;
+                if (this.closed || this.failed || myGen !== this.connectGen) return;
+                if (this.reconnectTimer) {
+                    clearTimeout(this.reconnectTimer);
+                    this.reconnectTimer = null;
+                }
+                if (this.stableTimer) clearTimeout(this.stableTimer);
+                this.stableTimer = setTimeout(() => {
+                    this.stableTimer = null;
+                    if (!this.closed && !this.failed && myGen === this.connectGen) {
+                        this.reconnectAttempts = 0;
+                    }
+                }, 15_000);
                 this.updateMeta({ state: "connected", error: null });
                 if (!this.statsTimer) {
                     this.statsTimer = setInterval(() => {
-                        if (this.closed || this.failed || !this.pc) return;
+                        if (this.closed || this.failed || myGen !== this.connectGen || !this.pc) return;
                         void inspectIceStats(this.pc).then(st => {
-                            if (!this.closed && !this.failed) {
+                            if (!this.closed && !this.failed && myGen === this.connectGen) {
                                 this.updateMeta({
                                     tier: st.tier ?? this.meta.tier,
                                     rttMs: st.rttMs,
@@ -1222,7 +1338,7 @@ export class WebRtcStreamViewer implements FrameSource {
                     }, 5000);
                 }
                 void inspectIceStats(pc).then(st => {
-                    if (this.closed || this.failed) return;
+                    if (this.closed || this.failed || myGen !== this.connectGen) return;
                     const reportedTier = st.tier ?? this.meta.tier;
                     this.updateMeta({ tier: reportedTier, rttMs: st.rttMs });
                     p2pTelemetry.emit(
@@ -1244,40 +1360,40 @@ export class WebRtcStreamViewer implements FrameSource {
             };
 
             dc.onmessage = ev => {
-                if (this.closed || this.failed || !(ev.data instanceof ArrayBuffer)) return;
+                if (this.closed || this.failed || myGen !== this.connectGen || !(ev.data instanceof ArrayBuffer)) return;
                 this.handleFragment(new Uint8Array(ev.data));
             };
 
             dc.onclose = () => {
-                if (!this.closed && !this.failed) {
-                    this.fail("P2P DataChannel closed.");
+                if (!this.closed && !this.failed && myGen === this.connectGen) {
+                    this.handleTransportFailure("P2P DataChannel closed.");
                 }
             };
 
             dc.onerror = () => {
-                if (!this.closed && !this.failed) {
-                    this.fail("P2P DataChannel transport error.");
+                if (!this.closed && !this.failed && myGen === this.connectGen) {
+                    this.handleTransportFailure("P2P DataChannel transport error.");
                 }
             };
 
             pc.oniceconnectionstatechange = () => {
-                if (this.closed || this.failed) return;
+                if (this.closed || this.failed || myGen !== this.connectGen) return;
                 if (pc.iceConnectionState === "failed") {
-                    this.fail("ICE connection failed (firewall/CGNAT blocked P2P and TURN unreachable).");
+                    this.handleTransportFailure("ICE connection failed (firewall/CGNAT blocked P2P and TURN unreachable).");
                 }
             };
 
             pc.onconnectionstatechange = () => {
-                if (this.closed || this.failed) return;
+                if (this.closed || this.failed || myGen !== this.connectGen) return;
                 if (pc.connectionState === "failed") {
-                    this.fail("WebRTC connection failed.");
+                    this.handleTransportFailure("WebRTC connection failed.");
                 }
             };
 
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
             await waitForIceGathering(pc, 2000, ice.turnEnabled);
-            if (this.closed || this.failed) return;
+            if (this.closed || this.failed || myGen !== this.connectGen) return;
             const sdpOffer = pc.localDescription?.sdp;
             if (!sdpOffer) {
                 throw new Error("Failed to gather local ICE offer.");
@@ -1292,13 +1408,13 @@ export class WebRtcStreamViewer implements FrameSource {
                 sdpOffer,
                 supportsHevc: this.deps.supportsHevc,
             });
-            if (this.closed) return;
+            if (this.closed || this.failed || myGen !== this.connectGen) return;
 
             await pc.setRemoteDescription({ type: "answer", sdp: sdpAnswer });
         } catch (err) {
-            if (!this.closed) {
+            if (!this.closed && !this.failed && myGen === this.connectGen) {
                 const msg = err instanceof Error ? err.message : String(err);
-                this.fail(msg);
+                this.handleTransportFailure(msg);
             }
         }
     }
@@ -1436,32 +1552,47 @@ export class WebRtcStreamViewer implements FrameSource {
         }
     }
 
+    private handleTransportFailure(reason: string): void {
+        if (this.closed || this.failed) return;
+        this.connectGen++;
+        this.deps.cancelWatch(this.deps.streamId);
+        this.cleanupConnection();
+
+        const delays = this.deps.reconnectDelaysMs ?? DEFAULT_VIEWER_RECONNECT_DELAYS_MS;
+        const canRetry = this.reconnectAttempts < delays.length && (this.deps.canReconnect ? this.deps.canReconnect() : true);
+        if (canRetry) {
+            const delayMs = delays[this.reconnectAttempts++];
+            logger.warn(`WebRTC viewer interrupted (${reason}); reconnecting in ${delayMs}ms...`);
+            p2pTelemetry.emit({
+                event: "viewer_reconnecting",
+                role: "viewer",
+                tier: this.meta.tier,
+                reason,
+            });
+            this.updateMeta({ state: "reconnecting", rttMs: null, error: null });
+            if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = setTimeout(() => {
+                this.reconnectTimer = null;
+                if (!this.closed && !this.failed) {
+                    void this.connect();
+                }
+            }, delayMs);
+            return;
+        }
+
+        this.fail(reason);
+    }
+
     private fail(reason: string): void {
         if (this.closed || this.failed) return;
         this.failed = true;
+        this.connectGen++;
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
         this.deps.cancelWatch(this.deps.streamId);
-        if (this.statsTimer) {
-            clearInterval(this.statsTimer);
-            this.statsTimer = null;
-        }
-        try {
-            this.dc?.close();
-        } catch {
-            // ignore
-        }
-        try {
-            this.audioDc?.close();
-        } catch {
-            // ignore
-        }
-        try {
-            this.pc?.close();
-        } catch {
-            // ignore
-        }
-        this.dc = null;
-        this.audioDc = null;
-        this.pc = null;
+        this.cleanupConnection();
         logger.warn("WebRTC viewer failed:", reason);
         p2pTelemetry.emit(
             {
@@ -1480,31 +1611,13 @@ export class WebRtcStreamViewer implements FrameSource {
     close(): void {
         if (this.closed) return;
         this.closed = true;
+        this.connectGen++;
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
         this.deps.cancelWatch(this.deps.streamId);
-        if (this.statsTimer) {
-            clearInterval(this.statsTimer);
-            this.statsTimer = null;
-        }
-        try {
-            this.dc?.close();
-        } catch {
-            // ignore
-        }
-        try {
-            this.audioDc?.close();
-        } catch {
-            // ignore
-        }
-        try {
-            this.pc?.close();
-        } catch {
-            // ignore
-        }
-        this.dc = null;
-        this.audioDc = null;
-        this.pc = null;
-        this.lastDeliveredSeq = -1;
-        this.resetAssembly();
+        this.cleanupConnection();
         this.frameListeners.clear();
         this.audioListeners.clear();
         this.metaListeners.clear();
