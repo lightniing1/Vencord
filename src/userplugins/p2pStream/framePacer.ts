@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { DYNAMIC_FPS } from "./protocol";
+
 export interface PaceableFrame {
     readonly timestamp: number;
     close(): void;
@@ -14,18 +16,22 @@ export interface FramePacerOptions {
     isPreview: boolean;
 }
 
-const MAX_QUEUE_FRAMES = 6;
 const DRIFT_HARD_RESET_MS = 180;
 const MAX_SLEW_PER_FRAME_MS = 0.25;
+const MAX_QUEUE_SPAN_MS = 140;
 
 /**
  * Adaptive PTS jitter buffer + VSync frame pacer for WebCodecs `VideoFrame` output.
- * Holds a small cushion to absorb pipe/network burst arrivals, snaps each frame to
- * the closest display VSync (`rafNowMs + vsyncMs / 2`), and always `.close()`s every
- * superseded, dropped, overflowed, or cleared frame so GPU surfaces never leak.
+ * Supports both fixed target FPS (15–240) and Dynamic/Uncapped VFR (`targetFps === 0`)
+ * where buffer headroom adapts automatically to observed inter-frame cadence.
+ * Always `.close()`s every superseded, dropped, overflowed, or cleared frame.
  */
 export class FramePacer<T extends PaceableFrame> {
-    private readonly targetBufferMs: number;
+    private readonly isDynamic: boolean;
+    private readonly isPreview: boolean;
+    private readonly maxQueueFrames: number;
+    private targetBufferMs: number;
+    private observedIntervalMs = 0;
     private queue: T[] = [];
     private clockInitialized = false;
     private baselineArrivalOffsetMs = 0;
@@ -37,11 +43,20 @@ export class FramePacer<T extends PaceableFrame> {
     private rafSamples = 0;
 
     constructor(opts: FramePacerOptions) {
-        const clampedFps = Math.max(15, Math.min(120, opts.targetFps || 60));
-        const frameIntervalMs = 1000 / clampedFps;
-        this.targetBufferMs = opts.isPreview
-            ? Math.round(Math.min(36, Math.max(18, frameIntervalMs * 1.25)))
-            : Math.round(Math.min(48, Math.max(24, frameIntervalMs * 1.6)));
+        this.isPreview = opts.isPreview;
+        this.isDynamic = opts.targetFps === DYNAMIC_FPS;
+        if (this.isDynamic) {
+            this.targetBufferMs = opts.isPreview ? 20 : 28;
+            this.maxQueueFrames = 20;
+        } else {
+            const clampedFps = Math.max(15, Math.min(240, opts.targetFps || 60));
+            const frameIntervalMs = 1000 / clampedFps;
+            const minBuf = clampedFps > 60 ? (opts.isPreview ? 14 : 18) : opts.isPreview ? 18 : 24;
+            this.targetBufferMs = opts.isPreview
+                ? Math.round(Math.min(36, Math.max(minBuf, frameIntervalMs * 1.25)))
+                : Math.round(Math.min(48, Math.max(minBuf, frameIntervalMs * 1.6)));
+            this.maxQueueFrames = Math.max(6, Math.min(24, Math.ceil(clampedFps * 0.1)));
+        }
     }
 
     get size(): number {
@@ -73,11 +88,24 @@ export class FramePacer<T extends PaceableFrame> {
                     queued.close();
                 }
                 this.queue = [];
+                this.observedIntervalMs = 0;
             }
             this.baselineArrivalOffsetMs = arrivalOffset;
             this.clockOffsetMs = arrivalOffset + this.targetBufferMs;
             this.clockInitialized = true;
         } else {
+            const rawDt = mediaMs - this.lastMediaMs;
+            if (rawDt >= 3 && rawDt <= 80) {
+                this.observedIntervalMs =
+                    this.observedIntervalMs === 0
+                        ? rawDt
+                        : this.observedIntervalMs * 0.85 + rawDt * 0.15;
+                if (this.isDynamic) {
+                    this.targetBufferMs = this.isPreview
+                        ? Math.round(Math.min(34, Math.max(14, this.observedIntervalMs * 1.25)))
+                        : Math.round(Math.min(46, Math.max(20, this.observedIntervalMs * 1.6)));
+                }
+            }
             if (arrivalOffset < this.baselineArrivalOffsetMs) {
                 this.baselineArrivalOffsetMs += (arrivalOffset - this.baselineArrivalOffsetMs) * 0.15;
             } else {
@@ -88,14 +116,20 @@ export class FramePacer<T extends PaceableFrame> {
             if (Math.abs(err) > DRIFT_HARD_RESET_MS) {
                 this.clockOffsetMs = desiredOffset;
             } else {
-                this.clockOffsetMs += Math.max(-MAX_SLEW_PER_FRAME_MS, Math.min(MAX_SLEW_PER_FRAME_MS, err * 0.05));
+                const dtMedia = Math.max(4, Math.min(33.333, rawDt));
+                const maxSlew = Math.min(0.5, MAX_SLEW_PER_FRAME_MS * (dtMedia / 16.667));
+                this.clockOffsetMs += Math.max(-maxSlew, Math.min(maxSlew, err * 0.05));
             }
         }
 
         this.lastMediaMs = mediaMs;
         this.queue.push(frame);
 
-        if (this.queue.length > MAX_QUEUE_FRAMES) {
+        const spanMs =
+            this.queue.length > 4
+                ? (this.queue[this.queue.length - 1].timestamp - this.queue[0].timestamp) / 1000
+                : 0;
+        if (this.queue.length > this.maxQueueFrames || spanMs > MAX_QUEUE_SPAN_MS) {
             while (this.queue.length > 2) {
                 const dropped = this.queue.shift();
                 dropped?.close();
@@ -156,6 +190,7 @@ export class FramePacer<T extends PaceableFrame> {
         this.queue = [];
         this.clockInitialized = false;
         this.hasPresentedFirst = false;
+        this.observedIntervalMs = 0;
         this.lastRafMs = 0;
         this.rafSamples = 0;
     }

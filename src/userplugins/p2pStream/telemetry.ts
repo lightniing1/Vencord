@@ -5,7 +5,8 @@
  */
 
 import { Logger } from "@utils/Logger";
-import { redactTelemetryString, type PollStreamOptions, type TelemetryEvent } from "./protocol";
+
+import { type PollStreamOptions, redactTelemetryString, type TelemetryEvent } from "./protocol";
 
 const logger = new Logger("P2PStream:Telemetry");
 

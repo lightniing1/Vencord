@@ -90,7 +90,6 @@ export interface P2PNativeApi {
     getStatus(): Promise<EngineStatus>;
     getHardwareCapabilities(customPath?: string): Promise<HardwareCapabilitiesInfo>;
     getCaptureSources(): Promise<CaptureSource[]>;
-    pollActiveStreams(opts: PollStreamOptions): Promise<ActiveStreamInfo[]>;
     startStreaming(opts: StartStreamOptions): Promise<EngineStatus>;
     setStreamThumbnail(thumbnailDataUrl: string): Promise<void>;
     startPreview(): Promise<LocalPlayerEndpoint>;
@@ -306,6 +305,29 @@ function bumpWatchGen(streamId: string): number {
     return next;
 }
 
+function clearWatchedTracking(streamId?: string): void {
+    if (streamId) {
+        const timer = missingStreamTimers.get(streamId);
+        if (timer) {
+            clearTimeout(timer);
+            missingStreamTimers.delete(streamId);
+        }
+        lastKnownWatchedQuality.delete(streamId);
+        lastKnownWatchedEncoder.delete(streamId);
+        lastKnownWatchedCodec.delete(streamId);
+        notifiedCodecFallback.delete(streamId);
+        return;
+    }
+    for (const timer of missingStreamTimers.values()) {
+        clearTimeout(timer);
+    }
+    missingStreamTimers.clear();
+    lastKnownWatchedQuality.clear();
+    lastKnownWatchedEncoder.clear();
+    lastKnownWatchedCodec.clear();
+    notifiedCodecFallback.clear();
+}
+
 let nativeApi: P2PNativeApi | null = null;
 let settingsGetter: (() => P2PSettingsSnapshot) | null = null;
 let webrtcHost: WebRtcStreamHost | null = null;
@@ -315,7 +337,8 @@ let localStatus: EngineStatus | null = null;
 let remoteStreams: ActiveStreamInfo[] = [];
 let guildRemoteStreams: ActiveStreamInfo[] = [];
 let localSourceIcon: string | undefined;
-let busy = false;
+let broadcastBusy = false;
+const joiningStreams = new Set<string>();
 let broadcastActionGen = 0;
 let lastLoggedEngineError: string | null = null;
 let lastLoggedCaptureFallback: string | null = null;
@@ -634,6 +657,41 @@ function syncDiscordStores() {
         ...webrtcViewers.keys(),
     ]);
 
+    const pushManagedEntry = (opts: {
+        guildId: string | null;
+        channelId: string;
+        ownerId: string;
+        active: boolean;
+        sourceName: string;
+        sourceIcon?: string;
+        viewerIds: string[];
+        streamId?: string;
+        thumbnailDataUrl?: string | null;
+    }) => {
+        const streamKey = encodeStreamKey(opts.guildId, opts.channelId, opts.ownerId);
+        if (seenKeys.has(streamKey)) return;
+        seenKeys.add(streamKey);
+
+        entries.push({
+            streamKey,
+            streamType: opts.guildId ? "guild" : "call",
+            guildId: opts.guildId,
+            channelId: opts.channelId,
+            ownerId: opts.ownerId,
+            active: opts.active,
+            sourceName: opts.sourceName || "P2P Screen",
+            sourceIcon: opts.sourceIcon,
+            viewerIds: opts.viewerIds,
+        });
+
+        managedKeyMeta.set(streamKey, {
+            streamId: opts.streamId,
+            thumbnailDataUrl: opts.thumbnailDataUrl,
+        });
+
+        dispatchPreviewThumbnail(streamKey, opts.thumbnailDataUrl);
+    };
+
     // 1. Local streamer active stream -> drives native `Screen 1` + Stop bar, red `LIVE` badge, and hover preview
     if (
         localStatus?.streaming &&
@@ -642,82 +700,47 @@ function syncDiscordStores() {
         localStatus.streamMeta &&
         currentUser
     ) {
-        const guildId = getChannelGuildId(localStatus.channelId);
-        const streamKey = encodeStreamKey(guildId, localStatus.channelId, currentUser.id);
-        seenKeys.add(streamKey);
-
-        entries.push({
-            streamKey,
-            streamType: guildId ? "guild" : "call",
-            guildId,
+        pushManagedEntry({
+            guildId: getChannelGuildId(localStatus.channelId),
             channelId: localStatus.channelId,
             ownerId: currentUser.id,
             active: true,
             sourceName: localStatus.streamMeta.sourceName || "P2P Screen",
             sourceIcon: localSourceIcon,
             viewerIds: [],
-        });
-
-        managedKeyMeta.set(streamKey, {
             streamId: localStatus.streamId ?? undefined,
             thumbnailDataUrl: localStatus.streamMeta.thumbnailDataUrl,
         });
-
-        dispatchPreviewThumbnail(streamKey, localStatus.streamMeta.thumbnailDataUrl);
     }
 
     // 2A. All currently watched Tier 1 (SRT) remote streams
     for (const w of localStatus?.watched ?? []) {
         if (w.channelId !== currentVoiceChannelId) continue;
-        const guildId = getChannelGuildId(w.channelId);
-        const streamKey = encodeStreamKey(guildId, w.channelId, w.streamerId);
-        if (seenKeys.has(streamKey)) continue;
-        seenKeys.add(streamKey);
-
-        entries.push({
-            streamKey,
-            streamType: guildId ? "guild" : "call",
-            guildId,
+        pushManagedEntry({
+            guildId: getChannelGuildId(w.channelId),
             channelId: w.channelId,
             ownerId: w.streamerId,
             active: true,
             sourceName: w.streamMeta.sourceName || "P2P Screen",
             viewerIds: currentUser ? [currentUser.id] : [],
-        });
-
-        managedKeyMeta.set(streamKey, {
             streamId: w.streamId,
             thumbnailDataUrl: w.streamMeta.thumbnailDataUrl,
         });
-
-        dispatchPreviewThumbnail(streamKey, w.streamMeta.thumbnailDataUrl);
     }
 
     // 2B. All currently watched Tier 2/3 (WebRTC DataChannel) remote streams
     for (const entry of webrtcViewers.values()) {
         if (entry.channelId !== currentVoiceChannelId) continue;
-        const guildId = getChannelGuildId(entry.channelId);
-        const streamKey = encodeStreamKey(guildId, entry.channelId, entry.streamerId);
-        if (seenKeys.has(streamKey)) continue;
-        seenKeys.add(streamKey);
-
-        entries.push({
-            streamKey,
-            streamType: guildId ? "guild" : "call",
-            guildId,
+        pushManagedEntry({
+            guildId: getChannelGuildId(entry.channelId),
             channelId: entry.channelId,
             ownerId: entry.streamerId,
             active: true,
             sourceName: entry.streamMeta.sourceName || "P2P Screen",
             viewerIds: currentUser ? [currentUser.id] : [],
-        });
-
-        managedKeyMeta.set(streamKey, {
             streamId: entry.streamId,
             thumbnailDataUrl: entry.streamMeta.thumbnailDataUrl,
         });
-
-        dispatchPreviewThumbnail(streamKey, entry.streamMeta.thumbnailDataUrl);
     }
 
     // 3. All other remote friends streaming in our current voice channel -> native red `LIVE` badge + hover preview + "Watch Stream"
@@ -726,27 +749,16 @@ function syncDiscordStores() {
         for (const rem of remoteStreams) {
             if (rem.streamerId === currentUser?.id) continue;
             if (watchedIds.has(rem.streamId)) continue;
-            const streamKey = encodeStreamKey(guildId, currentVoiceChannelId, rem.streamerId);
-            if (seenKeys.has(streamKey)) continue;
-            seenKeys.add(streamKey);
-
-            entries.push({
-                streamKey,
-                streamType: guildId ? "guild" : "call",
+            pushManagedEntry({
                 guildId,
                 channelId: currentVoiceChannelId,
                 ownerId: rem.streamerId,
                 active: false,
                 sourceName: rem.meta.sourceName || "P2P Screen",
                 viewerIds: [],
-            });
-
-            managedKeyMeta.set(streamKey, {
                 streamId: rem.streamId,
                 thumbnailDataUrl: rem.meta.thumbnailDataUrl,
             });
-
-            dispatchPreviewThumbnail(streamKey, rem.meta.thumbnailDataUrl);
         }
     }
 
@@ -759,27 +771,16 @@ function syncDiscordStores() {
             const ch = canViewGuildRemoteStream(rem, selectedGuildId);
             if (!ch) continue;
             const guildId = ch.guild_id ?? selectedGuildId;
-            const streamKey = encodeStreamKey(guildId, ch.id, rem.streamerId);
-            if (seenKeys.has(streamKey)) continue;
-            seenKeys.add(streamKey);
-
-            entries.push({
-                streamKey,
-                streamType: guildId ? "guild" : "call",
+            pushManagedEntry({
                 guildId,
                 channelId: ch.id,
                 ownerId: rem.streamerId,
                 active: false,
                 sourceName: rem.meta.sourceName || "P2P Screen",
                 viewerIds: [],
-            });
-
-            managedKeyMeta.set(streamKey, {
                 streamId: rem.streamId,
                 thumbnailDataUrl: rem.meta.thumbnailDataUrl,
             });
-
-            dispatchPreviewThumbnail(streamKey, rem.meta.thumbnailDataUrl);
         }
     }
 
@@ -1083,15 +1084,7 @@ function startWebRtcViewerTile(
             const cur = webrtcViewers.get(target.streamId);
             if (cur?.viewer !== viewer) return;
             webrtcViewers.delete(target.streamId);
-            const missingTimer = missingStreamTimers.get(target.streamId);
-            if (missingTimer) {
-                clearTimeout(missingTimer);
-                missingStreamTimers.delete(target.streamId);
-            }
-            lastKnownWatchedQuality.delete(target.streamId);
-            lastKnownWatchedEncoder.delete(target.streamId);
-            lastKnownWatchedCodec.delete(target.streamId);
-            notifiedCodecFallback.delete(target.streamId);
+            clearWatchedTracking(target.streamId);
             recentlyEndedStreamers.set(target.streamerId, {
                 channelId,
                 endedAt: Date.now(),
@@ -1192,7 +1185,7 @@ async function fallbackSrtToWebRtc(
 }
 
 export async function watchRemoteStream(target: ActiveStreamInfo) {
-    if (!nativeApi || !settingsGetter || busy || !currentVoiceChannelId) return;
+    if (!nativeApi || !settingsGetter || joiningStreams.has(target.streamId) || !currentVoiceChannelId) return;
     if (
         webrtcViewers.has(target.streamId) ||
         localStatus?.watched.some(w => w.streamId === target.streamId)
@@ -1200,7 +1193,7 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
         return;
     }
 
-    const totalWatched = (localStatus?.watched.length ?? 0) + webrtcViewers.size;
+    const totalWatched = (localStatus?.watched.length ?? 0) + webrtcViewers.size + joiningStreams.size;
     if (totalWatched >= MAX_COMBINED_WATCHED) {
         showToast({
             text: `You can watch up to ${MAX_COMBINED_WATCHED} P2P streams at the same time.`,
@@ -1219,7 +1212,7 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
     const cfg = settingsGetter();
     const effectiveKey = resolveEffectiveGroupKey(cfg.groupKey, channelId);
 
-    busy = true;
+    joiningStreams.add(target.streamId);
     try {
         const [viewerHasIpv6, supportsHevc] = await Promise.all([
             nativeApi.hasIpv6Connectivity(),
@@ -1364,7 +1357,7 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
         logger.error("watchStream failed:", msg, err);
         showToast({ text: msg, variant: "critical", position: "bottom", duration: 6000 });
     } finally {
-        busy = false;
+        joiningStreams.delete(target.streamId);
         maybeFulfillPendingAutoWatch();
     }
 }
@@ -1408,15 +1401,7 @@ export function watchOrJoinRemoteStream(target: ActiveStreamInfo) {
 
 export async function stopWatchingRemoteStream(streamId: string) {
     bumpWatchGen(streamId);
-    const missingTimer = missingStreamTimers.get(streamId);
-    if (missingTimer) {
-        clearTimeout(missingTimer);
-        missingStreamTimers.delete(streamId);
-    }
-    lastKnownWatchedQuality.delete(streamId);
-    lastKnownWatchedEncoder.delete(streamId);
-    lastKnownWatchedCodec.delete(streamId);
-    notifiedCodecFallback.delete(streamId);
+    clearWatchedTracking(streamId);
     const rtcEntry = webrtcViewers.get(streamId);
     const endedStreamerId =
         rtcEntry?.streamerId ??
@@ -1475,20 +1460,13 @@ function ensureWebRtcJoinDrain(gen: number) {
     }, 300);
 }
 
-function clearMissingStreamTimers() {
-    for (const t of missingStreamTimers.values()) {
-        clearTimeout(t);
-    }
-    missingStreamTimers.clear();
-}
-
 function maybeFulfillPendingAutoWatch() {
     if (!pendingAutoWatch) return;
     if (Date.now() > pendingAutoWatch.expiresAt) {
         pendingAutoWatch = null;
         return;
     }
-    if (!currentVoiceChannelId || channelReadyGen !== pollGen || busy) return;
+    if (!currentVoiceChannelId || channelReadyGen !== pollGen) return;
     if (pendingAutoWatch.channelId !== currentVoiceChannelId) return;
 
     const target =
@@ -1503,7 +1481,7 @@ function maybeFulfillPendingAutoWatch() {
                 ((pendingAutoWatch?.streamId && r.streamId === pendingAutoWatch.streamId) ||
                     r.streamerId === pendingAutoWatch?.streamerId),
         );
-    if (!target) return;
+    if (!target || joiningStreams.has(target.streamId)) return;
 
     pendingAutoWatch = null;
     void watchRemoteStream(target);
@@ -1529,10 +1507,7 @@ function handleChannelRemoteStreams(found: ActiveStreamInfo[], channelId: string
                 if (gen !== pollGen) return;
                 const current = webrtcViewers.get(sid);
                 if (!current || current.viewer !== expectedViewer) return;
-                lastKnownWatchedQuality.delete(sid);
-                lastKnownWatchedEncoder.delete(sid);
-                lastKnownWatchedCodec.delete(sid);
-                notifiedCodecFallback.delete(sid);
+                clearWatchedTracking(sid);
                 webrtcViewers.delete(sid);
                 current.viewer.close();
                 syncDiscordStores();
@@ -1731,7 +1706,10 @@ function handleVoiceChannelChange() {
         channelPresenceClient.close();
         channelPresenceClient = null;
     }
-    clearMissingStreamTimers();
+    for (const timer of missingStreamTimers.values()) {
+        clearTimeout(timer);
+    }
+    missingStreamTimers.clear();
     stopWebRtcJoinDrain();
     lastLoggedCaptureFallback = null;
     lastLoggedAudioError = null;
@@ -1742,10 +1720,7 @@ function handleVoiceChannelChange() {
         pendingFallbacks.clear();
         recentFallbacks.clear();
         recentlyEndedStreamers.clear();
-        lastKnownWatchedQuality.clear();
-        lastKnownWatchedEncoder.clear();
-        lastKnownWatchedCodec.clear();
-        notifiedCodecFallback.clear();
+        clearWatchedTracking();
         lastNotifiedHostCodec = "hevc";
         teardownWebRtcHost();
         teardownAllWebRtcViewers();
@@ -1966,7 +1941,7 @@ export function stopNativeBridge() {
         channelPresenceClient.close();
         channelPresenceClient = null;
     }
-    clearMissingStreamTimers();
+    clearWatchedTracking();
     teardownGuildPresence(false);
     pendingAutoWatch = null;
     activeTeardownPromise = Promise.resolve();
@@ -1985,10 +1960,8 @@ export function stopNativeBridge() {
     pendingFallbacks.clear();
     recentFallbacks.clear();
     recentlyEndedStreamers.clear();
-    lastKnownWatchedQuality.clear();
-    lastKnownWatchedEncoder.clear();
-    lastKnownWatchedCodec.clear();
-    notifiedCodecFallback.clear();
+    joiningStreams.clear();
+    clearWatchedTracking();
     lastNotifiedHostCodec = "hevc";
     teardownWebRtcHost();
     teardownAllWebRtcViewers();
@@ -2016,8 +1989,191 @@ export function stopNativeBridge() {
     }
 }
 
+async function startP2PBroadcast(params: {
+    targetChannelId: string;
+    isSwitching: boolean;
+    cfgFallback: P2PSettingsSnapshot;
+    source: CaptureSource;
+    fps: number;
+    encoder: VideoEncoderKind;
+    quality: StreamQualityPreset;
+    resolution: StreamResolutionPreset;
+    latencyMode: StreamLatencyMode;
+    shareAudio: boolean;
+}) {
+    const {
+        targetChannelId,
+        isSwitching,
+        cfgFallback,
+        source,
+        fps,
+        encoder,
+        quality,
+        resolution,
+        latencyMode,
+        shareAudio,
+    } = params;
+    const currentUser = UserStore.getCurrentUser();
+    if (!nativeApi || broadcastBusy || currentVoiceChannelId !== targetChannelId || !currentUser) return;
+    const latestCfg = settingsGetter?.() ?? cfgFallback;
+    broadcastBusy = true;
+    logger.info("Starting P2P stream:", {
+        channelId: targetChannelId,
+        sourceKind: source.kind,
+        sourceName: source.name,
+        sourceId: source.id,
+        displayIndex: source.displayIndex,
+        windowHwnd: source.windowHwnd,
+        fps,
+        encoder,
+        quality,
+        resolution,
+        latencyMode,
+        shareAudio,
+        audioBitrateKbps: latestCfg.audioBitrateKbps,
+        signalingUrl: latestCfg.signalingUrl,
+    });
+    try {
+        if (!localStatus?.ffmpegReady) {
+            showToast({
+                text: "Setting up P2P engine (downloading FFmpeg 9.1 on first use)...",
+                variant: "default",
+                position: "bottom",
+                duration: 4000,
+            });
+        }
+        broadcastActionGen++;
+        lastNotifiedHostCodec = "hevc";
+        if (localStatus?.streaming) {
+            teardownWebRtcHost("source_switched");
+        }
+        localSourceIcon = source.appIconDataUrl ?? undefined;
+        const targetGuildId = getChannelGuildId(targetChannelId);
+        const hasCustomKey = latestCfg.groupKey.trim().length >= 12;
+        const mirrorGuildId =
+            targetGuildId &&
+            (hasCustomKey ||
+                isPublicGuildChannelForAutoPresence(targetChannelId, targetGuildId))
+                ? targetGuildId
+                : undefined;
+        await nativeApi.startStreaming({
+            signalingUrl: latestCfg.signalingUrl,
+            groupKey: resolveEffectiveGroupKey(latestCfg.groupKey, targetChannelId),
+            channelId: targetChannelId,
+            guildId: mirrorGuildId,
+            guildGroupKey: mirrorGuildId
+                ? resolveEffectiveGuildGroupKey(latestCfg.groupKey, mirrorGuildId)
+                : undefined,
+            streamerId: currentUser.id,
+            streamerName: currentUser.globalName || currentUser.username,
+            sourceKind: source.kind,
+            sourceName: source.name,
+            sourceId: source.id,
+            thumbnailDataUrl: source.thumbnailDataUrl,
+            monitorIndex: source.displayIndex,
+            monitorBounds: source.bounds,
+            windowHwnd: source.windowHwnd,
+            fps,
+            encoder,
+            encoderGpu: detectLocalGpuName() ?? undefined,
+            quality,
+            resolution,
+            sourceWidth: source.bounds?.width ?? source.width,
+            sourceHeight: source.bounds?.height ?? source.height,
+            monitorRefreshRate: source.refreshRate,
+            latencyMode,
+            enableAudio: shareAudio,
+            audioBitrateKbps: latestCfg.audioBitrateKbps,
+            ffmpegPath: latestCfg.ffmpegPath || undefined,
+        });
+
+        if (currentVoiceChannelId !== targetChannelId || !nativeApi) {
+            void nativeApi?.stopStreaming().catch(() => {});
+            return;
+        }
+
+        teardownWebRtcHost();
+        ensureWebRtcHost();
+
+        try {
+            await nativeApi.startPreview();
+        } catch (prevErr) {
+            logger.warn("Auto-preview failed (stream still live):", prevErr);
+        }
+
+        if (currentVoiceChannelId !== targetChannelId || !nativeApi) {
+            teardownWebRtcHost();
+            void nativeApi?.stopStreaming().catch(() => {});
+            return;
+        }
+
+        const postStartStatus = await nativeApi.getStatus();
+        if (currentVoiceChannelId !== targetChannelId || !nativeApi) {
+            teardownWebRtcHost();
+            void nativeApi?.stopStreaming().catch(() => {});
+            return;
+        }
+        localStatus = postStartStatus;
+        lastNotifiedHostCodec = postStartStatus.videoCodec ?? "hevc";
+        lastLoggedEngineError = null;
+        syncDiscordStores();
+
+        p2pTelemetry.emit(
+            {
+                event: "stream_started",
+                role: "streamer",
+                encoder: localStatus.resolvedEncoder ?? encoder,
+                sourceKind: source.kind,
+                fps,
+                quality,
+                latencyMode,
+                hasIpv6: localStatus.streamMeta?.hasIpv6 ?? Boolean(localStatus.ipv6),
+                hasAudio: Boolean(localStatus.streamMeta?.hasAudio),
+                zeroCopy: localStatus.zeroCopy,
+                reason: localStatus.captureBackend ?? undefined,
+                ok: true,
+            },
+            true,
+        );
+
+        logger.info("P2P stream live:", {
+            streamId: localStatus.streamId,
+            hasIpv6: Boolean(localStatus.ipv6),
+        });
+        showToast({
+            text: `${isSwitching ? "Switched P2P stream" : "Live via P2P H.265"}: ${localStatus.streamMeta?.sourceName ?? source.name}`,
+            variant: "success",
+            position: "bottom",
+            duration: 3000,
+        });
+    } catch (err) {
+        const msg = formatIpcError(err);
+        logger.error("startStreaming failed:", msg, err);
+        p2pTelemetry.emit(
+            {
+                event: "stream_start_failed",
+                role: "streamer",
+                encoder,
+                sourceKind: source.kind,
+                error: msg,
+                ok: false,
+            },
+            true,
+        );
+        showToast({
+            text: msg,
+            variant: "critical",
+            position: "bottom",
+            duration: 6000,
+        });
+    } finally {
+        broadcastBusy = false;
+        maybeFulfillPendingAutoWatch();
+    }
+}
+
 function openP2PSourcePicker(channel: Channel, isSwitching = false) {
-    if (!nativeApi || !settingsGetter || busy) return;
+    if (!nativeApi || !settingsGetter || broadcastBusy) return;
     const cfg = settingsGetter();
     const currentUser = UserStore.getCurrentUser();
     if (!currentUser) return;
@@ -2073,7 +2229,7 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
             defaultLatencyMode={cfg.defaultLatencyMode}
             defaultShareAudio={cfg.defaultShareAudio}
             audioBitrateKbps={cfg.audioBitrateKbps}
-            onConfirm={async (
+            onConfirm={(
                 source,
                 fps,
                 encoder,
@@ -2081,163 +2237,20 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                 resolution,
                 latencyMode,
                 shareAudio,
-            ) => {
-                if (!nativeApi || busy || currentVoiceChannelId !== targetChannelId) return;
-                const latestCfg = settingsGetter?.() ?? cfg;
-                busy = true;
-                logger.info("Starting P2P stream:", {
-                    channelId: targetChannelId,
-                    sourceKind: source.kind,
-                    sourceName: source.name,
-                    sourceId: source.id,
-                    displayIndex: source.displayIndex,
-                    windowHwnd: source.windowHwnd,
+            ) =>
+                startP2PBroadcast({
+                    targetChannelId,
+                    isSwitching,
+                    cfgFallback: cfg,
+                    source,
                     fps,
                     encoder,
                     quality,
                     resolution,
                     latencyMode,
                     shareAudio,
-                    audioBitrateKbps: latestCfg.audioBitrateKbps,
-                    signalingUrl: latestCfg.signalingUrl,
-                });
-                try {
-                    if (!localStatus?.ffmpegReady) {
-                        showToast({
-                            text: "Setting up P2P engine (downloading FFmpeg 9.1 on first use)...",
-                            variant: "default",
-                            position: "bottom",
-                            duration: 4000,
-                        });
-                    }
-                    broadcastActionGen++;
-                    lastNotifiedHostCodec = "hevc";
-                    if (localStatus?.streaming) {
-                        teardownWebRtcHost("source_switched");
-                    }
-                    localSourceIcon = source.appIconDataUrl ?? undefined;
-                    const targetGuildId = getChannelGuildId(targetChannelId);
-                    const hasCustomKey = latestCfg.groupKey.trim().length >= 12;
-                    const mirrorGuildId =
-                        targetGuildId &&
-                        (hasCustomKey ||
-                            isPublicGuildChannelForAutoPresence(targetChannelId, targetGuildId))
-                            ? targetGuildId
-                            : undefined;
-                    await nativeApi.startStreaming({
-                        signalingUrl: latestCfg.signalingUrl,
-                        groupKey: resolveEffectiveGroupKey(latestCfg.groupKey, targetChannelId),
-                        channelId: targetChannelId,
-                        guildId: mirrorGuildId,
-                        guildGroupKey: mirrorGuildId
-                            ? resolveEffectiveGuildGroupKey(latestCfg.groupKey, mirrorGuildId)
-                            : undefined,
-                        streamerId: currentUser.id,
-                        streamerName: currentUser.globalName || currentUser.username,
-                        sourceKind: source.kind,
-                        sourceName: source.name,
-                        sourceId: source.id,
-                        thumbnailDataUrl: source.thumbnailDataUrl,
-                        monitorIndex: source.displayIndex,
-                        monitorBounds: source.bounds,
-                        windowHwnd: source.windowHwnd,
-                        fps,
-                        encoder,
-                        encoderGpu: detectLocalGpuName() ?? undefined,
-                        quality,
-                        resolution,
-                        sourceWidth: source.bounds?.width ?? source.width,
-                        sourceHeight: source.bounds?.height ?? source.height,
-                        latencyMode,
-                        enableAudio: shareAudio,
-                        audioBitrateKbps: latestCfg.audioBitrateKbps,
-                        ffmpegPath: latestCfg.ffmpegPath || undefined,
-                    });
-
-                    if (currentVoiceChannelId !== targetChannelId || !nativeApi) {
-                        void nativeApi?.stopStreaming().catch(() => {});
-                        return;
-                    }
-
-                    teardownWebRtcHost();
-                    ensureWebRtcHost();
-
-                    try {
-                        await nativeApi.startPreview();
-                    } catch (prevErr) {
-                        logger.warn("Auto-preview failed (stream still live):", prevErr);
-                    }
-
-                    if (currentVoiceChannelId !== targetChannelId || !nativeApi) {
-                        teardownWebRtcHost();
-                        void nativeApi?.stopStreaming().catch(() => {});
-                        return;
-                    }
-
-                    const postStartStatus = await nativeApi.getStatus();
-                    if (currentVoiceChannelId !== targetChannelId || !nativeApi) {
-                        teardownWebRtcHost();
-                        void nativeApi?.stopStreaming().catch(() => {});
-                        return;
-                    }
-                    localStatus = postStartStatus;
-                    lastNotifiedHostCodec = postStartStatus.videoCodec ?? "hevc";
-                    lastLoggedEngineError = null;
-                    syncDiscordStores();
-
-                    p2pTelemetry.emit(
-                        {
-                            event: "stream_started",
-                            role: "streamer",
-                            encoder: localStatus.resolvedEncoder ?? encoder,
-                            sourceKind: source.kind,
-                            fps,
-                            quality,
-                            latencyMode,
-                            hasIpv6: localStatus.streamMeta?.hasIpv6 ?? Boolean(localStatus.ipv6),
-                            hasAudio: Boolean(localStatus.streamMeta?.hasAudio),
-                            zeroCopy: localStatus.zeroCopy,
-                            reason: localStatus.captureBackend ?? undefined,
-                            ok: true,
-                        },
-                        true,
-                    );
-
-                    logger.info("P2P stream live:", {
-                        streamId: localStatus.streamId,
-                        hasIpv6: Boolean(localStatus.ipv6),
-                    });
-                    showToast({
-                        text: `${isSwitching ? "Switched P2P stream" : "Live via P2P H.265"}: ${localStatus.streamMeta?.sourceName ?? source.name}`,
-                        variant: "success",
-                        position: "bottom",
-                        duration: 3000,
-                    });
-                } catch (err) {
-                    const msg = formatIpcError(err);
-                    logger.error("startStreaming failed:", msg, err);
-                    p2pTelemetry.emit(
-                        {
-                            event: "stream_start_failed",
-                            role: "streamer",
-                            encoder,
-                            sourceKind: source.kind,
-                            error: msg,
-                            ok: false,
-                        },
-                        true,
-                    );
-                    showToast({
-                        text: msg,
-                        variant: "critical",
-                        position: "bottom",
-                        duration: 6000,
-                    });
-                } finally {
-                    busy = false;
-                    maybeFulfillPendingAutoWatch();
-                }
-            }}
+                })
+            }
         />
     ));
 }
@@ -2307,7 +2320,7 @@ export function onNativeWatchStream(stream: {
     );
     if (activeVoiceId === stream.channelId) {
         const target = remoteStreams.find(r => r.streamerId === stream.ownerId) ?? guildTarget;
-        if (channelReadyGen === pollGen && !busy && target) {
+        if (channelReadyGen === pollGen && target && !joiningStreams.has(target.streamId)) {
             void watchRemoteStream(target);
         } else {
             pendingAutoWatch = {

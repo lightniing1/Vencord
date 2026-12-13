@@ -14,6 +14,7 @@ import { Paragraph } from "@components/Paragraph";
 import definePlugin, { OptionType, type PluginNative } from "@utils/types";
 import type { User } from "@vencord/discord-types";
 import { MediaEngineStore, Menu, React, showToast, TextInput, useState, useStateFromStores } from "@webpack/common";
+
 import {
     getDiscordStreamAudioState,
     setDiscordStreamVolume,
@@ -42,7 +43,18 @@ import {
     stopWatchingRemoteStream,
     watchOrJoinRemoteStream,
 } from "./p2pStore";
-import type { AudioBitrateKbps, StreamLatencyMode, StreamQualityPreset, StreamResolutionPreset, VideoEncoderKind } from "./protocol";
+import {
+    type AudioBitrateKbps,
+    DYNAMIC_FPS,
+    FPS_OPTIONS,
+    LATENCY_OPTIONS,
+    QUALITY_OPTIONS,
+    RESOLUTION_OPTIONS,
+    type StreamLatencyMode,
+    type StreamQualityPreset,
+    type StreamResolutionPreset,
+    type VideoEncoderKind,
+} from "./protocol";
 import style from "./styles.css?managed";
 
 function GroupKeySetting({ value, onChange }: { value: string; onChange: (v: string) => void }) {
@@ -131,40 +143,22 @@ const settings = definePluginSettings({
     defaultResolution: {
         type: OptionType.SELECT,
         description: "Default maximum stream resolution (FidelityFX CAS upscales cleanly on higher-res screens)",
-        options: [
-            { label: "720p (1280×720)", value: "720p" },
-            { label: "1080p (Recommended)", value: "1080p", default: true },
-            { label: "1440p (2560×1440)", value: "1440p" },
-            { label: "4K (3840×2160)", value: "4k" },
-            { label: "Native (Source)", value: "native" },
-        ],
+        options: RESOLUTION_OPTIONS.map(o => ({ ...o, ...(o.value === "1080p" ? { default: true } : {}) })),
     },
     defaultFps: {
         type: OptionType.SELECT,
-        description: "Default capture frame rate",
-        options: [
-            { label: "30 FPS", value: 30 },
-            { label: "60 FPS", value: 60, default: true },
-        ],
+        description: "Default capture frame rate (Dynamic follows game/window FPS up to your display refresh rate)",
+        options: FPS_OPTIONS.map(o => ({ ...o, ...(o.value === 60 ? { default: true } : {}) })),
     },
     defaultQuality: {
         type: OptionType.SELECT,
         description: "Default VBR quality preset & max bitrate cap",
-        options: [
-            { label: "Very Low (4 Mbps)", value: "very_low" },
-            { label: "Low (7 Mbps)", value: "low" },
-            { label: "Balanced (12 Mbps)", value: "balanced" },
-            { label: "High Fidelity (20 Mbps)", value: "high", default: true },
-            { label: "Ultra / Fiber (35 Mbps)", value: "ultra" },
-        ],
+        options: QUALITY_OPTIONS.map(o => ({ ...o, ...(o.value === "high" ? { default: true } : {}) })),
     },
     defaultLatencyMode: {
         type: OptionType.SELECT,
         description: "Default latency vs visual fidelity priority",
-        options: [
-            { label: "Low Latency (~100 ms)", value: "low_latency", default: true },
-            { label: "Max Fidelity (Higher Quality)", value: "max_fidelity" },
-        ],
+        options: LATENCY_OPTIONS.map(o => ({ ...o, ...(o.value === "low_latency" ? { default: true } : {}) })),
     },
     encoder: {
         type: OptionType.SELECT,
@@ -209,11 +203,14 @@ const getPluginSettings = () => {
     const rawBitrate = Number(settings.store.audioBitrateKbps);
     const audioBitrateKbps: AudioBitrateKbps =
         rawBitrate === 128 || rawBitrate === 192 || rawBitrate === 256 || rawBitrate === 320 ? rawBitrate : 192;
+    const rawFps = Number(settings.store.defaultFps);
+    const defaultFps =
+        rawFps === DYNAMIC_FPS ? DYNAMIC_FPS : Number.isFinite(rawFps) && rawFps > 0 ? rawFps : 60;
     return {
         shareMode: (settings.store.shareMode || "ask") as ShareMode,
         signalingUrl: settings.store.signalingUrl,
         groupKey: settings.store.groupKey,
-        defaultFps: Number(settings.store.defaultFps) || 60,
+        defaultFps,
         defaultQuality: (settings.store.defaultQuality || "high") as StreamQualityPreset,
         defaultResolution: (settings.store.defaultResolution || "1080p") as StreamResolutionPreset,
         defaultLatencyMode: (settings.store.defaultLatencyMode || "low_latency") as StreamLatencyMode,

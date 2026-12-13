@@ -4,13 +4,16 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { type ChildProcess,execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import dgram from "node:dgram";
-import http from "node:http";
 import os from "node:os";
-import path from "node:path";
 
 import { ensureAudioHelper, resolveAudioHelper } from "./audioHelperManager";
+import {
+    buildCaptureArgs as buildCaptureArgsFromOpts,
+    type CaptureBackendKind,
+    resolveActiveEncoderName,
+} from "./captureArgs";
 import {
     decryptPayload,
     type DerivedRoomKeys,
@@ -18,7 +21,6 @@ import {
     encryptPayload,
     randomSrtPassphrase,
     randomToken,
-    timingSafeEqualStr,
 } from "./crypto";
 import {
     downloadManagedFfmpeg,
@@ -26,9 +28,20 @@ import {
     resolveFfmpeg,
     selectBestEncoder,
 } from "./ffmpegManager";
+import { createLocalHttpFrameBridge, type LocalHttpBridge } from "./localHttpBridge";
 import { MpegTsAudioInjector } from "./mpegtsAudioInjector";
-import { type FramedMediaPacket,MpegTsMediaDemuxer } from "./mpegtsDemuxer";
 import { OggOpusExtractor } from "./oggOpusExtractor";
+import {
+    buildSrtUrl,
+    detectOutboundIpv6,
+    killProcessTree,
+    redactSecrets,
+    spawnFfmpeg,
+    SRT_LATENCY_FIDELITY_US,
+    SRT_LATENCY_LOW_US,
+    stopAudioHelperGracefully,
+    tryDetectOutboundIpv6,
+} from "./processUtils";
 import {
     type AcceptPayload,
     type ActiveStreamInfo,
@@ -43,29 +56,21 @@ import {
     DEFAULT_HEVC_CODEC,
     DEFAULT_OPUS_CHANNELS,
     DEFAULT_OPUS_SAMPLE_RATE,
+    DYNAMIC_FPS,
     type EngineRole,
     type EngineStatus,
     formatEncoderHardwareLabel,
-    FRAME_FLAG_AUDIO,
-    FRAME_HEADER_BYTES,
     type HardwareCapabilitiesInfo,
     type IceServersResponse,
     isFreshTimestamp,
     isGlobalUnicastIpv6,
     isValidId,
     isValidNonce,
-    isValidPassphrase,
-    isValidPort,
-    isValidScopeId,
     isValidSdp,
-    isValidSignalingUrl,
-    isValidVideoCodec,
     isValidWindowHwnd,
     type JoinPayload,
     type JoinTransportMode,
     type LocalPlayerEndpoint,
-    mapEncoderForCodec,
-    MAX_AUDIO_PACKET_BYTES,
     nextLowerQuality,
     parseGpuRendererName,
     type PendingWebRtcJoin,
@@ -74,7 +79,6 @@ import {
     type PresenceSessionInfo,
     type QualityStepDownResult,
     type RawEncryptedStreamRecord,
-    redactTelemetryString,
     type StartStreamOptions,
     type StreamLatencyMode,
     type StreamMeta,
@@ -86,82 +90,33 @@ import {
     type WatchStreamOptions,
     type WebRtcWatchOptions,
 } from "./protocol";
+import {
+    buildPresenceSession,
+    decryptPresenceRecords,
+    fetchIceServers,
+    fetchPresenceStreams,
+    postTelemetryEvents,
+    sanitizeThumbnail,
+    signalingFetch,
+    waitForAccept,
+} from "./signalingClient";
+
+export { detectOutboundIpv6, tryDetectOutboundIpv6 };
 
 const MAX_VIEWERS = 8;
 const MAX_WATCHED_STREAMS = 4;
-const MAX_LOCAL_HTTP_CLIENTS = 4;
 const MAX_PENDING_WEBRTC_JOINS = 16;
 const MAX_SEEN_NONCES = 256;
-const SRT_LATENCY_LOW_US = 80_000;
-const SRT_LATENCY_FIDELITY_US = 150_000;
-const SRT_SOCKET_BUF_BYTES = 16 * 1024 * 1024;
 const PIPE_BACKPRESSURE_LIMIT_BYTES = 2 * 1024 * 1024;
 const MPEGTS_PACKET_BYTES = 188;
 const MPEGTS_SYNC_BYTE = 0x47;
 const HEARTBEAT_MS = 8_000;
 const JOIN_POLL_MS = 600;
-const ACCEPT_TIMEOUT_MS = 15_000;
-
-const QUALITY_PROFILES: Record<StreamQualityPreset, { cq: number; maxrateKbps: number }> = {
-    very_low: { cq: 28, maxrateKbps: 4_000 },
-    low: { cq: 24, maxrateKbps: 7_000 },
-    balanced: { cq: 20, maxrateKbps: 12_000 },
-    high: { cq: 16, maxrateKbps: 20_000 },
-    ultra: { cq: 13, maxrateKbps: 35_000 },
-};
-
-const MAX_THUMBNAIL_CHARS = 10_000;
-const JPEG_DATA_URL_RE = /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/;
-
-function sanitizeCaptureBounds(bounds?: CaptureBounds): CaptureBounds | null {
-    if (!bounds || typeof bounds !== "object") return null;
-    const { x, y, width, height } = bounds;
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(width) || !Number.isFinite(height)) {
-        return null;
-    }
-    const w = Math.floor(width / 2) * 2;
-    const h = Math.floor(height / 2) * 2;
-    if (w < 64 || h < 64 || w > 16384 || h > 16384) return null;
-    return {
-        x: Math.max(-32768, Math.min(32768, Math.trunc(x))),
-        y: Math.max(-32768, Math.min(32768, Math.trunc(y))),
-        width: w,
-        height: h,
-    };
-}
-
-function sanitizeThumbnail(raw: unknown): string | null {
-    if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_THUMBNAIL_CHARS) return null;
-    return JPEG_DATA_URL_RE.test(raw) ? raw : null;
-}
-
-const ALLOWED_DISCORD_ORIGINS = new Set([
-    "https://discord.com",
-    "https://ptb.discord.com",
-    "https://canary.discord.com",
-]);
 
 interface ViewerRelay {
     viewerId: string;
     srtPort: number;
     process: ChildProcess;
-}
-
-interface HttpClientState {
-    res: http.ServerResponse;
-    needsKeyframe: boolean;
-}
-
-interface LocalHttpBridge {
-    proc: ChildProcess | null;
-    server: http.Server;
-    playerUrl: string;
-    playerToken: string;
-    readonly hasSentFrame: boolean;
-    writeMpegTs(chunk: Buffer): void;
-    writeAudioFrame(opusPayload: Buffer, timestampUs: bigint): void;
-    clearStaticKeyframe(): void;
-    close(sync?: boolean): Promise<void>;
 }
 
 interface WatchedStreamSession {
@@ -181,244 +136,6 @@ export interface EngineCallbacks {
     forceLoopbackIpv6?: boolean;
 }
 
-function redactSecrets(text: string): string {
-    return text.replace(/passphrase=(?:\[REDACTED\])?[^&\s'"]+/gi, "passphrase=[REDACTED]");
-}
-
-function getWin32TaskkillPath(): string {
-    return path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
-}
-
-/**
- * Queries the OS kernel routing table (without sending any network packets)
- * to discover the exact RFC 6724 outbound global unicast IPv6 source address
- * that FFmpeg will use when binding `[::]:port`.
- */
-export async function detectOutboundIpv6(forceLoopback = false): Promise<string> {
-    if (forceLoopback) return "::1";
-
-    return new Promise((resolve, reject) => {
-        const sock = dgram.createSocket("udp6");
-        let settled = false;
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        const cleanup = () => {
-            if (timer) {
-                clearTimeout(timer);
-                timer = null;
-            }
-            try {
-                sock.close();
-            } catch {
-                // ignore
-            }
-        };
-        const settleReject = (err: Error) => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            reject(err);
-        };
-        const settleResolve = (addr: string) => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            resolve(addr);
-        };
-
-        timer = setTimeout(() => {
-            settleReject(new Error("IPv6 connectivity probe timed out."));
-        }, 2_000);
-
-        sock.once("error", err => {
-            settleReject(new Error(`IPv6 connectivity unavailable: ${err.message}`));
-        });
-
-        try {
-            sock.connect(443, "2606:4700:4700::1111", () => {
-                try {
-                    const { address } = sock.address();
-                    if (!isGlobalUnicastIpv6(address, false)) {
-                        settleReject(new Error(`No global unicast IPv6 address detected (got ${address}).`));
-                        return;
-                    }
-                    settleResolve(address);
-                } catch (err) {
-                    settleReject(err instanceof Error ? err : new Error(String(err)));
-                }
-            });
-        } catch (err) {
-            settleReject(err instanceof Error ? err : new Error(String(err)));
-        }
-    });
-}
-
-export async function tryDetectOutboundIpv6(forceLoopback = false): Promise<string | null> {
-    try {
-        return await detectOutboundIpv6(forceLoopback);
-    } catch {
-        return null;
-    }
-}
-
-function killProcessTree(proc: ChildProcess, sync = false): Promise<void> {
-    try {
-        proc.stdout?.destroy();
-        proc.stderr?.destroy();
-        proc.stdin?.destroy();
-    } catch {
-        // ignore
-    }
-    if (!proc.pid || proc.exitCode !== null) {
-        proc.unref();
-        return Promise.resolve();
-    }
-    const { pid } = proc;
-    proc.unref();
-
-    // On Windows, ALWAYS terminate the full process tree FIRST via `taskkill /t /f`.
-    // Calling `proc.kill()` first kills package-manager shims (Chocolatey/Scoop) immediately
-    // while orphaning the real `ffmpeg.exe` child process holding DXGI/NVENC GPU sessions!
-    if (process.platform === "win32") {
-        const taskkill = getWin32TaskkillPath();
-        if (sync) {
-            try {
-                execFileSync(taskkill, ["/pid", String(pid), "/t", "/f"], {
-                    stdio: "ignore",
-                    windowsHide: true,
-                    timeout: 3000,
-                });
-            } catch {
-                try {
-                    proc.kill("SIGKILL");
-                } catch {
-                    // ignore
-                }
-            }
-            return Promise.resolve();
-        }
-        return new Promise<void>(resolve => {
-            try {
-                const killer = spawn(taskkill, ["/pid", String(pid), "/t", "/f"], {
-                    stdio: "ignore",
-                    windowsHide: true,
-                    shell: false,
-                });
-                const done = () => resolve();
-                killer.once("close", done);
-                killer.once("error", () => {
-                    try {
-                        proc.kill("SIGKILL");
-                    } catch {
-                        // ignore
-                    }
-                    resolve();
-                });
-                killer.unref();
-            } catch {
-                try {
-                    proc.kill("SIGKILL");
-                } catch {
-                    // ignore
-                }
-                resolve();
-            }
-        });
-    }
-
-    try {
-        proc.kill("SIGTERM");
-    } catch {
-        // ignore
-    }
-    return Promise.resolve();
-}
-
-/**
- * Lets `p2p-audio-capture.exe` exit gracefully on stdin EOF so it can call `IAudioClient::Stop()`
- * and release its WASAPI Process Loopback COM handle in `audiodg.exe` before falling back to `taskkill /f`.
- */
-function stopAudioHelperGracefully(proc: ChildProcess, sync: boolean): Promise<void> {
-    try {
-        proc.stdin?.end();
-    } catch {
-        // ignore
-    }
-    if (sync || !proc.pid || proc.exitCode !== null) {
-        return killProcessTree(proc, sync);
-    }
-    return new Promise<void>(resolve => {
-        let settled = false;
-        let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
-        const finish = () => {
-            if (settled) return;
-            settled = true;
-            if (forceKillTimer) {
-                clearTimeout(forceKillTimer);
-                forceKillTimer = null;
-            }
-            proc.removeListener("exit", onExit);
-            resolve();
-        };
-        const onExit = () => {
-            try {
-                proc.stdout?.destroy();
-                proc.stderr?.destroy();
-                proc.stdin?.destroy();
-            } catch {
-                // ignore
-            }
-            proc.unref();
-            finish();
-        };
-        proc.once("exit", onExit);
-        forceKillTimer = setTimeout(() => {
-            forceKillTimer = null;
-            void killProcessTree(proc, false).finally(finish);
-        }, 500);
-        forceKillTimer.unref?.();
-    });
-}
-
-function buildSrtUrl(
-    ipv6: string,
-    port: number,
-    mode: "rendezvous" | "listener" | "caller",
-    passphrase: string,
-    isSender: boolean,
-    allowLoopback: boolean,
-    latencyUs = SRT_LATENCY_LOW_US
-): string {
-    if (!isGlobalUnicastIpv6(ipv6, allowLoopback)) throw new Error("Invalid peer IPv6 address.");
-    if (!isValidPort(port)) throw new Error("Invalid SRT port.");
-    if (!isValidPassphrase(passphrase)) throw new Error("Invalid SRT passphrase.");
-    const safeLatency = Number.isFinite(latencyUs)
-        ? Math.max(40_000, Math.min(500_000, Math.trunc(latencyUs)))
-        : SRT_LATENCY_LOW_US;
-
-    const params = new URLSearchParams({
-        mode,
-        latency: String(safeLatency),
-        connect_timeout: "10000",
-        pbkeylen: "32",
-        passphrase,
-        enforced_encryption: "1",
-        transtype: "live",
-        sndbuf: String(SRT_SOCKET_BUF_BYTES),
-        rcvbuf: String(SRT_SOCKET_BUF_BYTES),
-        nakreport: "1",
-        tlpktdrop: "1",
-        oheadbw: "25",
-    });
-    if (isSender) {
-        params.set("pkt_size", "1316");
-    }
-    if (mode === "listener") {
-        // FFmpeg libsrt `listen_timeout` is in microseconds; prevents orphaned listener relays hanging forever
-        params.set("listen_timeout", "10000000");
-    }
-    return `srt://[${ipv6}]:${port}?${params.toString()}`;
-}
-
 export class P2PStreamEngine {
     // Outgoing broadcast state (completely independent from watched remote streams)
     private broadcastActive = false;
@@ -434,7 +151,7 @@ export class P2PStreamEngine {
     private broadcastVideoCodec: VideoCodecKind = "hevc";
     private relaunchCaptureForQuality: ((nextQuality: StreamQualityPreset) => void) | null = null;
     private relaunchCaptureForCodec: ((nextCodec: VideoCodecKind) => void) | null = null;
-    private broadcastCaptureBackend: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override" | null = null;
+    private broadcastCaptureBackend: CaptureBackendKind | null = null;
     private broadcastZeroCopy = false;
     private captureFallbackReason: string | null = null;
     private audioError: string | null = null;
@@ -571,35 +288,6 @@ export class P2PStreamEngine {
         return { changed: true, codec: "h264", codecString: DEFAULT_H264_CODEC };
     }
 
-    private spawnFfmpeg(
-        binaryPath: string,
-        args: string[],
-        io: { pipeStdin?: boolean; captureStdout?: boolean },
-        onError: (err: Error) => void
-    ): { proc: ChildProcess; getStderrTail: () => string } {
-        const proc = spawn(binaryPath, args, {
-            stdio: [io.pipeStdin ? "pipe" : "ignore", io.captureStdout ? "pipe" : "ignore", "pipe"],
-            windowsHide: true,
-            shell: false,
-        });
-
-        proc.stdin?.on("error", () => {
-            // Ignore EPIPE when a preview or viewer relay exits while a fan-out chunk is in flight
-        });
-
-        let stderrTail = "";
-        proc.stderr?.on("data", (d: Buffer) => {
-            // Redact BEFORE slicing so chunk-split passphrases cannot survive boundary truncation
-            stderrTail = redactSecrets(stderrTail + d.toString("utf8"));
-            if (stderrTail.length > 1024) {
-                stderrTail = stderrTail.slice(-1024);
-            }
-        });
-        proc.on("error", onError);
-
-        return { proc, getStderrTail: () => stderrTail.trim() };
-    }
-
     /** Returns cached real hardware encoder capabilities for the Share modal tooltip and dropdown. */
     async getHardwareCapabilities(customPath?: string): Promise<HardwareCapabilitiesInfo> {
         const [caps, helperPath] = await Promise.all([
@@ -658,265 +346,6 @@ export class P2PStreamEngine {
         throw new Error("Could not allocate an unreserved UDP port.");
     }
 
-    /**
-     * Reusable authenticated local HTTP frame bridge:
-     * Demuxes MPEG-TS (from either an SRT peer or the streamer's local UDP fan-out) into atomic
-     * framed HEVC Access Units over `http://127.0.0.1:<port>/stream` with `X-Stream-Token` + Host/Origin guards.
-     */
-    private async createLocalHttpFrameBridge(
-        ffmpegPath: string,
-        mpegtsInputUrl: string,
-        isAlive: () => boolean,
-        onUnexpectedExit: (code: number | null, stderr: string) => void,
-        pipeStdin = false
-    ): Promise<LocalHttpBridge> {
-        const token = randomToken(32);
-        const clients = new Set<HttpClientState>();
-        let latestStaticKeyframe: Buffer | null = null;
-
-        let listenPort = 0;
-        const server = http.createServer((req, res) => {
-            if (req.headers.host !== `127.0.0.1:${listenPort}`) {
-                res.writeHead(403);
-                res.end();
-                return;
-            }
-
-            const { origin } = req.headers;
-            if (origin && !ALLOWED_DISCORD_ORIGINS.has(origin)) {
-                res.writeHead(403);
-                res.end();
-                return;
-            }
-            if (origin) {
-                res.setHeader("access-control-allow-origin", origin);
-                res.setHeader("access-control-allow-methods", "GET, OPTIONS");
-                res.setHeader("access-control-allow-headers", "x-stream-token");
-                res.setHeader("access-control-allow-private-network", "true");
-                res.setHeader("vary", "Origin");
-            }
-            if (req.method === "OPTIONS") {
-                res.writeHead(204);
-                res.end();
-                return;
-            }
-
-            let pathname = "/";
-            try {
-                pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-            } catch {
-                res.writeHead(400);
-                res.end();
-                return;
-            }
-
-            const providedToken = req.headers["x-stream-token"];
-            if (
-                req.method !== "GET" ||
-                pathname !== "/stream" ||
-                typeof providedToken !== "string" ||
-                !timingSafeEqualStr(providedToken, token)
-            ) {
-                res.writeHead(401);
-                res.end();
-                return;
-            }
-
-            if (clients.size >= MAX_LOCAL_HTTP_CLIENTS) {
-                res.writeHead(429);
-                res.end();
-                return;
-            }
-
-            res.socket?.setNoDelay(true);
-            res.writeHead(200, {
-                "content-type": "application/octet-stream",
-                "cache-control": "no-store",
-            });
-            res.flushHeaders();
-            const state: HttpClientState = { res, needsKeyframe: true };
-            if (latestStaticKeyframe !== null) {
-                state.needsKeyframe = false;
-                res.write(latestStaticKeyframe);
-            }
-            clients.add(state);
-            const evict = () => {
-                clients.delete(state);
-            };
-            res.on("close", evict);
-            res.on("error", evict);
-        });
-        server.headersTimeout = 10_000;
-        server.requestTimeout = 0;
-
-        // Bind HTTP server BEFORE spawning FFmpeg so an early FFmpeg exit can never miss its exit listener
-        listenPort = await new Promise<number>((resolve, reject) => {
-            server.once("error", reject);
-            server.listen(0, "127.0.0.1", () => {
-                const addr = server.address();
-                resolve(typeof addr === "object" && addr ? addr.port : 0);
-            });
-        });
-
-        const closeServer = (sync: boolean) => {
-            for (const c of clients) {
-                try {
-                    c.res.end();
-                } catch {
-                    // ignore
-                }
-            }
-            clients.clear();
-            server.closeAllConnections?.();
-            if (sync) {
-                server.close();
-                return Promise.resolve();
-            }
-            return new Promise<void>(resolve => server.close(() => resolve()));
-        };
-
-        let proc: ChildProcess | null = null;
-        let getStderrTail = () => "";
-        const demuxer = new MpegTsMediaDemuxer();
-        demuxer.on("error", err => {
-            if (isAlive()) {
-                this.lastError = `MPEG-TS demuxer error: ${err.message}`;
-            }
-        });
-
-        if (!pipeStdin) {
-            try {
-                const spawned = this.spawnFfmpeg(
-                    ffmpegPath,
-                    [
-                        "-hide_banner",
-                        "-loglevel", "warning",
-                        "-fflags", "nobuffer",
-                        "-flags", "low_delay",
-                        "-probesize", "5000000",
-                        "-analyzeduration", "2500000",
-                        "-f", "mpegts",
-                        "-i", mpegtsInputUrl,
-                        "-map", "0:v",
-                        "-map", "0:a?",
-                        "-c", "copy",
-                        "-flush_packets", "1",
-                        "-f", "mpegts",
-                        "pipe:1",
-                    ],
-                    { pipeStdin: false, captureStdout: true },
-                    err => {
-                        if (isAlive()) {
-                            onUnexpectedExit(-1, err.message);
-                        }
-                    }
-                );
-                proc = spawned.proc;
-                getStderrTail = spawned.getStderrTail;
-                proc.stdout!.pipe(demuxer);
-            } catch (err) {
-                demuxer.destroy();
-                await closeServer(false);
-                throw err;
-            }
-        }
-
-        let sentAnyFrame = false;
-        demuxer.on("data", (frame: FramedMediaPacket) => {
-            sentAnyFrame = true;
-            if (!frame.isAudio) {
-                // Only cache when the most recent video packet itself is a keyframe; clear on any delta
-                // so a late-joining client never receives a stale IDR followed by mid-GOP P-frames.
-                latestStaticKeyframe = frame.isKeyframe ? frame.data : null;
-            }
-            for (const client of clients) {
-                const { res } = client;
-                if (res.writableEnded || res.destroyed) continue;
-
-                if (frame.isAudio) {
-                    if (!client.needsKeyframe && res.writableLength < 512 * 1024) {
-                        res.write(frame.data);
-                    }
-                    continue;
-                }
-
-                if (res.writableLength >= 2 * 1024 * 1024) {
-                    client.needsKeyframe = true;
-                    continue;
-                }
-                if (client.needsKeyframe) {
-                    if (!frame.isKeyframe) continue;
-                    client.needsKeyframe = false;
-                }
-                res.write(frame.data);
-            }
-        });
-
-        const close = async (sync = false) => {
-            try {
-                demuxer.destroy();
-            } catch {
-                // ignore
-            }
-            const killPromise = proc ? killProcessTree(proc, sync) : Promise.resolve();
-            const serverPromise = closeServer(sync);
-            if (!sync) {
-                await Promise.all([killPromise, serverPromise]);
-            }
-        };
-
-        if (proc) {
-            proc.once("exit", code => {
-                void closeServer(false);
-                if (isAlive()) {
-                    onUnexpectedExit(code, getStderrTail());
-                }
-            });
-        }
-
-        return {
-            proc,
-            server,
-            playerUrl: `http://127.0.0.1:${listenPort}/stream`,
-            playerToken: token,
-            get hasSentFrame() {
-                return sentAnyFrame;
-            },
-            writeMpegTs(chunk: Buffer) {
-                if (!demuxer.destroyed && !demuxer.writableEnded) {
-                    demuxer.write(chunk);
-                }
-            },
-            writeAudioFrame(opusPayload: Buffer, timestampUs: bigint) {
-                if (opusPayload.length === 0 || opusPayload.length > MAX_AUDIO_PACKET_BYTES) return;
-                let hasReady = false;
-                for (const client of clients) {
-                    if (!client.res.writableEnded && !client.res.destroyed && !client.needsKeyframe) {
-                        hasReady = true;
-                        break;
-                    }
-                }
-                if (!hasReady) return;
-                const pkt = Buffer.allocUnsafe(FRAME_HEADER_BYTES + opusPayload.length);
-                pkt.writeUInt8(FRAME_FLAG_AUDIO, 0);
-                pkt.writeBigUInt64LE(timestampUs, 1);
-                pkt.writeUInt32LE(opusPayload.length, 9);
-                opusPayload.copy(pkt, FRAME_HEADER_BYTES);
-                for (const client of clients) {
-                    const { res } = client;
-                    if (res.writableEnded || res.destroyed || client.needsKeyframe) continue;
-                    if (res.writableLength < 512 * 1024) {
-                        res.write(pkt);
-                    }
-                }
-            },
-            clearStaticKeyframe() {
-                latestStaticKeyframe = null;
-            },
-            close,
-        };
-    }
-
     async ensureFfmpeg(customPath?: string): Promise<FfmpegCapabilities> {
         const resolved = await resolveFfmpeg(customPath);
         if (resolved) {
@@ -951,62 +380,6 @@ export class P2PStreamEngine {
         return secret;
     }
 
-    private async signalingFetch(
-        baseUrl: string,
-        keys: DerivedRoomKeys,
-        subPath: string,
-        init: RequestInit = {},
-        extraHeaders: Record<string, string> = {},
-        abortSignal?: AbortSignal
-    ): Promise<Response> {
-        if (!isValidSignalingUrl(baseUrl)) {
-            throw new Error("Signaling URL must use https:// (or http://localhost for local dev).");
-        }
-        const base = new URL(baseUrl);
-        const pathPrefix = base.pathname.replace(/\/+$/, "");
-        const target = new URL(`${base.origin}${pathPrefix}/rooms/${keys.roomId}${subPath}`);
-        if (target.origin !== base.origin) {
-            throw new Error("Signaling URL origin mismatch.");
-        }
-
-        const headers = new Headers(init.headers);
-        headers.set("x-room-auth", keys.roomAuth);
-        for (const [k, v] of Object.entries(extraHeaders)) {
-            headers.set(k, v);
-        }
-        if (init.body !== undefined) {
-            headers.set("content-type", "application/json");
-        }
-
-        const timeoutSignal = AbortSignal.timeout(8_000);
-        const signal =
-            abortSignal && typeof AbortSignal.any === "function"
-                ? AbortSignal.any([abortSignal, timeoutSignal])
-                : abortSignal ?? timeoutSignal;
-
-        try {
-            return await fetch(target.toString(), {
-                ...init,
-                headers,
-                redirect: "error",
-                signal,
-            });
-        } catch (err) {
-            if (abortSignal?.aborted) {
-                throw new Error("Signaling request cancelled.");
-            }
-            const detail = err instanceof Error ? err.message : String(err);
-            const isLocal =
-                base.hostname === "127.0.0.1" ||
-                base.hostname === "localhost" ||
-                base.hostname === "::1" ||
-                base.hostname === "[::1]";
-            throw new Error(
-                `Signaling server unreachable at ${base.origin} (${detail}).${isLocal ? " Is local-server.ts running?" : ""}`
-            );
-        }
-    }
-
     /** Checks cached global unicast IPv6 availability (cached 60s; zero packets sent). */
     async hasIpv6Connectivity(): Promise<boolean> {
         const now = Date.now();
@@ -1021,116 +394,17 @@ export class P2PStreamEngine {
 
     /** Mints short-lived Cloudflare Realtime TURN + STUN ICE servers via the signaling Worker. */
     async getIceServers(opts: PollStreamOptions): Promise<IceServersResponse> {
-        const fallback: IceServersResponse = {
-            iceServers: [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }],
-            turnEnabled: false,
-        };
-        try {
-            if (
-                !opts ||
-                typeof opts !== "object" ||
-                typeof opts.signalingUrl !== "string" ||
-                typeof opts.groupKey !== "string" ||
-                typeof opts.channelId !== "string" ||
-                !isValidSignalingUrl(opts.signalingUrl) ||
-                opts.groupKey.trim().length < 12
-            ) {
-                return fallback;
-            }
-            const keys = deriveRoomKeys(opts.groupKey, opts.channelId);
-            const res = await this.signalingFetch(opts.signalingUrl, keys, "/ice", { method: "POST" });
-            if (!res.ok) return fallback;
-            const data = (await res.json()) as Partial<IceServersResponse>;
-            if (!Array.isArray(data.iceServers) || data.iceServers.length === 0) {
-                return fallback;
-            }
-            const validated = data.iceServers
-                .slice(0, 8)
-                .filter((entry): entry is NonNullable<IceServersResponse["iceServers"]>[number] => {
-                    if (!entry || typeof entry !== "object") return false;
-                    const rawUrls = (entry as { urls?: unknown }).urls;
-                    const urlsList = Array.isArray(rawUrls) ? rawUrls : typeof rawUrls === "string" ? [rawUrls] : null;
-                    if (!urlsList || urlsList.length === 0 || urlsList.length > 8) return false;
-                    if (!urlsList.every(u => typeof u === "string" && /^(?:stun|turns?):[A-Za-z0-9._:?=&@[\]-]{1,256}$/i.test(u))) {
-                        return false;
-                    }
-                    const uName = (entry as { username?: unknown }).username;
-                    const cred = (entry as { credential?: unknown }).credential;
-                    if (uName !== undefined && typeof uName !== "string") return false;
-                    if (cred !== undefined && typeof cred !== "string") return false;
-                    return true;
-                });
-            if (validated.length > 0) {
-                return {
-                    iceServers: validated,
-                    turnEnabled: Boolean(data.turnEnabled),
-                };
-            }
-            return fallback;
-        } catch {
-            return fallback;
-        }
+        return fetchIceServers(opts);
     }
 
     /** Sends non-PII structured telemetry events to Cloudflare Workers Observability (never throws). */
     async sendTelemetry(opts: PollStreamOptions, events: TelemetryEvent[]): Promise<void> {
-        try {
-            if (
-                !Array.isArray(events) ||
-                events.length === 0 ||
-                !opts ||
-                typeof opts !== "object" ||
-                typeof opts.signalingUrl !== "string" ||
-                typeof opts.groupKey !== "string" ||
-                typeof opts.channelId !== "string" ||
-                !isValidSignalingUrl(opts.signalingUrl) ||
-                opts.groupKey.trim().length < 12
-            ) {
-                return;
-            }
-            const scrubbed = events.slice(0, 20).map(ev => {
-                if (!ev || typeof ev !== "object") return ev;
-                const copy: TelemetryEvent = { ...ev };
-                if (typeof copy.error === "string") {
-                    copy.error = redactTelemetryString(copy.error, 200);
-                }
-                if (typeof copy.reason === "string") {
-                    copy.reason = redactTelemetryString(copy.reason, 120);
-                }
-                return copy;
-            });
-            const keys = deriveRoomKeys(opts.groupKey, opts.channelId);
-            await this.signalingFetch(opts.signalingUrl, keys, "/telemetry", {
-                method: "POST",
-                body: JSON.stringify({ events: scrubbed }),
-            });
-        } catch {
-            // Telemetry is best-effort
-        }
+        return postTelemetryEvents(opts, events);
     }
 
     /** Builds authenticated WebSocket push session info for a channel or `guild:<id>` presence scope. */
     getPresenceSession(opts: PresenceRoomOptions): PresenceSessionInfo {
-        if (
-            !opts ||
-            typeof opts !== "object" ||
-            typeof opts.signalingUrl !== "string" ||
-            typeof opts.groupKey !== "string" ||
-            !isValidSignalingUrl(opts.signalingUrl) ||
-            opts.groupKey.trim().length < 12 ||
-            !isValidScopeId(opts.scopeId)
-        ) {
-            throw new Error("Invalid presence room parameters.");
-        }
-        const keys = deriveRoomKeys(opts.groupKey, opts.scopeId);
-        const base = new URL(opts.signalingUrl);
-        const wsProto = base.protocol === "http:" ? "ws:" : "wss:";
-        const pathPrefix = base.pathname.replace(/\/+$/, "");
-        return {
-            wsUrl: `${wsProto}//${base.host}${pathPrefix}/rooms/${keys.roomId}/ws`,
-            roomId: keys.roomId,
-            roomAuth: keys.roomAuth,
-        };
+        return buildPresenceSession(opts);
     }
 
     /** Decrypts and strictly validates raw encrypted stream records from WebSocket push or HTTP poll. */
@@ -1138,82 +412,12 @@ export class P2PStreamEngine {
         opts: { groupKey: string; scopeId: string },
         rawList: RawEncryptedStreamRecord[]
     ): ActiveStreamInfo[] {
-        if (
-            !opts ||
-            typeof opts !== "object" ||
-            typeof opts.groupKey !== "string" ||
-            opts.groupKey.trim().length < 12 ||
-            !isValidScopeId(opts.scopeId) ||
-            !Array.isArray(rawList)
-        ) {
-            return [];
-        }
-        const keys = deriveRoomKeys(opts.groupKey, opts.scopeId);
-        const results: ActiveStreamInfo[] = [];
-
-        for (const item of rawList.slice(0, 16)) {
-            if (
-                !item ||
-                typeof item !== "object" ||
-                !isValidId(item.streamId) ||
-                !isValidId(item.streamerId) ||
-                typeof item.ciphertext !== "string" ||
-                item.ciphertext.length === 0 ||
-                item.ciphertext.length > 81_920
-            ) {
-                continue;
-            }
-            try {
-                const aad = `${keys.roomId}:stream:${item.streamId}:${item.streamerId}`;
-                const meta = decryptPayload<StreamMeta>(keys.encKey, item.ciphertext, aad);
-                if (!isFreshTimestamp(meta.issuedAt) || !isValidVideoCodec(meta.codec)) {
-                    continue;
-                }
-                meta.thumbnailDataUrl = sanitizeThumbnail(meta.thumbnailDataUrl);
-                meta.channelId = isValidId(meta.channelId) ? meta.channelId : undefined;
-                if (typeof meta.encoderLabel === "string") {
-                    const cleanedLabel = meta.encoderLabel.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 96);
-                    meta.encoderLabel = cleanedLabel || undefined;
-                } else {
-                    meta.encoderLabel = undefined;
-                }
-                results.push({
-                    streamId: item.streamId,
-                    streamerId: item.streamerId,
-                    meta,
-                    updatedAt: typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) ? item.updatedAt : Date.now(),
-                });
-            } catch {
-                // ignore streams failing decryption/validation
-            }
-        }
-        return results;
+        return decryptPresenceRecords(opts, rawList);
     }
 
     /** Polls the signaling server for all active P2P streams in a channel or `guild:<id>` presence scope. */
     async pollPresenceStreams(opts: PresenceRoomOptions): Promise<ActiveStreamInfo[]> {
-        if (
-            !opts ||
-            typeof opts !== "object" ||
-            typeof opts.groupKey !== "string" ||
-            typeof opts.signalingUrl !== "string" ||
-            !isValidScopeId(opts.scopeId) ||
-            opts.groupKey.trim().length < 12 ||
-            !isValidSignalingUrl(opts.signalingUrl)
-        ) {
-            return [];
-        }
-        const keys = deriveRoomKeys(opts.groupKey, opts.scopeId);
-        const res = await this.signalingFetch(opts.signalingUrl, keys, "/streams", { method: "GET" });
-        if (!res.ok) {
-            throw new Error(`Signaling poll failed (HTTP ${res.status}).`);
-        }
-        const data = (await res.json()) as {
-            streams?: RawEncryptedStreamRecord[];
-            stream?: RawEncryptedStreamRecord | null;
-        };
-        const rawList = Array.isArray(data.streams) ? data.streams : data.stream ? [data.stream] : [];
-        return this.decryptRoomStreams({ groupKey: opts.groupKey, scopeId: opts.scopeId }, rawList);
+        return fetchPresenceStreams(opts);
     }
 
     /** Polls the signaling server for all active P2P streams in this voice channel. */
@@ -1234,7 +438,7 @@ export class P2PStreamEngine {
         return list[0] ?? null;
     }
 
-    /** Starts screen or window capture + single-encode UDP fan-out + encrypted signaling announcement. */
+    /** Starts screen or window capture + single-encode pipe fan-out + encrypted signaling announcement. */
     async startStreaming(opts: StartStreamOptions): Promise<EngineStatus> {
         await this.stopStreaming();
         const gen = ++this.broadcastGen;
@@ -1252,7 +456,15 @@ export class P2PStreamEngine {
             if (sourceKind === "window" && !isValidWindowHwnd(windowHwnd)) {
                 throw new Error("Invalid window handle selected for capture.");
             }
-            const fps = Number.isFinite(opts.fps) ? Math.max(15, Math.min(120, Math.trunc(opts.fps))) : 60;
+            const fps =
+                opts.fps === DYNAMIC_FPS
+                    ? DYNAMIC_FPS
+                    : Number.isFinite(opts.fps)
+                      ? Math.max(15, Math.min(240, Math.trunc(opts.fps)))
+                      : 60;
+            const monitorRefreshRate = Number.isFinite(opts.monitorRefreshRate)
+                ? Math.max(30, Math.min(480, Math.round(opts.monitorRefreshRate!)))
+                : undefined;
             const sourceName = (opts.sourceName || (sourceKind === "window" ? "Window" : `Screen ${monitorIdx + 1}`)).slice(0, 96);
 
             const caps = await this.ensureFfmpeg(opts.ffmpegPath);
@@ -1312,9 +524,8 @@ export class P2PStreamEngine {
             const injector = audioEnabled ? new MpegTsAudioInjector() : null;
             this.mpegtsAudioInjector = injector;
 
-            // 1. Spawn pure GPU video capture + HEVC encode process writing MPEG-TS to stdout (`pipe:1`)
+            // 1. Spawn pure GPU video capture + video encode process writing MPEG-TS to stdout (`pipe:1`)
             //    Completely decoupled from audio so WASAPI jitter or silence can NEVER cause video frame drops.
-            type CaptureBackendKind = "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override";
             const initialBackend: CaptureBackendKind = this.callbacks.captureInputOverride
                 ? "override"
                 : process.platform === "win32" && sourceKind === "screen" && caps.ddagrabWorking && (!scaledTarget?.scaled || !caps.hasGfxcapture)
@@ -1327,14 +538,6 @@ export class P2PStreamEngine {
 
             let currentVideoCodec: VideoCodecKind = "hevc";
             const safeEncoderGpu = parseGpuRendererName(opts.encoderGpu);
-            const resolveActiveEncoderName = (codec: VideoCodecKind): string => {
-                const mapped = mapEncoderForCodec(encoder, codec);
-                return codec !== "h264" ||
-                    !caps.availableH264Encoders ||
-                    caps.availableH264Encoders.includes(mapped)
-                    ? mapped
-                    : "libx264";
-            };
             this.broadcastEncoder = encoder;
             this.broadcastQuality = currentQuality;
             this.initialBroadcastQuality = currentQuality;
@@ -1359,23 +562,26 @@ export class P2PStreamEngine {
                     void killProcessTree(prevProc, false);
                 }
 
-                const { args: captureArgs, zeroCopy } = this.buildCaptureArgs(
+                const effectiveCodec = codecOverride ?? currentVideoCodec;
+                const { args: captureArgs, zeroCopy } = buildCaptureArgsFromOpts({
                     sourceKind,
                     monitorIdx,
                     windowHwnd,
                     fps,
                     encoder,
-                    qualityOverride ?? currentQuality,
+                    quality: qualityOverride ?? currentQuality,
                     latencyMode,
                     caps,
-                    backend,
-                    opts.monitorBounds,
-                    codecOverride ?? currentVideoCodec,
-                    resolutionPreset,
-                    opts.sourceWidth,
-                    opts.sourceHeight
-                );
-                const spawned = this.spawnFfmpeg(
+                    captureBackend: backend,
+                    captureInputOverride: this.callbacks.captureInputOverride,
+                    monitorBounds: opts.monitorBounds,
+                    videoCodec: effectiveCodec,
+                    resolution: resolutionPreset,
+                    sourceWidth: opts.sourceWidth,
+                    sourceHeight: opts.sourceHeight,
+                    monitorRefreshRate,
+                });
+                const spawned = spawnFfmpeg(
                     caps.binaryPath,
                     captureArgs,
                     { pipeStdin: false, captureStdout: true },
@@ -1394,7 +600,7 @@ export class P2PStreamEngine {
                     this.broadcastMeta = {
                         ...this.broadcastMeta,
                         encoderLabel: formatEncoderHardwareLabel(
-                            resolveActiveEncoderName(codecOverride ?? currentVideoCodec),
+                            resolveActiveEncoderName(encoder, effectiveCodec, caps),
                             zeroCopy,
                             safeEncoderGpu
                         ),
@@ -1553,7 +759,7 @@ export class P2PStreamEngine {
                 };
 
                 try {
-                    const { proc: audioEncProc } = this.spawnFfmpeg(
+                    const { proc: audioEncProc } = spawnFfmpeg(
                         caps.binaryPath,
                         audioEncArgs,
                         { pipeStdin: usePipeInput, captureStdout: true },
@@ -1664,7 +870,7 @@ export class P2PStreamEngine {
                 thumbnailDataUrl: this.broadcastMeta?.thumbnailDataUrl ?? safeThumb,
                 codec: currentVideoCodec === "h264" ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC,
                 encoderLabel: formatEncoderHardwareLabel(
-                    resolveActiveEncoderName(currentVideoCodec),
+                    resolveActiveEncoderName(encoder, currentVideoCodec, caps),
                     this.broadcastZeroCopy,
                     safeEncoderGpu
                 ),
@@ -1685,7 +891,7 @@ export class P2PStreamEngine {
                 const freshMeta = buildMeta();
                 const aad = `${keys.roomId}:stream:${streamId}:${opts.streamerId}`;
                 const ciphertext = encryptPayload(keys.encKey, freshMeta, aad);
-                const res = await this.signalingFetch(
+                const res = await signalingFetch(
                     opts.signalingUrl,
                     keys,
                     "/stream",
@@ -1702,7 +908,7 @@ export class P2PStreamEngine {
                 if (guildKeys) {
                     const guildAad = `${guildKeys.roomId}:stream:${streamId}:${opts.streamerId}`;
                     const guildCiphertext = encryptPayload(guildKeys.encKey, freshMeta, guildAad);
-                    void this.signalingFetch(
+                    void signalingFetch(
                         opts.signalingUrl,
                         guildKeys,
                         "/stream",
@@ -1779,7 +985,7 @@ export class P2PStreamEngine {
                         ...this.broadcastMeta,
                         codec: nextCodec === "h264" ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC,
                         encoderLabel: formatEncoderHardwareLabel(
-                            resolveActiveEncoderName(nextCodec),
+                            resolveActiveEncoderName(encoder, nextCodec, caps),
                             this.broadcastZeroCopy,
                             safeEncoderGpu
                         ),
@@ -1834,7 +1040,7 @@ export class P2PStreamEngine {
     }
 
     /**
-     * Ensures the shared zero-re-encode local HTTP framed-HEVC bridge is running for the active broadcast.
+     * Ensures the shared zero-re-encode local HTTP framed bridge is running for the active broadcast.
      * Shared safely between `startLocalPreview()` (streamer UI) and `acquireWebRtcFrameBridge()` (Tier 2/3 viewers).
      */
     private async ensureBroadcastFrameBridge(): Promise<LocalPlayerEndpoint> {
@@ -1853,11 +1059,11 @@ export class P2PStreamEngine {
 
         const gen = this.broadcastGen;
         const promise = (async (): Promise<LocalPlayerEndpoint> => {
-            const bridge = await this.createLocalHttpFrameBridge(
-                this.ffmpegCaps!.binaryPath,
-                "pipe:0",
-                () => gen === this.broadcastGen,
-                (code, stderr) => {
+            const bridge = await createLocalHttpFrameBridge({
+                ffmpegPath: this.ffmpegCaps!.binaryPath,
+                mpegtsInputUrl: "pipe:0",
+                isAlive: () => gen === this.broadcastGen,
+                onUnexpectedExit: (code, stderr) => {
                     if (this.previewBridge === bridge) {
                         this.previewBridge = null;
                         this.previewUiActive = false;
@@ -1867,8 +1073,13 @@ export class P2PStreamEngine {
                         }
                     }
                 },
-                true
-            );
+                onDemuxerError: err => {
+                    if (gen === this.broadcastGen) {
+                        this.lastError = `MPEG-TS demuxer error: ${err.message}`;
+                    }
+                },
+                pipeStdin: true,
+            });
 
             if (
                 gen !== this.broadcastGen ||
@@ -1906,7 +1117,7 @@ export class P2PStreamEngine {
     }
 
     /**
-     * Opens a zero-re-encode live preview of the streamer's own HEVC stream inside Discord.
+     * Opens a zero-re-encode live preview of the streamer's own stream inside Discord.
      */
     async startLocalPreview(): Promise<LocalPlayerEndpoint> {
         const gen = this.broadcastGen;
@@ -1982,7 +1193,7 @@ export class P2PStreamEngine {
         const acceptAad = `${this.activeRoomKeys.roomId}:accept:${this.broadcastStreamId}:${opts.viewerId}:${opts.joinNonce}`;
         const acceptCiphertext = encryptPayload(this.activeRoomKeys.encKey, acceptPayload, acceptAad);
 
-        const res = await this.signalingFetch(
+        const res = await signalingFetch(
             this.activeSignalingUrl,
             this.activeRoomKeys,
             "/accept",
@@ -2018,6 +1229,7 @@ export class P2PStreamEngine {
         return this.getStatus();
     }
 
+    // Positional delegate preserved for existing test suite invocations (`engine.e2e.test.ts`).
     private buildCaptureArgs(
         sourceKind: CaptureSourceKind,
         monitorIdx: number,
@@ -2027,304 +1239,32 @@ export class P2PStreamEngine {
         quality: StreamQualityPreset,
         latencyMode: StreamLatencyMode,
         caps: FfmpegCapabilities,
-        captureBackend: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override",
+        captureBackend: CaptureBackendKind,
         monitorBounds?: CaptureBounds,
         videoCodec: VideoCodecKind = "hevc",
         resolution: StreamResolutionPreset = "native",
         sourceWidth?: number,
-        sourceHeight?: number
+        sourceHeight?: number,
+        monitorRefreshRate?: number
     ): { args: string[]; zeroCopy: boolean } {
-        const scaledTarget = computeScaledDimensions(sourceWidth, sourceHeight, resolution);
-        const cpuScaleExpr = scaledTarget?.scaled
-            ? `scale=w='min(iw,${scaledTarget.width})':h='min(ih,${scaledTarget.height})':force_original_aspect_ratio=decrease:force_divisible_by=2:out_color_matrix=bt709:out_range=tv:flags=bilinear`
-            : "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv:flags=bilinear";
-        const isFidelity = latencyMode === "max_fidelity";
-        const isH264 = videoCodec === "h264";
-        const mappedEncoder = isH264 ? mapEncoderForCodec(encoder, "h264") : encoder;
-        const actualEncoder =
-            !isH264 ||
-            !caps.availableH264Encoders ||
-            caps.availableH264Encoders.includes(mappedEncoder)
-                ? mappedEncoder
-                : "libx264";
-        const profile = QUALITY_PROFILES[quality] ?? QUALITY_PROFILES.high;
-        const gopSec = 2;
-        const gop = fps * gopSec;
-        const { maxrateKbps } = profile;
-        const bufsizeKbps = Math.max(2000, Math.round(maxrateKbps / (isFidelity ? 1 : 2)));
-
-        // QSV maps BGRA to 4:4:4 (RGB4) which conflicts with `-profile:v main`/`high`; feed NV12 to QSV instead.
-        const acceptsBgraDirectly =
-            actualEncoder === "hevc_nvenc" ||
-            actualEncoder === "h264_nvenc" ||
-            actualEncoder === "hevc_amf" ||
-            actualEncoder === "h264_amf";
-        // Bresenham VFR token bucket with wide tolerance for arbitrary variable game framerates (30–240+ FPS)
-        // and any monitor VSync grid (60/75/120/144/165/170/180/240+ Hz) without half-rate limit cycles.
-        const frameIntervalSec = (1 / fps).toFixed(6);
-        const triggerIntervalSec = (0.45 / fps).toFixed(6);
-        const maxLagSec = (2.5 / fps).toFixed(6);
-        const vfrSelectFilter = `select=if(isnan(prev_selected_t)\\,st(0\\,t)+1\\,if(gte(t\\,ld(0)+${triggerIntervalSec})\\,st(0\\,if(gt(t-ld(0)\\,${maxLagSec})\\,t\\,ld(0)+${frameIntervalSec}))+1\\,0))`;
-        // gfxcapture uses event-driven FrameArrived (low overhead even at 180+ ceiling, avoids DWM MinUpdateInterval drops on 120-180 Hz).
-        // ddagrab polls DXGI at 120 Hz (`time_base = 1/120` = 8.33 ms ticks > 7.50 ms trigger, preventing 65 FPS -> 37 FPS limit cycles).
-        const gfxMaxFramerate = Math.min(240, Math.max(120, fps * 3));
-        const ddagrabPollFps = Math.min(180, Math.max(120, fps * 2));
-
-        let inputArgs: string[];
-        let needYuv420pFlag = true;
-        let useVfrOutput = false;
-        let vfrDeclaredFps = fps;
-        let zeroCopy = false;
-
-        if (captureBackend === "override" && this.callbacks.captureInputOverride) {
-            inputArgs = this.callbacks.captureInputOverride;
-        } else if (captureBackend === "ddagrab") {
-            const baseFilter = `ddagrab=output_idx=${monitorIdx}:framerate=${ddagrabPollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1,${vfrSelectFilter}`;
-            useVfrOutput = true;
-            vfrDeclaredFps = ddagrabPollFps;
-            if (!scaledTarget?.scaled && actualEncoder !== "libx264" && caps.directD3d11DdagrabEncoders.includes(encoder)) {
-                inputArgs = ["-filter_complex", baseFilter];
-                needYuv420pFlag = false;
-                zeroCopy = true;
-            } else {
-                const targetPixFmt =
-                    acceptsBgraDirectly || actualEncoder === "hevc_qsv" || actualEncoder === "h264_qsv" ? "nv12" : "yuv420p";
-                inputArgs = [
-                    "-filter_complex",
-                    `${baseFilter},hwdownload,format=bgra,${cpuScaleExpr},format=${targetPixFmt}`,
-                ];
-                needYuv420pFlag = false;
-            }
-        } else if (captureBackend === "gfxcapture") {
-            // Windows Graphics Capture (FFmpeg 8.1+): capture VFR (only encoding changed frames)
-            // with fixed-function bilinear scaling (and optional GPU downscale) on 99%-GPU games.
-            const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
-            const gfxSizeOpt = scaledTarget?.scaled
-                ? `width=${scaledTarget.width}:height=${scaledTarget.height}`
-                : "width=-2:height=-2";
-            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${gfxMaxFramerate}:${gfxSizeOpt}:resize_mode=scale_aspect:scale_mode=bilinear,${vfrSelectFilter}`;
-            useVfrOutput = true;
-            vfrDeclaredFps = gfxMaxFramerate;
-            if (actualEncoder !== "libx264" && caps.directD3d11Encoders.includes(encoder)) {
-                inputArgs = ["-filter_complex", baseFilter];
-                needYuv420pFlag = false;
-                zeroCopy = true;
-            } else if (acceptsBgraDirectly || actualEncoder === "hevc_qsv" || actualEncoder === "h264_qsv") {
-                inputArgs = [
-                    "-filter_complex",
-                    `${baseFilter},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bilinear,format=nv12`,
-                ];
-                needYuv420pFlag = false;
-            } else {
-                inputArgs = [
-                    "-filter_complex",
-                    `${baseFilter},hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bilinear,format=yuv420p`,
-                ];
-            }
-        } else if (captureBackend === "gdigrab") {
-            if (sourceKind === "window" && windowHwnd) {
-                inputArgs = [
-                    "-f", "gdigrab",
-                    "-framerate", String(fps),
-                    "-draw_mouse", "1",
-                    "-i", `hwnd=${windowHwnd}`,
-                    "-vf", `${cpuScaleExpr},format=yuv420p`,
-                ];
-            } else {
-                inputArgs = [
-                    "-filter_complex",
-                    `ddagrab=output_idx=${monitorIdx}:framerate=${fps},hwdownload,format=bgra,${cpuScaleExpr},format=yuv420p`,
-                ];
-            }
-        } else {
-            const display = /^:[0-9]+(?:\.[0-9]+)?$/.test(process.env.DISPLAY ?? "") ? process.env.DISPLAY! : ":0.0";
-            const safeBounds = sanitizeCaptureBounds(monitorBounds);
-            const x11Args: string[] = [];
-            if ((actualEncoder === "hevc_vaapi" || actualEncoder === "h264_vaapi") && caps.vaapiDevice) {
-                x11Args.push("-vaapi_device", caps.vaapiDevice);
-            }
-            x11Args.push("-f", "x11grab", "-framerate", String(fps), "-draw_mouse", "1");
-            if (safeBounds) {
-                x11Args.push(
-                    "-video_size",
-                    `${safeBounds.width}x${safeBounds.height}`,
-                    "-i",
-                    `${display}+${safeBounds.x},${safeBounds.y}`
-                );
-            } else {
-                x11Args.push("-i", display);
-            }
-            if (actualEncoder === "hevc_vaapi" || actualEncoder === "h264_vaapi") {
-                x11Args.push(
-                    "-vf",
-                    `${cpuScaleExpr},format=nv12,hwupload`
-                );
-            } else {
-                x11Args.push(
-                    "-vf",
-                    `${cpuScaleExpr},format=yuv420p`
-                );
-            }
-            inputArgs = x11Args;
-            needYuv420pFlag = false;
-        }
-
-        const encoderArgs: string[] = [];
-        if (needYuv420pFlag) {
-            encoderArgs.push("-pix_fmt", "yuv420p");
-        }
-        if (useVfrOutput) {
-            encoderArgs.push(
-                "-fps_mode", "vfr",
-                "-force_key_frames", `expr:isnan(prev_forced_t)+gte(t,prev_forced_t+${gopSec})`
-            );
-        }
-        encoderArgs.push(
-            "-c:v", actualEncoder,
-            "-profile:v", isH264 ? "high" : "main",
-            "-bf", "0",
-            "-g", String(gop),
-            "-color_range", "tv",
-            "-colorspace", "bt709",
-            "-color_primaries", "bt709",
-            "-color_trc", "bt709"
-        );
-
-        // FFmpeg `select` keeps `outlink->frame_rate` equal to the upstream capture ceiling under `-fps_mode vfr`.
-        // Scale bitrate caps by `vfrDeclaredFps / fps` so rate control budgets per real-time second instead
-        // of dividing by 120-180 FPS, while keeping VBV buffer capacity (`bufsize`) unscaled in real-time bits.
-        const hwVfrRateScale = useVfrOutput ? vfrDeclaredFps / fps : 1;
-        const hwMaxrateKbps = Math.round(maxrateKbps * hwVfrRateScale);
-
-        if (actualEncoder === "hevc_nvenc" || actualEncoder === "h264_nvenc") {
-            // Keep NVENC off CUDA/3D shader cores (no spatial-aq/temporal-aq/rc-lookahead) so
-            // games at 99% 3D GPU load cannot starve the dedicated NVENC hardware engine.
-            // Use `-tune ll` + 1.0s VBV (`bufsize = maxrate`) to avoid 1 Hz IDR pulsing at low bitrates.
-            encoderArgs.push(
-                "-preset", isFidelity ? "p5" : "p4",
-                "-tune", "ll",
-                "-rc", "vbr",
-                "-cq", String(profile.cq),
-                "-b:v", "0",
-                "-maxrate", `${hwMaxrateKbps}k`,
-                "-bufsize", `${maxrateKbps}k`
-            );
-            if (actualEncoder === "hevc_nvenc") {
-                encoderArgs.push("-qp_cb_offset", "-3", "-qp_cr_offset", "-3");
-            }
-            encoderArgs.push("-spatial-aq", "0", "-forced-idr", "1");
-            if (isFidelity) {
-                encoderArgs.push("-multipass", "qres");
-            } else {
-                encoderArgs.push("-zerolatency", "1", "-multipass", "disabled");
-            }
-        } else if (actualEncoder === "hevc_amf") {
-            const amfTargetKbps = Math.round(hwMaxrateKbps * 0.75);
-            const amfBufsizeKbps = maxrateKbps;
-            const minQpP = Math.max(12, profile.cq);
-            const minQpI = Math.min(28, minQpP + 2);
-            const maxQpI = Math.min(36, profile.cq + 16);
-            const maxQpP = Math.min(36, profile.cq + 18);
-            // Disable VBAQ and Preanalysis compute shaders so VCN does not wait behind 99%-GPU 3D workloads.
-            encoderArgs.push(
-                "-usage", isFidelity ? "lowlatency_high_quality" : "lowlatency",
-                "-quality", "balanced",
-                "-rc", "vbr_peak",
-                "-b:v", `${amfTargetKbps}k`,
-                "-maxrate", `${hwMaxrateKbps}k`,
-                "-bufsize", `${amfBufsizeKbps}k`,
-                "-min_qp_i", String(minQpI),
-                "-max_qp_i", String(maxQpI),
-                "-min_qp_p", String(minQpP),
-                "-max_qp_p", String(maxQpP),
-                "-enforce_hrd", "0",
-                "-skip_frame", "0",
-                "-vbaq", "0",
-                "-header_insertion_mode", "idr",
-                "-forced_idr", "1",
-                "-async_depth", isFidelity ? "4" : "2"
-            );
-        } else if (actualEncoder === "h264_amf") {
-            const amfTargetKbps = Math.round(hwMaxrateKbps * 0.75);
-            const amfBufsizeKbps = maxrateKbps;
-            encoderArgs.push(
-                "-usage", isFidelity ? "lowlatency_high_quality" : "lowlatency",
-                "-quality", "balanced",
-                "-rc", "vbr_peak",
-                "-b:v", `${amfTargetKbps}k`,
-                "-maxrate", `${hwMaxrateKbps}k`,
-                "-bufsize", `${amfBufsizeKbps}k`,
-                "-enforce_hrd", "0",
-                "-vbaq", "0",
-                "-forced_idr", "1",
-                "-async_depth", isFidelity ? "4" : "2"
-            );
-        } else if (actualEncoder === "hevc_qsv" || actualEncoder === "h264_qsv") {
-            // Hint gamestreaming and omit EU-heavy RDO / lookahead / P-pyramid analysis under 99% GPU load.
-            encoderArgs.push(
-                "-preset", isFidelity ? "faster" : "veryfast",
-                "-scenario", "gamestreaming",
-                "-extbrc", "1",
-                "-forced_idr", "1",
-                "-global_quality", String(profile.cq),
-                "-maxrate", `${hwMaxrateKbps}k`,
-                "-bufsize", `${bufsizeKbps}k`,
-                "-async_depth", isFidelity ? "4" : "2"
-            );
-            if (isFidelity) {
-                encoderArgs.push("-mbbrc", "1");
-            } else {
-                encoderArgs.push("-low_delay_brc", "1");
-            }
-        } else if (actualEncoder === "hevc_vaapi" || actualEncoder === "h264_vaapi") {
-            const vaapiTargetKbps = Math.round(maxrateKbps * 0.75);
-            encoderArgs.push(
-                "-rc_mode", "VBR",
-                "-b:v", `${vaapiTargetKbps}k`,
-                "-maxrate", `${maxrateKbps}k`,
-                "-bufsize", `${bufsizeKbps}k`,
-                "-async_depth", isFidelity ? "4" : "2"
-            );
-        } else if (actualEncoder === "libx264") {
-            encoderArgs.push(
-                "-preset", isFidelity ? "veryfast" : "ultrafast",
-                "-tune", "zerolatency",
-                "-crf", String(profile.cq),
-                "-forced-idr", "1",
-                "-x264-params",
-                `vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
-            );
-        } else {
-            // Software libx265 (universal CPU fallback with Variance AQ + VBV cap)
-            encoderArgs.push(
-                "-preset", isFidelity ? "veryfast" : "ultrafast",
-                "-tune", "zerolatency",
-                "-crf", String(profile.cq),
-                "-x265-params",
-                `aq-mode=2:aq-strength=1.0:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
-            );
-        }
-
-        // AMD AMF HEVC writes extradata with SPS before VPS (33,34,32), which breaks `hevc_metadata`
-        // if prepended via `dump_extra`; AMF HEVC's `-header_insertion_mode idr` emits spec-order headers inline.
-        if (actualEncoder !== "hevc_amf") {
-            encoderArgs.push("-bsf:v", "dump_extra");
-        }
-
-        return {
-            args: [
-                "-hide_banner",
-                "-loglevel", "warning",
-                ...inputArgs,
-                ...encoderArgs,
-                "-an",
-                "-mpegts_flags", "+resend_headers",
-                "-flush_packets", "1",
-                "-f", "mpegts",
-                "pipe:1",
-            ],
-            zeroCopy,
-        };
+        return buildCaptureArgsFromOpts({
+            sourceKind,
+            monitorIdx,
+            windowHwnd,
+            fps,
+            encoder,
+            quality,
+            latencyMode,
+            caps,
+            captureBackend,
+            captureInputOverride: this.callbacks.captureInputOverride,
+            monitorBounds,
+            videoCodec,
+            resolution,
+            sourceWidth,
+            sourceHeight,
+            monitorRefreshRate,
+        });
     }
 
     private async pollAndAcceptJoins(ffmpegPath: string, gen: number, abortSignal: AbortSignal): Promise<void> {
@@ -2338,7 +1278,7 @@ export class P2PStreamEngine {
         ) {
             return;
         }
-        const res = await this.signalingFetch(
+        const res = await signalingFetch(
             this.activeSignalingUrl,
             this.activeRoomKeys,
             `/joins?streamId=${encodeURIComponent(this.broadcastStreamId)}`,
@@ -2408,7 +1348,7 @@ export class P2PStreamEngine {
             } catch {
                 // ignore
             }
-            killProcessTree(existing.process);
+            void killProcessTree(existing.process);
             this.reservedPorts.delete(existing.srtPort);
             this.viewerRelays.delete(viewerId);
         };
@@ -2483,7 +1423,7 @@ export class P2PStreamEngine {
                 allowLoopback,
                 this.broadcastSrtLatencyUs
             );
-            ({ proc: relayProc } = this.spawnFfmpeg(
+            ({ proc: relayProc } = spawnFfmpeg(
                 ffmpegPath,
                 [
                     "-hide_banner",
@@ -2544,7 +1484,7 @@ export class P2PStreamEngine {
         const acceptCiphertext = encryptPayload(this.activeRoomKeys.encKey, acceptPayload, acceptAad);
 
         try {
-            const acceptRes = await this.signalingFetch(
+            const acceptRes = await signalingFetch(
                 this.activeSignalingUrl,
                 this.activeRoomKeys,
                 "/accept",
@@ -2624,7 +1564,7 @@ export class P2PStreamEngine {
             };
             const joinAad = `${keys.roomId}:join:${opts.streamId}:${opts.viewerId}`;
             const joinCiphertext = encryptPayload(keys.encKey, joinPayload, joinAad);
-            const joinRes = await this.signalingFetch(
+            const joinRes = await signalingFetch(
                 opts.signalingUrl,
                 keys,
                 "/join",
@@ -2639,7 +1579,7 @@ export class P2PStreamEngine {
                 throw new Error(`Failed to join stream (HTTP ${joinRes.status}).`);
             }
 
-            const accept = await this.waitForAccept(
+            const accept = await waitForAccept(
                 opts.signalingUrl,
                 keys,
                 opts.streamId,
@@ -2665,11 +1605,11 @@ export class P2PStreamEngine {
                 accept.srtLatencyUs ?? SRT_LATENCY_LOW_US
             );
             let watchClosed = false;
-            const bridge = await this.createLocalHttpFrameBridge(
-                caps.binaryPath,
-                srtUrl,
-                () => !watchClosed,
-                (code, stderr) => {
+            const bridge = await createLocalHttpFrameBridge({
+                ffmpegPath: caps.binaryPath,
+                mpegtsInputUrl: srtUrl,
+                isAlive: () => !watchClosed,
+                onUnexpectedExit: (code, stderr) => {
                     watchClosed = true;
                     const active = this.watchedStreams.get(opts.streamId);
                     if (active?.bridge === bridge) {
@@ -2679,13 +1619,16 @@ export class P2PStreamEngine {
                         }
                         void bridge.close(false).catch(() => {});
                     }
-                }
-            );
-            const rawCloseBridge = bridge.close.bind(bridge);
-            bridge.close = (sync = false) => {
-                watchClosed = true;
-                return rawCloseBridge(sync);
-            };
+                },
+                onDemuxerError: err => {
+                    if (!watchClosed) {
+                        this.lastError = `MPEG-TS demuxer error: ${err.message}`;
+                    }
+                },
+                onClose: () => {
+                    watchClosed = true;
+                },
+            });
             if (abort.signal.aborted || (bridge.proc && bridge.proc.exitCode !== null) || this.watchedStreams.size >= MAX_WATCHED_STREAMS) {
                 await bridge.close();
                 throw new Error("Watch request cancelled.");
@@ -2741,7 +1684,7 @@ export class P2PStreamEngine {
             };
             const joinAad = `${keys.roomId}:join:${opts.streamId}:${opts.viewerId}`;
             const joinCiphertext = encryptPayload(keys.encKey, joinPayload, joinAad);
-            const joinRes = await this.signalingFetch(
+            const joinRes = await signalingFetch(
                 opts.signalingUrl,
                 keys,
                 "/join",
@@ -2760,7 +1703,7 @@ export class P2PStreamEngine {
                 throw new Error(`Failed to join stream via WebRTC (HTTP ${joinRes.status}).`);
             }
 
-            const accept = await this.waitForAccept(
+            const accept = await waitForAccept(
                 opts.signalingUrl,
                 keys,
                 opts.streamId,
@@ -2789,80 +1732,6 @@ export class P2PStreamEngine {
             pending.abort();
             this.pendingWatchAborts.delete(pendingKey);
         }
-    }
-
-    private async waitForAccept(
-        signalingUrl: string,
-        keys: DerivedRoomKeys,
-        streamId: string,
-        viewerId: string,
-        joinNonce: string,
-        viewerSecret: string,
-        expectedMode: JoinTransportMode,
-        allowLoopback: boolean,
-        abortSignal: AbortSignal
-    ): Promise<AcceptPayload> {
-        const deadline = Date.now() + ACCEPT_TIMEOUT_MS;
-        while (Date.now() < deadline) {
-            if (abortSignal.aborted) throw new Error("Cancelled while waiting for streamer.");
-            const res = await this.signalingFetch(
-                signalingUrl,
-                keys,
-                `/accept/${encodeURIComponent(viewerId)}?streamId=${encodeURIComponent(streamId)}`,
-                { method: "GET" },
-                { "x-viewer-secret": viewerSecret },
-                abortSignal
-            );
-            if (res.status === 401 || res.status === 403 || res.status === 404) {
-                throw new Error(`Signaling accept rejected (HTTP ${res.status}).`);
-            }
-            if (res.ok) {
-                const data = (await res.json()) as { accept: { ciphertext: string } | null };
-                if (data.accept && typeof data.accept.ciphertext === "string") {
-                    const aad = `${keys.roomId}:accept:${streamId}:${viewerId}:${joinNonce}`;
-                    const parsed = decryptPayload<AcceptPayload>(keys.encKey, data.accept.ciphertext, aad);
-                    const mode: JoinTransportMode = parsed.mode === "webrtc_dc" ? "webrtc_dc" : "srt_ipv6";
-                    if (
-                        parsed.viewerId !== viewerId ||
-                        parsed.joinNonce !== joinNonce ||
-                        !isFreshTimestamp(parsed.issuedAt) ||
-                        mode !== expectedMode
-                    ) {
-                        throw new Error("Received invalid accept payload from streamer.");
-                    }
-                    if (mode === "webrtc_dc") {
-                        if (!isValidSdp(parsed.sdpAnswer)) {
-                            throw new Error("Received invalid WebRTC SDP answer.");
-                        }
-                        return parsed;
-                    }
-                    if (
-                        !isGlobalUnicastIpv6(parsed.ipv6, allowLoopback) ||
-                        !isValidPort(parsed.port) ||
-                        !isValidPassphrase(parsed.passphrase) ||
-                        (parsed.srtMode !== "rendezvous" && parsed.srtMode !== "caller")
-                    ) {
-                        throw new Error("Received invalid SRT accept payload from streamer.");
-                    }
-                    return parsed;
-                }
-            }
-            if (abortSignal.aborted) {
-                throw new Error("Cancelled while waiting for streamer.");
-            }
-            await new Promise<void>((resolve, reject) => {
-                const onAbort = () => {
-                    clearTimeout(t);
-                    reject(new Error("Cancelled while waiting for streamer."));
-                };
-                const t = setTimeout(() => {
-                    abortSignal.removeEventListener("abort", onAbort);
-                    resolve();
-                }, 250);
-                abortSignal.addEventListener("abort", onAbort, { once: true });
-            });
-        }
-        throw new Error("Timed out waiting for streamer to accept join request.");
     }
 
     private cleanupBroadcastResources(syncKill: boolean): Promise<void>[] {
@@ -2948,7 +1817,7 @@ export class P2PStreamEngine {
         const kills = this.cleanupBroadcastResources(false);
 
         if (shouldNotifyDelete && delUrl && delKeys && delSecret && delStreamId) {
-            this.signalingFetch(
+            signalingFetch(
                 delUrl,
                 delKeys,
                 `/stream?streamId=${encodeURIComponent(delStreamId)}`,
@@ -2956,7 +1825,7 @@ export class P2PStreamEngine {
                 { "x-streamer-secret": delSecret }
             ).catch(() => {});
             if (delGuildKeys) {
-                this.signalingFetch(
+                signalingFetch(
                     delUrl,
                     delGuildKeys,
                     `/stream?streamId=${encodeURIComponent(delStreamId)}`,

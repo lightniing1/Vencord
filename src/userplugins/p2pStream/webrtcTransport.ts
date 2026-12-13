@@ -6,6 +6,7 @@
 
 import { Logger } from "@utils/Logger";
 
+import { readLocalFrameBridge } from "./frameBridgeReader";
 import {
     type CodecSwitchResult,
     decodeQualityCode,
@@ -14,7 +15,6 @@ import {
     FRAME_FLAG_AUDIO,
     FRAME_FLAG_H264,
     FRAME_FLAG_KEYFRAME,
-    FRAME_HEADER_BYTES,
     type IceServersResponse,
     MAX_AUDIO_PACKET_BYTES,
     MAX_FRAME_BYTES,
@@ -78,13 +78,6 @@ export interface WebRtcMetaSnapshot {
     state: "connecting" | "reconnecting" | "connected" | "error";
     error?: string | null;
     activeCodec?: string;
-}
-
-export interface FrameSource {
-    subscribeFrames(onFrame: (payload: Uint8Array, isKeyframe: boolean, timestampUs: number) => void): () => void;
-    subscribeAudio?(onAudio: (payload: Uint8Array, timestampUs: number) => void): () => void;
-    subscribeMeta(onMeta: (info: WebRtcMetaSnapshot) => void): () => void;
-    close(): void;
 }
 
 function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 2000, waitForRelay = false): Promise<void> {
@@ -195,58 +188,6 @@ async function inspectIceStats(pc: RTCPeerConnection): Promise<{
     }
 }
 
-/** Fast O(N) growable accumulator matching `StreamPlayer` for parsing local HTTP frame bridge packets. */
-class LinearByteBuffer {
-    private buf: Uint8Array = new Uint8Array(0);
-    private start = 0;
-    private end = 0;
-
-    get length(): number {
-        return this.end - this.start;
-    }
-
-    append(chunk: Uint8Array): void {
-        const needed = this.length + chunk.byteLength;
-        if (this.buf.byteLength - this.end >= chunk.byteLength) {
-            this.buf.set(chunk, this.end);
-            this.end += chunk.byteLength;
-            return;
-        }
-        if (this.start > 0 && this.buf.byteLength >= needed) {
-            this.buf.copyWithin(0, this.start, this.end);
-            this.end -= this.start;
-            this.start = 0;
-            this.buf.set(chunk, this.end);
-            this.end += chunk.byteLength;
-            return;
-        }
-        let nextCap = Math.max(65536, this.buf.byteLength * 2);
-        while (nextCap < needed) nextCap *= 2;
-        const next = new Uint8Array(nextCap);
-        if (this.length > 0) next.set(this.buf.subarray(this.start, this.end), 0);
-        next.set(chunk, this.length);
-        this.end = needed;
-        this.start = 0;
-        this.buf = next;
-    }
-
-    peekHeaderView(): DataView {
-        return new DataView(this.buf.buffer, this.buf.byteOffset + this.start, FRAME_HEADER_BYTES);
-    }
-
-    subarray(offset: number, length: number): Uint8Array {
-        return this.buf.subarray(this.start + offset, this.start + offset + length);
-    }
-
-    consume(bytes: number): void {
-        this.start += bytes;
-        if (this.start >= this.end) {
-            this.start = 0;
-            this.end = 0;
-        }
-    }
-}
-
 export interface WebRtcHostDeps {
     getSignalingContext: () => PollStreamOptions | null;
     getIceServers: (opts: PollStreamOptions) => Promise<IceServersResponse>;
@@ -309,6 +250,21 @@ export class WebRtcStreamHost {
         this.deps = deps;
     }
 
+    private broadcastCodecH264(): void {
+        this.activeCodec = "h264";
+        this.latestStaticKeyframe = null;
+        for (const entry of this.peers.values()) {
+            entry.needsKeyframe = true;
+            const { dc } = entry;
+            if (!dc || dc.readyState !== "open") continue;
+            try {
+                dc.send(DC_CODEC_H264_PACKET);
+            } catch {
+                // ignore transient send errors
+            }
+        }
+    }
+
     private requestSwitchToH264(reason: string): void {
         if (this.closed || this.activeCodec === "h264" || this.switchingToH264 || !this.deps.onRequestSwitchToH264) {
             return;
@@ -318,18 +274,7 @@ export class WebRtcStreamHost {
             .onRequestSwitchToH264(reason)
             .then(res => {
                 if (this.closed || res.codec !== "h264") return;
-                this.activeCodec = "h264";
-                this.latestStaticKeyframe = null;
-                for (const entry of this.peers.values()) {
-                    entry.needsKeyframe = true;
-                    const { dc } = entry;
-                    if (!dc || dc.readyState !== "open") continue;
-                    try {
-                        dc.send(DC_CODEC_H264_PACKET);
-                    } catch {
-                        // ignore transient send errors
-                    }
-                }
+                this.broadcastCodecH264();
                 p2pTelemetry.emit(
                     {
                         event: "codec_switched",
@@ -788,68 +733,28 @@ export class WebRtcStreamHost {
             });
             if (this.closed || abort.signal.aborted || !acquired) return;
 
-            const res = await fetch(ep.playerUrl, {
-                headers: { "x-stream-token": ep.playerToken },
-                signal: abort.signal,
-            });
-            if (!res.ok || !res.body) {
-                throw new Error(`Broadcast frame bridge HTTP ${res.status}`);
-            }
-
             this.retryAttempts = 0;
-            const reader = res.body.getReader();
-            const pending = new LinearByteBuffer();
-
-            while (!this.closed && !abort.signal.aborted && this.peers.size > 0) {
-                const { done, value } = await reader.read();
-                if (done) {
-                    endedUnexpectedly = true;
-                    break;
-                }
-                if (!value || value.byteLength === 0) continue;
-
-                pending.append(value);
-                while (!this.closed && pending.length >= FRAME_HEADER_BYTES) {
-                    const view = pending.peekHeaderView();
-                    const flags = view.getUint8(0);
-                    const timestampUs = Number(view.getBigUint64(1, true));
-                    const payloadLen = view.getUint32(9, true);
-
-                    if (payloadLen === 0 || payloadLen > MAX_FRAME_BYTES) {
-                        throw new Error("Frame bridge desynchronized.");
-                    }
-                    if (pending.length < FRAME_HEADER_BYTES + payloadLen) break;
-
-                    const payload = pending.subarray(FRAME_HEADER_BYTES, payloadLen);
+            endedUnexpectedly = await readLocalFrameBridge(
+                ep.playerUrl,
+                ep.playerToken,
+                abort.signal,
+                () => !this.closed && this.peers.size > 0,
+                ({ flags, timestampUs, payload }) => {
                     if ((flags & FRAME_FLAG_AUDIO) !== 0) {
                         this.broadcastAudio(payload, timestampUs);
-                    } else {
-                        const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
-                        const pktCodec: VideoCodecKind = (flags & FRAME_FLAG_H264) !== 0 ? "h264" : "hevc";
-                        if (pktCodec === "h264" && this.activeCodec !== "h264") {
-                            this.activeCodec = "h264";
-                            this.latestStaticKeyframe = null;
-                            for (const entry of this.peers.values()) {
-                                entry.needsKeyframe = true;
-                                const { dc } = entry;
-                                if (!dc || dc.readyState !== "open") continue;
-                                try {
-                                    dc.send(DC_CODEC_H264_PACKET);
-                                } catch {
-                                    // ignore transient send errors
-                                }
-                            }
-                        }
-                        if (this.activeCodec === "h264" && pktCodec !== "h264") {
-                            pending.consume(FRAME_HEADER_BYTES + payloadLen);
-                            continue;
-                        }
-                        this.broadcastFrame(payload, isKey, timestampUs);
+                        return;
                     }
-                    pending.consume(FRAME_HEADER_BYTES + payloadLen);
+                    const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
+                    const pktCodec: VideoCodecKind = (flags & FRAME_FLAG_H264) !== 0 ? "h264" : "hevc";
+                    if (pktCodec === "h264" && this.activeCodec !== "h264") {
+                        this.broadcastCodecH264();
+                    }
+                    if (this.activeCodec === "h264" && pktCodec !== "h264") {
+                        return;
+                    }
+                    this.broadcastFrame(payload, isKey, timestampUs);
                 }
-            }
-            await reader.cancel().catch(() => {});
+            );
         } catch (err) {
             if (!this.closed && !abort.signal.aborted) {
                 endedUnexpectedly = true;
@@ -1135,7 +1040,6 @@ export interface WebRtcViewerDeps {
     negotiateWatch: (opts: WebRtcWatchOptions) => Promise<{ sdpAnswer: string }>;
     cancelWatch: (streamId: string) => void;
     onRemoteEnded?: () => void;
-    onFatalClose?: (reason: string) => void;
     onQualityDowngraded?: (toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset) => void;
     supportsHevc?: boolean;
     onCodecSwitched?: (codecString: string) => void;
@@ -1147,7 +1051,7 @@ export interface WebRtcViewerDeps {
  * Viewer-side WebRTC DataChannel transport (Tier 2 STUN P2P / Tier 3 Cloudflare TURN).
  * Reassembles fragmented H.265 Access Units and delivers complete keyframes/delta frames directly to `StreamTile`.
  */
-export class WebRtcStreamViewer implements FrameSource {
+export class WebRtcStreamViewer {
     private readonly frameListeners = new Set<(payload: Uint8Array, isKeyframe: boolean, timestampUs: number) => void>();
     private readonly audioListeners = new Set<(payload: Uint8Array, timestampUs: number) => void>();
     private readonly metaListeners = new Set<(info: WebRtcMetaSnapshot) => void>();
@@ -1605,7 +1509,6 @@ export class WebRtcStreamViewer implements FrameSource {
             true
         );
         this.updateMeta({ state: "error", error: reason });
-        this.deps.onFatalClose?.(reason);
     }
 
     close(): void {

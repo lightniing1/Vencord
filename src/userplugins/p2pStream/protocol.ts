@@ -1,3 +1,9 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 /**
  * Shared protocol types, wire framing constants, and strict input validators.
  * Pure TypeScript (no Node.js imports) so both `native.ts` and `index.tsx` can import it.
@@ -16,6 +22,10 @@ export const DEFAULT_OPUS_CHANNELS = 2;
 export const DEFAULT_AUDIO_BITRATE_KBPS = 192;
 
 export type AudioBitrateKbps = 128 | 192 | 256 | 320;
+
+export const DYNAMIC_FPS = 0;
+
+export type StreamFpsOption = 0 | 30 | 60 | 120;
 
 export type EngineRole = "idle" | "streaming" | "watching";
 
@@ -200,13 +210,37 @@ export const RESOLUTION_CAPS: Record<Exclude<StreamResolutionPreset, "native">, 
     "4k": { width: 3840, height: 2160 },
 };
 
-export const RESOLUTION_LABELS: Record<StreamResolutionPreset, string> = {
-    "720p": "720p (1280×720)",
-    "1080p": "1080p (Recommended)",
-    "1440p": "1440p (2560×1440)",
-    "4k": "4K (3840×2160)",
-    native: "Native (Source)",
-};
+export const FPS_OPTIONS: Array<{ label: string; value: StreamFpsOption }> = [
+    { label: "30 FPS", value: 30 },
+    { label: "60 FPS", value: 60 },
+    { label: "120 FPS", value: 120 },
+    { label: "Dynamic (Uncapped)", value: DYNAMIC_FPS },
+];
+
+export const RESOLUTION_OPTIONS: Array<{ label: string; value: StreamResolutionPreset }> = [
+    { label: "720p (1280×720)", value: "720p" },
+    { label: "1080p (Recommended)", value: "1080p" },
+    { label: "1440p (2560×1440)", value: "1440p" },
+    { label: "4K (3840×2160)", value: "4k" },
+    { label: "Native (Source)", value: "native" },
+];
+
+export const QUALITY_OPTIONS: Array<{ label: string; value: StreamQualityPreset }> = [
+    { label: "Very Low (4 Mbps)", value: "very_low" },
+    { label: "Low (7 Mbps)", value: "low" },
+    { label: "Balanced (12 Mbps)", value: "balanced" },
+    { label: "High Fidelity (20 Mbps)", value: "high" },
+    { label: "Ultra / Fiber (35 Mbps)", value: "ultra" },
+];
+
+export const LATENCY_OPTIONS: Array<{ label: string; value: StreamLatencyMode }> = [
+    { label: "Low Latency (~100 ms)", value: "low_latency" },
+    { label: "Max Fidelity (Higher Quality)", value: "max_fidelity" },
+];
+
+export const DEFAULT_STUN_ICE_SERVERS: IceServerConfig[] = [
+    { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] },
+];
 
 /**
  * Computes aspect-preserving even dimensions capped to `preset` without ever upscaling smaller sources.
@@ -249,7 +283,7 @@ export const QUALITY_LABELS: Record<StreamQualityPreset, string> = {
     very_low: "Very Low (4 Mbps)",
     low: "Low (7 Mbps)",
     balanced: "Balanced (12 Mbps)",
-    high: "High (20 Mbps)",
+    high: "High Fidelity (20 Mbps)",
     ultra: "Ultra (35 Mbps)",
 };
 
@@ -394,6 +428,7 @@ export interface CaptureSource {
     windowHwnd?: string;
     width?: number;
     height?: number;
+    refreshRate?: number;
     bounds?: CaptureBounds;
     primary?: boolean;
     thumbnailDataUrl: string | null;
@@ -518,6 +553,7 @@ export interface StartStreamOptions {
     resolution?: StreamResolutionPreset;
     sourceWidth?: number;
     sourceHeight?: number;
+    monitorRefreshRate?: number;
     latencyMode?: StreamLatencyMode;
     enableAudio?: boolean;
     audioBitrateKbps?: AudioBitrateKbps;
@@ -532,7 +568,6 @@ export interface WatchStreamOptions {
     streamId: string;
     streamMeta: StreamMeta;
     supportsHevc?: boolean;
-    latencyMode?: StreamLatencyMode;
     ffmpegPath?: string;
 }
 
@@ -565,7 +600,6 @@ const PASSPHRASE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SCOPE_ID_RE = /^[A-Za-z0-9_:-]{1,64}$/;
 const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
-const HEVC_CODEC_RE = /^hev1\.[0-9A-Za-z.]{1,32}$/;
 const VIDEO_CODEC_RE = /^(?:hev1|avc1)\.[0-9A-Za-z.]{1,32}$/;
 const HWND_HEX_RE = /^0x[0-9a-fA-F]{1,16}$/;
 
@@ -587,10 +621,6 @@ export function isValidPort(port: unknown): port is number {
 
 export function isValidPassphrase(pass: unknown): pass is string {
     return typeof pass === "string" && PASSPHRASE_RE.test(pass);
-}
-
-export function isValidHevcCodec(codec: unknown): codec is string {
-    return typeof codec === "string" && HEVC_CODEC_RE.test(codec);
 }
 
 export function isValidVideoCodec(codec: unknown): codec is string {

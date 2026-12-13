@@ -445,14 +445,14 @@ export class SharpVideoRenderer {
     }
 
     private deleteTarget(target: RenderTarget | null): void {
-        const gl = this.gl;
+        const {gl} = this;
         if (!gl || !target) return;
         gl.deleteFramebuffer(target.fbo);
         gl.deleteTexture(target.tex);
     }
 
     private ensureTarget(existing: RenderTarget | null, width: number, height: number): RenderTarget | null {
-        const gl = this.gl;
+        const {gl} = this;
         if (!gl) return null;
         if (existing && existing.width === width && existing.height === height) {
             return existing;
@@ -492,7 +492,7 @@ export class SharpVideoRenderer {
     }
 
     private releaseGlObjects(): void {
-        const gl = this.gl;
+        const {gl} = this;
         if (!gl) return;
         this.deleteTarget(this.targetH);
         this.targetH = null;
@@ -528,7 +528,7 @@ export class SharpVideoRenderer {
     }
 
     private initGlPipeline(): void {
-        const gl = this.gl;
+        const {gl} = this;
         if (!gl) return;
 
         const maxParam = gl.getParameter(gl.MAX_TEXTURE_SIZE) as unknown;
@@ -671,7 +671,7 @@ export class SharpVideoRenderer {
         const { target, vp } = this.computeRenderDimensions(srcW, srcH, mode);
 
         if (this.gl && !this.contextLost && !this.glFailed && this.lanczosProg && this.casProg && this.vao && this.tex) {
-            const gl = this.gl;
+            const {gl} = this;
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, this.tex);
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);

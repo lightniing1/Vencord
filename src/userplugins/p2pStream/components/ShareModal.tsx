@@ -13,14 +13,19 @@ import { Paragraph } from "@components/Paragraph";
 import { Text } from "@components/Text";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { Clickable, Modal, React, Select, TabBar, Tooltip, useEffect, useMemo, useRef, useState } from "@webpack/common";
+
 import {
     type AudioBitrateKbps,
-    DEFAULT_H264_CODEC,
-    DEFAULT_HEVC_CODEC,
     type CaptureSource,
     type CaptureSourceKind,
     type ConcreteEncoderKind,
+    DEFAULT_H264_CODEC,
+    DEFAULT_HEVC_CODEC,
+    FPS_OPTIONS,
     type HardwareCapabilitiesInfo,
+    LATENCY_OPTIONS,
+    QUALITY_OPTIONS,
+    RESOLUTION_OPTIONS,
     type StreamLatencyMode,
     type StreamQualityPreset,
     type StreamResolutionPreset,
@@ -49,32 +54,6 @@ export interface ShareModalProps extends RenderModalProps {
         shareAudio: boolean
     ) => void;
 }
-
-const FPS_OPTIONS = [
-    { label: "30 FPS", value: 30 },
-    { label: "60 FPS", value: 60 },
-];
-
-const RESOLUTION_OPTIONS: Array<{ label: string; value: StreamResolutionPreset }> = [
-    { label: "720p (1280×720)", value: "720p" },
-    { label: "1080p (Recommended)", value: "1080p" },
-    { label: "1440p (2560×1440)", value: "1440p" },
-    { label: "4K (3840×2160)", value: "4k" },
-    { label: "Native (Source)", value: "native" },
-];
-
-const QUALITY_OPTIONS: Array<{ label: string; value: StreamQualityPreset }> = [
-    { label: "Very Low (4 Mbps)", value: "very_low" },
-    { label: "Low (7 Mbps)", value: "low" },
-    { label: "Balanced (12 Mbps)", value: "balanced" },
-    { label: "High Fidelity (20 Mbps)", value: "high" },
-    { label: "Ultra / Fiber (35 Mbps)", value: "ultra" },
-];
-
-const LATENCY_OPTIONS: Array<{ label: string; value: StreamLatencyMode }> = [
-    { label: "Low Latency (~100 ms)", value: "low_latency" },
-    { label: "Max Fidelity (Higher Quality)", value: "max_fidelity" },
-];
 
 const ENCODER_LABELS: Record<ConcreteEncoderKind, string> = {
     hevc_nvenc: "NVIDIA NVENC",

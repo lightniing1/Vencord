@@ -1,6 +1,13 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 const TS_PACKET_BYTES = 188;
 const TS_SYNC_BYTE = 0x47;
 const PID_PAT = 0x0000;
+const STREAM_TYPE_H264 = 0x1b;
 const STREAM_TYPE_HEVC = 0x24;
 const STREAM_TYPE_PRIVATE_PES = 0x06;
 const PTS_MOD_90K = 0x200000000n; // 2^33
@@ -45,13 +52,15 @@ function parseVideoPesPts(pkt: Buffer): bigint | null {
 /**
  * Decoupled MPEG-TS audio PID injector for Tier 1 SRT relays:
  * Keeps video encoding (`captureProc`) 100% pure video (`-an`), rewrites each PMT packet to
- * advertise both HEVC (`0x24`) and DVB Opus (`0x06`), and packetizes 20 ms Opus frames on PID `0x0101`
- * locked to the video 90 kHz PTS clock.
+ * preserve the video stream type (HEVC `0x24` or H.264 `0x1b`) and advertise DVB Opus (`0x06`),
+ * and packetizes 20 ms Opus frames on PID `0x0101` locked to the video 90 kHz PTS clock.
  */
 export class MpegTsAudioInjector {
     private pmtPid = 0x1000;
     private programNumber = 1;
     private videoPid = 0x0100;
+    private videoStreamType = STREAM_TYPE_HEVC;
+    private pmtVersion = 0;
     private audioPid = 0x0101;
     private audioCc = 0;
     private latestVideoPts90k: bigint | null = null;
@@ -102,7 +111,11 @@ export class MpegTsAudioInjector {
             const streamType = payload[pos];
             const esPid = ((payload[pos + 1] & 0x1f) << 8) | payload[pos + 2];
             const esInfoLen = ((payload[pos + 3] & 0x0f) << 8) | payload[pos + 4];
-            if (streamType === STREAM_TYPE_HEVC) {
+            if (streamType === STREAM_TYPE_HEVC || streamType === STREAM_TYPE_H264) {
+                if (this.videoStreamType !== streamType) {
+                    this.pmtVersion = (this.pmtVersion + 1) & 0x1f;
+                }
+                this.videoStreamType = streamType;
                 this.videoPid = esPid;
                 this.audioPid = esPid === 0x0101 ? 0x0102 : 0x0101;
                 return;
@@ -130,15 +143,15 @@ export class MpegTsAudioInjector {
             0x00, 0x00, // patched below
             (this.programNumber >> 8) & 0xff,
             this.programNumber & 0xff,
-            0xc1,
+            0xc1 | ((this.pmtVersion & 0x1f) << 1),
             0x00,
             0x00,
             0xe0 | ((this.videoPid >> 8) & 0x1f),
             this.videoPid & 0xff,
             0xf0,
             0x00,
-            // HEVC video elementary stream
-            STREAM_TYPE_HEVC,
+            // Video elementary stream (HEVC 0x24 or H.264 0x1b)
+            this.videoStreamType,
             0xe0 | ((this.videoPid >> 8) & 0x1f),
             this.videoPid & 0xff,
             0xf0,

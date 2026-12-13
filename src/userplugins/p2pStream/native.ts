@@ -15,6 +15,7 @@ import {
     type ActiveStreamInfo,
     type CaptureSource,
     type CodecSwitchResult,
+    DEFAULT_STUN_ICE_SERVERS,
     type EngineStatus,
     type HardwareCapabilitiesInfo,
     type IceServersResponse,
@@ -116,6 +117,22 @@ export async function getHardwareCapabilities(
     return engine.getHardwareCapabilities(customPath);
 }
 
+function clampRefreshRate(raw: unknown): number | undefined {
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return undefined;
+    return Math.max(30, Math.min(480, Math.round(raw)));
+}
+
+function getMaxDisplayRefreshRate(displays: Electron.Display[]): number | undefined {
+    let maxHz: number | undefined;
+    for (const d of displays) {
+        const hz = clampRefreshRate(d.displayFrequency);
+        if (hz !== undefined && (maxHz === undefined || hz > maxHz)) {
+            maxHz = hz;
+        }
+    }
+    return maxHz;
+}
+
 /**
  * Enumerates live screens and application windows with thumbnails via Electron's `desktopCapturer`.
  */
@@ -128,6 +145,7 @@ async function enumerateSources(
     const displays = screen.getAllDisplays();
     const primaryDisplay = screen.getPrimaryDisplay();
     const displayById = new Map(displays.map((d, index) => [String(d.id), { d, index }]));
+    const maxDisplayRefresh = getMaxDisplayRefreshRate(displays);
 
     let rawSources: Electron.DesktopCapturerSource[] = [];
     try {
@@ -144,6 +162,7 @@ async function enumerateSources(
             displayIndex: index,
             width: d.size.width,
             height: d.size.height,
+            refreshRate: clampRefreshRate(d.displayFrequency),
             primary: d.id === primaryDisplay.id,
             thumbnailDataUrl: null,
             appIconDataUrl: null,
@@ -191,6 +210,7 @@ async function enumerateSources(
                 displayIndex,
                 width: disp?.size.width,
                 height: disp?.size.height,
+                refreshRate: clampRefreshRate(disp?.displayFrequency),
                 bounds,
                 primary: isPrimary,
                 thumbnailDataUrl,
@@ -209,6 +229,7 @@ async function enumerateSources(
                 kind: "window",
                 name: title,
                 windowHwnd: `0x${BigInt(hwndMatch[1]).toString(16)}`,
+                refreshRate: maxDisplayRefresh,
                 thumbnailDataUrl,
                 appIconDataUrl: iconEmpty ? null : src.appIcon.toDataURL(),
             });
@@ -220,20 +241,6 @@ async function enumerateSources(
 
 export async function getCaptureSources(_: IpcMainInvokeEvent): Promise<CaptureSource[]> {
     return enumerateSources(320, 180, 75, true);
-}
-
-export async function pollActiveStream(
-    _: IpcMainInvokeEvent,
-    opts: PollStreamOptions,
-): Promise<ActiveStreamInfo | null> {
-    return engine.pollActiveStream(opts);
-}
-
-export async function pollActiveStreams(
-    _: IpcMainInvokeEvent,
-    opts: PollStreamOptions,
-): Promise<ActiveStreamInfo[]> {
-    return engine.pollActiveStreams(opts);
 }
 
 async function resolveWin32WindowClientSize(
@@ -326,15 +333,25 @@ export async function startStreaming(
                 }
                 resolved.sourceWidth ??= matched.bounds?.width ?? matched.width;
                 resolved.sourceHeight ??= matched.bounds?.height ?? matched.height;
+                resolved.monitorRefreshRate ??= matched.refreshRate;
                 resolved.windowHwnd = undefined;
             } else {
                 resolved.windowHwnd = matched.windowHwnd;
                 resolved.monitorIndex = undefined;
+                resolved.monitorRefreshRate ??= matched.refreshRate;
             }
             if (!resolved.thumbnailDataUrl && matched.thumbnailDataUrl) {
                 resolved.thumbnailDataUrl = matched.thumbnailDataUrl;
             }
         }
+    }
+
+    if (!resolved.monitorRefreshRate) {
+        const displays = screen.getAllDisplays();
+        if (resolved.sourceKind === "screen" && typeof resolved.monitorIndex === "number") {
+            resolved.monitorRefreshRate = clampRefreshRate(displays[resolved.monitorIndex]?.displayFrequency);
+        }
+        resolved.monitorRefreshRate ??= getMaxDisplayRefreshRate(displays);
     }
 
     if (
@@ -397,9 +414,7 @@ export async function getIceServers(
 ): Promise<IceServersResponse> {
     if (!opts || typeof opts !== "object") {
         return {
-            iceServers: [
-                { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] },
-            ],
+            iceServers: DEFAULT_STUN_ICE_SERVERS,
             turnEnabled: false,
         };
     }

@@ -1,3 +1,9 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 import { Transform, type TransformCallback } from "node:stream";
 import { MAX_AUDIO_PACKET_BYTES } from "./protocol";
 

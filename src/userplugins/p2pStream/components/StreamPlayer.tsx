@@ -17,17 +17,17 @@ import {
     setDiscordStreamVolume,
     toggleDiscordStreamMute,
 } from "../audioPlayer";
+import { readLocalFrameBridge } from "../frameBridgeReader";
 import { FramePacer } from "../framePacer";
 import {
     type ActiveStreamInfo,
     DEFAULT_H264_CODEC,
     DEFAULT_HEVC_CODEC,
+    DYNAMIC_FPS,
     FRAME_FLAG_AUDIO,
     FRAME_FLAG_H264,
     FRAME_FLAG_KEYFRAME,
-    FRAME_HEADER_BYTES,
     isValidVideoCodec,
-    MAX_FRAME_BYTES,
     QUALITY_LABELS,
     QUALITY_MAXRATE_KBPS,
     type StreamMeta,
@@ -110,60 +110,6 @@ function formatTransportStat(tier: TransportTier, rttMs: number | null): string 
                 ? "TURN Relay"
                 : "WebRTC P2P";
     return rttMs !== null && tier !== "preview" ? `${base} · ${rttMs} ms` : base;
-}
-
-/** Growable byte buffer avoiding O(N^2) copy per read chunk. */
-class ByteAccumulator {
-    private buf: Uint8Array = new Uint8Array(0);
-    private start = 0;
-    private end = 0;
-
-    get length(): number {
-        return this.end - this.start;
-    }
-
-    append(chunk: Uint8Array): void {
-        const needed = this.length + chunk.byteLength;
-        if (this.buf.byteLength - this.end >= chunk.byteLength) {
-            this.buf.set(chunk, this.end);
-            this.end += chunk.byteLength;
-            return;
-        }
-        if (this.start > 0 && this.buf.byteLength >= needed) {
-            this.buf.copyWithin(0, this.start, this.end);
-            this.end -= this.start;
-            this.start = 0;
-            this.buf.set(chunk, this.end);
-            this.end += chunk.byteLength;
-            return;
-        }
-        let nextCap = Math.max(65536, this.buf.byteLength * 2);
-        while (nextCap < needed) nextCap *= 2;
-        const next = new Uint8Array(nextCap);
-        if (this.length > 0) {
-            next.set(this.buf.subarray(this.start, this.end), 0);
-        }
-        next.set(chunk, this.length);
-        this.end = needed;
-        this.start = 0;
-        this.buf = next;
-    }
-
-    peekHeaderView(): DataView {
-        return new DataView(this.buf.buffer, this.buf.byteOffset + this.start, FRAME_HEADER_BYTES);
-    }
-
-    subarray(offset: number, length: number): Uint8Array {
-        return this.buf.subarray(this.start + offset, this.start + offset + length);
-    }
-
-    consume(bytes: number): void {
-        this.start += bytes;
-        if (this.start >= this.end) {
-            this.start = 0;
-            this.end = 0;
-        }
-    }
 }
 
 function formatTierLabel(tier: TransportTier, rttMs: number | null, state?: string): string {
@@ -340,9 +286,11 @@ function StreamTile({
         let requestedH264 = false;
         let lastThumbAt = 0;
         const pacer = new FramePacer<VideoFrame>({
-            targetFps: tile.meta.fps || 60,
+            targetFps: tile.meta.fps,
             isPreview: tile.isPreview,
         });
+        const decodeQueueDropThreshold =
+            tile.meta.fps === DYNAMIC_FPS || tile.meta.fps > 60 ? 20 : DECODE_QUEUE_DROP_THRESHOLD;
         let decoder: VideoDecoder | null = null;
         let rafId: number | null = null;
         let thumbInFlight = false;
@@ -573,7 +521,7 @@ function StreamTile({
                 const elapsed = rafNow - lastFpsTick;
                 if (elapsed >= 1000) {
                     const measured = Math.round((framesThisSec * 1000) / elapsed);
-                    const cap = Math.max(tile.meta.fps || 60, 60) + 2;
+                    const cap = tile.meta.fps === DYNAMIC_FPS ? 500 : Math.max(tile.meta.fps || 60, 60) + 2;
                     lastFpsVal = Math.min(measured, cap);
                     setFps(lastFpsVal);
                     framesThisSec = 0;
@@ -648,6 +596,35 @@ function StreamTile({
             return decoder !== null;
         };
 
+        const handleDecoderError = (decRef: VideoDecoder | null, detail: string) => {
+            pacer.clear();
+            seenKeyframe = false;
+            healthyFramesSinceRecovery = 0;
+            try {
+                if (decRef && decRef.state !== "closed") decRef.close();
+            } catch {
+                // ignore
+            }
+            if (requestedH264 || closed) return;
+            if (
+                activeDecoderCodec.startsWith("avc1.") &&
+                (liveSwitchPendingFirstFrame || !loggedFirstFrame || recoveries >= 2)
+            ) {
+                if (tryH264SoftwareFallback(detail)) return;
+                if (closed) return;
+            }
+            if (recoveries < MAX_DECODER_RECOVERIES) {
+                recoveries++;
+                totalRecoveries++;
+                decoder = createDecoder();
+            } else {
+                const errMsg = `Decoder error: ${detail}`;
+                if (!handleHevcFailure(errMsg)) {
+                    failFatal(errMsg);
+                }
+            }
+        };
+
         const createDecoder = (): VideoDecoder | null => {
             if (closed) return null;
             let dec: VideoDecoder | null = null;
@@ -685,32 +662,7 @@ function StreamTile({
                     error(err) {
                         if (closed || decoder !== dec) return;
                         logger.warn("VideoDecoder error:", err);
-                        pacer.clear();
-                        try {
-                            if (dec && dec.state !== "closed") dec.close();
-                        } catch {
-                            // ignore
-                        }
-                        seenKeyframe = false;
-                        healthyFramesSinceRecovery = 0;
-                        if (requestedH264 || closed) return;
-                        if (
-                            activeDecoderCodec.startsWith("avc1.") &&
-                            (liveSwitchPendingFirstFrame || !loggedFirstFrame || recoveries >= 2)
-                        ) {
-                            if (tryH264SoftwareFallback(err.message)) return;
-                            if (closed) return;
-                        }
-                        if (recoveries < MAX_DECODER_RECOVERIES) {
-                            recoveries++;
-                            totalRecoveries++;
-                            decoder = createDecoder();
-                        } else {
-                            const errMsg = `Decoder error: ${err.message}`;
-                            if (!handleHevcFailure(errMsg)) {
-                                failFatal(errMsg);
-                            }
-                        }
+                        handleDecoderError(dec, err.message);
                     },
                 });
                 dec.configure({
@@ -766,7 +718,7 @@ function StreamTile({
             if (qSize > peakDecodeQueueSize) {
                 peakDecodeQueueSize = qSize;
             }
-            if (!isKey && qSize > DECODE_QUEUE_DROP_THRESHOLD) {
+            if (!isKey && qSize > decodeQueueDropThreshold) {
                 totalDecodeQueueDrops++;
                 seenKeyframe = false;
                 return;
@@ -781,32 +733,8 @@ function StreamTile({
                 );
             } catch (decErr) {
                 logger.warn("Synchronous VideoDecoder.decode error:", decErr);
-                pacer.clear();
-                seenKeyframe = false;
-                healthyFramesSinceRecovery = 0;
-                try {
-                    decoder.close();
-                } catch {
-                    // ignore
-                }
                 const errDetail = decErr instanceof Error ? decErr.message : String(decErr);
-                if (
-                    activeDecoderCodec.startsWith("avc1.") &&
-                    (liveSwitchPendingFirstFrame || !loggedFirstFrame || recoveries >= 2)
-                ) {
-                    if (tryH264SoftwareFallback(errDetail)) return;
-                    if (closed) return;
-                }
-                if (recoveries < MAX_DECODER_RECOVERIES) {
-                    recoveries++;
-                    totalRecoveries++;
-                    decoder = createDecoder();
-                } else {
-                    const errMsg = `Decoder error: ${errDetail}`;
-                    if (!handleHevcFailure(errMsg)) {
-                        failFatal(errMsg);
-                    }
-                }
+                handleDecoderError(decoder, errDetail);
             }
         };
 
@@ -859,50 +787,18 @@ function StreamTile({
             const token = tile.playerToken;
             (async () => {
                 try {
-                    const res = await fetch(url, {
-                        headers: { "x-stream-token": token },
-                        signal: abort.signal,
-                    });
-                    if (!res.ok || !res.body) {
-                        throw new Error(`Local stream bridge returned HTTP ${res.status}`);
-                    }
-
-                    reader = res.body.getReader();
-                    const pending = new ByteAccumulator();
-
-                    while (!closed) {
-                        const { done, value } = await reader.read();
-                        if (done) {
-                            if (!closed && !abort.signal.aborted) {
-                                if (!triggerEarlySrtFallback()) {
-                                    failFatal("Stream disconnected.");
-                                }
-                            }
-                            break;
-                        }
-                        if (!value || value.byteLength === 0) continue;
-
-                        pending.append(value);
-
-                        while (!closed && pending.length >= FRAME_HEADER_BYTES) {
-                            const view = pending.peekHeaderView();
-                            const flags = view.getUint8(0);
-                            const timestampUs = Number(view.getBigUint64(1, true));
-                            const payloadLen = view.getUint32(9, true);
-
-                            if (payloadLen === 0 || payloadLen > MAX_FRAME_BYTES) {
-                                throw new Error("Stream framing desynchronized (invalid frame length).");
-                            }
-                            if (pending.length < FRAME_HEADER_BYTES + payloadLen) break;
-
-                            const payload = pending.subarray(FRAME_HEADER_BYTES, payloadLen);
+                    const reachedEof = await readLocalFrameBridge(
+                        url,
+                        token,
+                        abort.signal,
+                        () => !closed,
+                        ({ flags, timestampUs, payload }) => {
                             if ((flags & FRAME_FLAG_AUDIO) !== 0) {
                                 audioBytesInInterval += payload.byteLength;
                                 if (!tile.isPreview && audioPlayer) {
                                     audioPlayer.feedOpusPacket(payload.slice(), timestampUs);
                                 }
-                                pending.consume(FRAME_HEADER_BYTES + payloadLen);
-                                continue;
+                                return;
                             }
                             const pktCodec = (flags & FRAME_FLAG_H264) !== 0 ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC;
                             if (pktCodec !== activeDecoderCodec) {
@@ -923,13 +819,19 @@ function StreamTile({
                                     syncLatestStatsSnapshot();
                                 } else {
                                     // One-way HEVC -> H.264 transition: drop trailing pre-switch HEVC frames
-                                    pending.consume(FRAME_HEADER_BYTES + payloadLen);
-                                    continue;
+                                    return;
                                 }
                             }
                             const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
                             feedEncodedFrame(payload, isKey, timestampUs);
-                            pending.consume(FRAME_HEADER_BYTES + payloadLen);
+                        },
+                        r => {
+                            reader = r;
+                        }
+                    );
+                    if (reachedEof && !closed && !abort.signal.aborted) {
+                        if (!triggerEarlySrtFallback()) {
+                            failFatal("Stream disconnected.");
                         }
                     }
                 } catch (err) {
@@ -982,8 +884,9 @@ function StreamTile({
     const effectiveTier = rtcMeta?.tier ?? tile.tier;
     const tierBadge = formatTierLabel(effectiveTier, rtcMeta?.rttMs ?? null, rtcMeta?.state);
     const tierBadgeClass = tierClassName(effectiveTier);
+    const initialFpsLabel = tile.meta.fps === DYNAMIC_FPS ? "VFR" : `${tile.meta.fps}FPS`;
     const qualityText =
-        heightP > 0 ? `${heightP}P ${fps > 0 ? fps : tile.meta.fps}FPS` : "CONNECTING...";
+        heightP > 0 ? `${heightP}P ${fps > 0 ? `${fps}FPS` : initialFpsLabel}` : "CONNECTING...";
     const hostHasAudio = tile.meta.hasAudio !== false;
     const volumeTitle = audioState.deaf
         ? "Deafened in Discord — undeafen to hear stream audio"
@@ -1056,7 +959,9 @@ function StreamTile({
                             {activeStats.width > 0 && activeStats.height > 0
                                 ? `${activeStats.width}×${activeStats.height}`
                                 : "Connecting…"}
-                            {` @ ${activeStats.fps} / ${tile.meta.fps || 60} FPS`}
+                            {tile.meta.fps === DYNAMIC_FPS
+                                ? ` @ ${activeStats.fps} FPS (Dynamic)`
+                                : ` @ ${activeStats.fps} / ${tile.meta.fps || 60} FPS`}
                         </span>
                         <span className="vc-p2p-stats-label">Video Bitrate</span>
                         <span className="vc-p2p-stats-value">{statsBitrateText}</span>

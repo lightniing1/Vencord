@@ -6,6 +6,7 @@
 
 import { findByPropsLazy } from "@webpack";
 import { FluxDispatcher, MediaEngineStore } from "@webpack/common";
+
 import { DEFAULT_OPUS_CHANNELS, DEFAULT_OPUS_SAMPLE_RATE } from "./protocol";
 
 const MediaEngineActions = findByPropsLazy("setLocalVolume", "toggleLocalMute") as {
