@@ -1061,7 +1061,7 @@ export class WebRtcStreamHost {
                 continue;
             }
             if (entry.needsKeyframe) {
-                if (!isKey) continue;
+                if (!isKey || dc.bufferedAmount > DC_BACKPRESSURE_RESUME_BYTES) continue;
                 entry.needsKeyframe = false;
             }
             this.sendFragmentsToPeer(entry, fragments);

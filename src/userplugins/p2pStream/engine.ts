@@ -2059,26 +2059,29 @@ export class P2PStreamEngine {
             actualEncoder === "h264_nvenc" ||
             actualEncoder === "hevc_amf" ||
             actualEncoder === "h264_amf";
-        // Bresenham VFR token bucket with idle-gap reset: locks 65-80 FPS games to exact 60 FPS
-        // without phase slippage (56 FPS cap), 144 Hz -> 72 FPS overshoot, or post-idle frame bursts.
+        // Bresenham VFR token bucket with wide tolerance for arbitrary variable game framerates (30–240+ FPS)
+        // and any monitor VSync grid (60/75/120/144/165/170/180/240+ Hz) without half-rate limit cycles.
         const frameIntervalSec = (1 / fps).toFixed(6);
-        const triggerIntervalSec = (0.75 / fps).toFixed(6);
-        const maxLagSec = (1.75 / fps).toFixed(6);
+        const triggerIntervalSec = (0.45 / fps).toFixed(6);
+        const maxLagSec = (2.5 / fps).toFixed(6);
         const vfrSelectFilter = `select=if(isnan(prev_selected_t)\\,st(0\\,t)+1\\,if(gte(t\\,ld(0)+${triggerIntervalSec})\\,st(0\\,if(gt(t-ld(0)\\,${maxLagSec})\\,t\\,ld(0)+${frameIntervalSec}))+1\\,0))`;
-        // Oversample modestly (99 Hz @ 60fps, 50 Hz @ 30fps) so VFR select() avoids vsync beat-dropping
-        // without hammering D3D11/WGC at 240-300 Hz while games saturate the GPU at 99%.
-        const capturePollFps = Math.min(120, Math.max(fps + 10, Math.round(fps * 1.65)));
+        // gfxcapture uses event-driven FrameArrived (low overhead even at 180+ ceiling, avoids DWM MinUpdateInterval drops on 120-180 Hz).
+        // ddagrab polls DXGI at 120 Hz (`time_base = 1/120` = 8.33 ms ticks > 7.50 ms trigger, preventing 65 FPS -> 37 FPS limit cycles).
+        const gfxMaxFramerate = Math.min(240, Math.max(120, fps * 3));
+        const ddagrabPollFps = Math.min(180, Math.max(120, fps * 2));
 
         let inputArgs: string[];
         let needYuv420pFlag = true;
         let useVfrOutput = false;
+        let vfrDeclaredFps = fps;
         let zeroCopy = false;
 
         if (captureBackend === "override" && this.callbacks.captureInputOverride) {
             inputArgs = this.callbacks.captureInputOverride;
         } else if (captureBackend === "ddagrab") {
-            const baseFilter = `ddagrab=output_idx=${monitorIdx}:framerate=${capturePollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1,${vfrSelectFilter}`;
+            const baseFilter = `ddagrab=output_idx=${monitorIdx}:framerate=${ddagrabPollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1,${vfrSelectFilter}`;
             useVfrOutput = true;
+            vfrDeclaredFps = ddagrabPollFps;
             if (!scaledTarget?.scaled && actualEncoder !== "libx264" && caps.directD3d11DdagrabEncoders.includes(encoder)) {
                 inputArgs = ["-filter_complex", baseFilter];
                 needYuv420pFlag = false;
@@ -2099,8 +2102,9 @@ export class P2PStreamEngine {
             const gfxSizeOpt = scaledTarget?.scaled
                 ? `width=${scaledTarget.width}:height=${scaledTarget.height}`
                 : "width=-2:height=-2";
-            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${capturePollFps}:${gfxSizeOpt}:resize_mode=scale_aspect:scale_mode=bilinear,${vfrSelectFilter}`;
+            const baseFilter = `gfxcapture=${targetOpt}:max_framerate=${gfxMaxFramerate}:${gfxSizeOpt}:resize_mode=scale_aspect:scale_mode=bilinear,${vfrSelectFilter}`;
             useVfrOutput = true;
+            vfrDeclaredFps = gfxMaxFramerate;
             if (actualEncoder !== "libx264" && caps.directD3d11Encoders.includes(encoder)) {
                 inputArgs = ["-filter_complex", baseFilter];
                 needYuv420pFlag = false;
@@ -2186,6 +2190,12 @@ export class P2PStreamEngine {
             "-color_trc", "bt709"
         );
 
+        // FFmpeg `select` keeps `outlink->frame_rate` equal to the upstream capture ceiling under `-fps_mode vfr`.
+        // Scale bitrate caps by `vfrDeclaredFps / fps` so rate control budgets per real-time second instead
+        // of dividing by 120-180 FPS, while keeping VBV buffer capacity (`bufsize`) unscaled in real-time bits.
+        const hwVfrRateScale = useVfrOutput ? vfrDeclaredFps / fps : 1;
+        const hwMaxrateKbps = Math.round(maxrateKbps * hwVfrRateScale);
+
         if (actualEncoder === "hevc_nvenc" || actualEncoder === "h264_nvenc") {
             // Keep NVENC off CUDA/3D shader cores (no spatial-aq/temporal-aq/rc-lookahead) so
             // games at 99% 3D GPU load cannot starve the dedicated NVENC hardware engine.
@@ -2196,7 +2206,7 @@ export class P2PStreamEngine {
                 "-rc", "vbr",
                 "-cq", String(profile.cq),
                 "-b:v", "0",
-                "-maxrate", `${maxrateKbps}k`,
+                "-maxrate", `${hwMaxrateKbps}k`,
                 "-bufsize", `${maxrateKbps}k`
             );
             if (actualEncoder === "hevc_nvenc") {
@@ -2209,7 +2219,7 @@ export class P2PStreamEngine {
                 encoderArgs.push("-zerolatency", "1", "-multipass", "disabled");
             }
         } else if (actualEncoder === "hevc_amf") {
-            const amfTargetKbps = Math.round(maxrateKbps * 0.75);
+            const amfTargetKbps = Math.round(hwMaxrateKbps * 0.75);
             const amfBufsizeKbps = maxrateKbps;
             const minQpP = Math.max(12, profile.cq);
             const minQpI = Math.min(28, minQpP + 2);
@@ -2221,7 +2231,7 @@ export class P2PStreamEngine {
                 "-quality", "balanced",
                 "-rc", "vbr_peak",
                 "-b:v", `${amfTargetKbps}k`,
-                "-maxrate", `${maxrateKbps}k`,
+                "-maxrate", `${hwMaxrateKbps}k`,
                 "-bufsize", `${amfBufsizeKbps}k`,
                 "-min_qp_i", String(minQpI),
                 "-max_qp_i", String(maxQpI),
@@ -2235,14 +2245,14 @@ export class P2PStreamEngine {
                 "-async_depth", isFidelity ? "4" : "2"
             );
         } else if (actualEncoder === "h264_amf") {
-            const amfTargetKbps = Math.round(maxrateKbps * 0.75);
+            const amfTargetKbps = Math.round(hwMaxrateKbps * 0.75);
             const amfBufsizeKbps = maxrateKbps;
             encoderArgs.push(
                 "-usage", isFidelity ? "lowlatency_high_quality" : "lowlatency",
                 "-quality", "balanced",
                 "-rc", "vbr_peak",
                 "-b:v", `${amfTargetKbps}k`,
-                "-maxrate", `${maxrateKbps}k`,
+                "-maxrate", `${hwMaxrateKbps}k`,
                 "-bufsize", `${amfBufsizeKbps}k`,
                 "-enforce_hrd", "0",
                 "-vbaq", "0",
@@ -2257,7 +2267,7 @@ export class P2PStreamEngine {
                 "-extbrc", "1",
                 "-forced_idr", "1",
                 "-global_quality", String(profile.cq),
-                "-maxrate", `${maxrateKbps}k`,
+                "-maxrate", `${hwMaxrateKbps}k`,
                 "-bufsize", `${bufsizeKbps}k`,
                 "-async_depth", isFidelity ? "4" : "2"
             );
@@ -2282,7 +2292,7 @@ export class P2PStreamEngine {
                 "-crf", String(profile.cq),
                 "-forced-idr", "1",
                 "-x264-params",
-                `vbv-maxrate=${maxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
+                `vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
             );
         } else {
             // Software libx265 (universal CPU fallback with Variance AQ + VBV cap)
@@ -2291,7 +2301,7 @@ export class P2PStreamEngine {
                 "-tune", "zerolatency",
                 "-crf", String(profile.cq),
                 "-x265-params",
-                `aq-mode=2:aq-strength=1.0:vbv-maxrate=${maxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
+                `aq-mode=2:aq-strength=1.0:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
             );
         }
 

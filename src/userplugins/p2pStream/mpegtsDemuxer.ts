@@ -1,4 +1,11 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 import { Transform, type TransformCallback } from "node:stream";
+
 import { isH264Keyframe, isHevcKeyframe } from "./hevcFramer";
 import {
     FRAME_FLAG_AUDIO,
@@ -103,6 +110,7 @@ export class MpegTsMediaDemuxer extends Transform {
 
     private videoPesChunks: Buffer[] = [];
     private videoPesBytes = 0;
+    private videoPesAppendedInChunk = false;
     private videoFlushTimer: ReturnType<typeof setTimeout> | null = null;
     private audioPesChunks: Buffer[] = [];
     private audioPesBytes = 0;
@@ -179,6 +187,7 @@ export class MpegTsMediaDemuxer extends Transform {
         const pes = this.videoPesChunks.length === 1 ? this.videoPesChunks[0] : Buffer.concat(this.videoPesChunks);
         this.videoPesChunks = [];
         this.videoPesBytes = 0;
+        this.videoPesAppendedInChunk = false;
 
         if (pes.length < 9 || pes[0] !== 0x00 || pes[1] !== 0x00 || pes[2] !== 0x01) return;
         const streamId = pes[3];
@@ -323,9 +332,10 @@ export class MpegTsMediaDemuxer extends Transform {
                     this.clearVideoFlushTimer();
                     this.videoPesChunks = [];
                     this.videoPesBytes = 0;
+                    this.videoPesAppendedInChunk = false;
                 } else {
                     this.videoPesChunks.push(Buffer.from(payload));
-                    this.armVideoFlushTimer();
+                    this.videoPesAppendedInChunk = true;
                 }
             }
             return;
@@ -347,6 +357,7 @@ export class MpegTsMediaDemuxer extends Transform {
 
     override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
         this.pending = this.pending.length === 0 ? chunk : Buffer.concat([this.pending, chunk]);
+        this.videoPesAppendedInChunk = false;
 
         let offset = 0;
         while (offset + TS_PACKET_BYTES <= this.pending.length) {
@@ -372,6 +383,10 @@ export class MpegTsMediaDemuxer extends Transform {
             offset += TS_PACKET_BYTES;
         }
 
+        if (this.videoPesAppendedInChunk && this.videoPesChunks.length > 0) {
+            this.armVideoFlushTimer();
+        }
+        this.videoPesAppendedInChunk = false;
         this.pending = offset < this.pending.length ? Buffer.from(this.pending.subarray(offset)) : Buffer.alloc(0);
         callback();
     }
