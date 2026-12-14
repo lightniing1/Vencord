@@ -169,6 +169,13 @@ export class MpegTsMediaDemuxer extends Transform {
         }
     }
 
+    clearPendingVideo(): void {
+        this.clearVideoFlushTimer();
+        this.videoPesChunks = [];
+        this.videoPesBytes = 0;
+        this.videoPesAppendedInChunk = false;
+    }
+
     private armVideoFlushTimer(): void {
         this.clearVideoFlushTimer();
         if (this.destroyed || this.readableEnded || this.videoPesChunks.length === 0) return;
@@ -268,9 +275,15 @@ export class MpegTsMediaDemuxer extends Transform {
             const descEnd = Math.min(end, descStart + esInfoLen);
 
             if (streamType === STREAM_TYPE_HEVC) {
+                if (this.videoPid !== esPid || this.videoCodec !== "hevc") {
+                    this.clearPendingVideo();
+                }
                 this.videoPid = esPid;
                 this.videoCodec = "hevc";
             } else if (streamType === STREAM_TYPE_H264) {
+                if (this.videoPid !== esPid || this.videoCodec !== "h264") {
+                    this.clearPendingVideo();
+                }
                 this.videoPid = esPid;
                 this.videoCodec = "h264";
             } else if (streamType === STREAM_TYPE_PRIVATE_PES) {

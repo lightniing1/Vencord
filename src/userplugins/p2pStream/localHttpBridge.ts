@@ -142,7 +142,10 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
         });
     });
 
+    let serverClosed = false;
     const closeServer = (sync: boolean) => {
+        if (serverClosed) return Promise.resolve();
+        serverClosed = true;
         for (const c of clients) {
             try {
                 c.res.end();
@@ -153,7 +156,7 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
         clients.clear();
         server.closeAllConnections?.();
         if (sync) {
-            server.close();
+            server.close(() => {});
             return Promise.resolve();
         }
         return new Promise<void>(resolve => server.close(() => resolve()));
@@ -236,7 +239,10 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
         }
     });
 
+    let bridgeClosed = false;
     const close = async (sync = false) => {
+        if (bridgeClosed) return;
+        bridgeClosed = true;
         onClose?.();
         try {
             demuxer.destroy();
@@ -297,6 +303,7 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
         },
         clearStaticKeyframe() {
             latestStaticKeyframe = null;
+            demuxer.clearPendingVideo();
         },
         close,
     };

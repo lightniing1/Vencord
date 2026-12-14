@@ -9,6 +9,7 @@ import {
     type AcceptPayload,
     type ActiveStreamInfo,
     DEFAULT_STUN_ICE_SERVERS,
+    DYNAMIC_FPS,
     type IceServersResponse,
     isFreshTimestamp,
     isGlobalUnicastIpv6,
@@ -26,8 +27,17 @@ import {
     type RawEncryptedStreamRecord,
     redactTelemetryString,
     type StreamMeta,
+    type StreamQualityPreset,
     type TelemetryEvent,
 } from "./protocol";
+
+const VALID_QUALITIES = new Set<StreamQualityPreset>(["very_low", "low", "balanced", "high", "ultra"]);
+
+function cleanDisplayString(raw: unknown, maxLen: number, fallback: string): string {
+    if (typeof raw !== "string") return fallback;
+    const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, maxLen).trim();
+    return cleaned || fallback;
+}
 
 const MAX_THUMBNAIL_CHARS = 10_000;
 const JPEG_DATA_URL_RE = /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/;
@@ -237,9 +247,36 @@ export function decryptPresenceRecords(
         try {
             const aad = `${keys.roomId}:stream:${item.streamId}:${item.streamerId}`;
             const meta = decryptPayload<StreamMeta>(keys.encKey, item.ciphertext, aad);
-            if (!isFreshTimestamp(meta.issuedAt) || !isValidVideoCodec(meta.codec)) {
+            if (
+                !meta ||
+                typeof meta !== "object" ||
+                !isFreshTimestamp(meta.issuedAt) ||
+                !isValidVideoCodec(meta.codec) ||
+                !isValidId(meta.streamerId) ||
+                meta.streamerId !== item.streamerId
+            ) {
                 continue;
             }
+            meta.streamerName = cleanDisplayString(meta.streamerName, 64, "Unknown");
+            meta.sourceName = cleanDisplayString(meta.sourceName, 128, "Screen");
+            meta.fps =
+                meta.fps === DYNAMIC_FPS
+                    ? DYNAMIC_FPS
+                    : typeof meta.fps === "number" && Number.isFinite(meta.fps) && meta.fps >= 1 && meta.fps <= 480
+                      ? Math.round(meta.fps)
+                      : 60;
+            meta.width =
+                typeof meta.width === "number" && Number.isFinite(meta.width) && meta.width > 0 && meta.width <= 16384
+                    ? Math.round(meta.width)
+                    : 0;
+            meta.height =
+                typeof meta.height === "number" && Number.isFinite(meta.height) && meta.height > 0 && meta.height <= 16384
+                    ? Math.round(meta.height)
+                    : 0;
+            meta.quality =
+                typeof meta.quality === "string" && VALID_QUALITIES.has(meta.quality as StreamQualityPreset)
+                    ? (meta.quality as StreamQualityPreset)
+                    : undefined;
             meta.thumbnailDataUrl = sanitizeThumbnail(meta.thumbnailDataUrl);
             meta.channelId = isValidId(meta.channelId) ? meta.channelId : undefined;
             if (typeof meta.encoderLabel === "string") {

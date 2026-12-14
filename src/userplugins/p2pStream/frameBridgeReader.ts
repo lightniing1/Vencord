@@ -98,7 +98,7 @@ export async function readLocalFrameBridge(
             if (!value || value.byteLength === 0) continue;
 
             pending.append(value);
-            while (shouldContinue() && pending.length >= FRAME_HEADER_BYTES) {
+            while (shouldContinue() && !signal.aborted && pending.length >= FRAME_HEADER_BYTES) {
                 const view = pending.peekHeaderView();
                 const flags = view.getUint8(0);
                 const timestampUs = Number(view.getBigUint64(1, true));

@@ -340,6 +340,7 @@ let localSourceIcon: string | undefined;
 let broadcastBusy = false;
 const joiningStreams = new Set<string>();
 let broadcastActionGen = 0;
+let webrtcBridgeGen = 0;
 let lastLoggedEngineError: string | null = null;
 let lastLoggedCaptureFallback: string | null = null;
 let lastLoggedAudioError: string | null = null;
@@ -410,13 +411,33 @@ function dispatchPreviewThumbnail(streamKey: string, thumbnailDataUrl: string | 
 function ensureWebRtcHost(): WebRtcStreamHost | null {
     if (!nativeApi) return null;
     if (!webrtcHost) {
+        let hostAcquiredBridgeGen: number | null = null;
         webrtcHost = new WebRtcStreamHost({
             getSignalingContext: () =>
                 getSignalingContextForChannel(localStatus?.channelId ?? currentVoiceChannelId),
             getIceServers: opts => nativeApi!.getIceServers(opts),
             submitWebRtcAnswer: opts => nativeApi!.submitWebRtcAnswer(opts),
-            acquireBridge: () => nativeApi!.acquireWebRtcFrameBridge(),
-            releaseBridge: () => nativeApi?.releaseWebRtcFrameBridge() ?? Promise.resolve(),
+            acquireBridge: async () => {
+                if (!nativeApi) throw new Error("Native P2P bridge unavailable.");
+                const acqGen = webrtcBridgeGen;
+                const endpoint = await nativeApi.acquireWebRtcFrameBridge();
+                if (acqGen !== webrtcBridgeGen || !nativeApi) {
+                    if (acqGen === webrtcBridgeGen) {
+                        void nativeApi?.releaseWebRtcFrameBridge().catch(() => {});
+                    }
+                    throw new Error("WebRTC broadcast bridge superseded before activation.");
+                }
+                hostAcquiredBridgeGen = acqGen;
+                return endpoint;
+            },
+            releaseBridge: () => {
+                const acqGen = hostAcquiredBridgeGen;
+                hostAcquiredBridgeGen = null;
+                if (acqGen === null || acqGen !== webrtcBridgeGen) {
+                    return Promise.resolve();
+                }
+                return nativeApi?.releaseWebRtcFrameBridge() ?? Promise.resolve();
+            },
             onRequestQualityStepDown: async () => {
                 if (!nativeApi) return { changed: false, fromQuality: null, toQuality: null };
                 const res = await nativeApi.stepDownQuality();
@@ -1357,7 +1378,9 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
         logger.error("watchStream failed:", msg, err);
         showToast({ text: msg, variant: "critical", position: "bottom", duration: 6000 });
     } finally {
-        joiningStreams.delete(target.streamId);
+        if ((watchGenerations.get(target.streamId) ?? 0) === gen) {
+            joiningStreams.delete(target.streamId);
+        }
         maybeFulfillPendingAutoWatch();
     }
 }
@@ -1401,6 +1424,7 @@ export function watchOrJoinRemoteStream(target: ActiveStreamInfo) {
 
 export async function stopWatchingRemoteStream(streamId: string) {
     bumpWatchGen(streamId);
+    joiningStreams.delete(streamId);
     clearWatchedTracking(streamId);
     const rtcEntry = webrtcViewers.get(streamId);
     const endedStreamerId =
@@ -1720,8 +1744,10 @@ function handleVoiceChannelChange() {
         pendingFallbacks.clear();
         recentFallbacks.clear();
         recentlyEndedStreamers.clear();
+        joiningStreams.clear();
         clearWatchedTracking();
         lastNotifiedHostCodec = "hevc";
+        webrtcBridgeGen++;
         teardownWebRtcHost();
         teardownAllWebRtcViewers();
         remoteStreams = [];
@@ -1941,7 +1967,6 @@ export function stopNativeBridge() {
         channelPresenceClient.close();
         channelPresenceClient = null;
     }
-    clearWatchedTracking();
     teardownGuildPresence(false);
     pendingAutoWatch = null;
     activeTeardownPromise = Promise.resolve();
@@ -1963,6 +1988,7 @@ export function stopNativeBridge() {
     joiningStreams.clear();
     clearWatchedTracking();
     lastNotifiedHostCodec = "hevc";
+    webrtcBridgeGen++;
     teardownWebRtcHost();
     teardownAllWebRtcViewers();
     void p2pTelemetry.flush().finally(() => {
@@ -2014,9 +2040,19 @@ async function startP2PBroadcast(params: {
         shareAudio,
     } = params;
     const currentUser = UserStore.getCurrentUser();
-    if (!nativeApi || broadcastBusy || currentVoiceChannelId !== targetChannelId || !currentUser) return;
+    if (!nativeApi || broadcastBusy || !currentUser) return;
+    if (currentVoiceChannelId !== targetChannelId) {
+        showToast({
+            text: "Voice channel changed before starting P2P stream.",
+            variant: "default",
+            position: "bottom",
+            duration: 3000,
+        });
+        return;
+    }
     const latestCfg = settingsGetter?.() ?? cfgFallback;
     broadcastBusy = true;
+    const actionGen = ++broadcastActionGen;
     logger.info("Starting P2P stream:", {
         channelId: targetChannelId,
         sourceKind: source.kind,
@@ -2042,8 +2078,8 @@ async function startP2PBroadcast(params: {
                 duration: 4000,
             });
         }
-        broadcastActionGen++;
         lastNotifiedHostCodec = "hevc";
+        webrtcBridgeGen++;
         if (localStatus?.streaming) {
             teardownWebRtcHost("source_switched");
         }
@@ -2087,8 +2123,10 @@ async function startP2PBroadcast(params: {
             ffmpegPath: latestCfg.ffmpegPath || undefined,
         });
 
-        if (currentVoiceChannelId !== targetChannelId || !nativeApi) {
-            void nativeApi?.stopStreaming().catch(() => {});
+        if (currentVoiceChannelId !== targetChannelId || !nativeApi || actionGen !== broadcastActionGen) {
+            if (actionGen === broadcastActionGen) {
+                void nativeApi?.stopStreaming().catch(() => {});
+            }
             return;
         }
 
@@ -2101,16 +2139,20 @@ async function startP2PBroadcast(params: {
             logger.warn("Auto-preview failed (stream still live):", prevErr);
         }
 
-        if (currentVoiceChannelId !== targetChannelId || !nativeApi) {
+        if (currentVoiceChannelId !== targetChannelId || !nativeApi || actionGen !== broadcastActionGen) {
             teardownWebRtcHost();
-            void nativeApi?.stopStreaming().catch(() => {});
+            if (actionGen === broadcastActionGen) {
+                void nativeApi?.stopStreaming().catch(() => {});
+            }
             return;
         }
 
         const postStartStatus = await nativeApi.getStatus();
-        if (currentVoiceChannelId !== targetChannelId || !nativeApi) {
+        if (currentVoiceChannelId !== targetChannelId || !nativeApi || actionGen !== broadcastActionGen) {
             teardownWebRtcHost();
-            void nativeApi?.stopStreaming().catch(() => {});
+            if (actionGen === broadcastActionGen) {
+                void nativeApi?.stopStreaming().catch(() => {});
+            }
             return;
         }
         localStatus = postStartStatus;
@@ -2185,17 +2227,23 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
             {...modalProps}
             isSwitching={isSwitching}
             loadSources={async () => {
+                if (!nativeApi) {
+                    throw new Error("P2P engine is not active.");
+                }
                 try {
-                    return await nativeApi!.getCaptureSources();
+                    return await nativeApi.getCaptureSources();
                 } catch (err) {
                     const msg = formatIpcError(err);
                     logger.error("Failed to enumerate capture sources:", msg, err);
                     throw new Error(msg);
                 }
             }}
-            loadCapabilities={async () =>
-                nativeApi!.getHardwareCapabilities(cfg.ffmpegPath || undefined)
-            }
+            loadCapabilities={async () => {
+                if (!nativeApi) {
+                    throw new Error("P2P engine is not active.");
+                }
+                return nativeApi.getHardwareCapabilities(cfg.ffmpegPath || undefined);
+            }}
             onCopyGroupKey={
                 hasCustomKey
                     ? () => {
@@ -2370,6 +2418,7 @@ export function onNativeStopStream(streamKey: string): boolean {
 
     if (isOwnStream && nativeApi) {
         broadcastActionGen++;
+        webrtcBridgeGen++;
         lastNotifiedHostCodec = "hevc";
         localSourceIcon = undefined;
         teardownWebRtcHost();

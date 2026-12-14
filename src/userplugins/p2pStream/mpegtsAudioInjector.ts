@@ -199,6 +199,13 @@ export class MpegTsAudioInjector {
             } else if (pid === this.videoPid) {
                 const pts = parseVideoPesPts(tsChunk.subarray(off, off + TS_PACKET_BYTES));
                 if (pts !== null) {
+                    if (this.latestVideoPts90k !== null) {
+                        const forwardDelta = (pts - this.latestVideoPts90k + PTS_MOD_90K) % PTS_MOD_90K;
+                        if (forwardDelta > PTS_MOD_90K / 2n && PTS_MOD_90K - forwardDelta > 450_000n) {
+                            // Capture restarted (video PTS jumped backwards >5s): re-lock audio immediately.
+                            this.audioPts90k = null;
+                        }
+                    }
                     this.latestVideoPts90k = pts;
                 }
             }

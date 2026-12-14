@@ -559,10 +559,10 @@ function StreamTile({
                 return true;
             }
             if (tile.webrtcViewer && !requestedH264) {
-                requestedH264 = true;
                 pacer.clear();
                 seenKeyframe = false;
                 if (tile.webrtcViewer.requestH264Fallback()) {
+                    requestedH264 = true;
                     if (!h264SwitchTimer) {
                         h264SwitchTimer = setTimeout(() => {
                             h264SwitchTimer = null;
@@ -694,9 +694,14 @@ function StreamTile({
 
         decoder = createDecoder();
         if (!decoder) {
-            if (!requestedH264) {
+            if (closed || !requestedH264) {
                 clearTimers();
                 pacer.clear();
+                abort.abort();
+                audioPlayer?.close();
+                audioPlayer = null;
+                thumbCanvas.width = 0;
+                thumbCanvas.height = 0;
                 return;
             }
         }
@@ -742,6 +747,8 @@ function StreamTile({
             if (closed) return;
             const now = performance.now();
             if (lastFrameAt > 0 && now - lastFrameAt > 2000) {
+                framesThisSec = 0;
+                lastFpsTick = 0;
                 lastFpsVal = 0;
                 setFps(0);
             }
@@ -1168,7 +1175,7 @@ function P2PStageGridInner({
 }: P2PStageGridProps) {
     const [snapshot, setSnapshot] = useState<P2PStageSnapshot>(() => getSnapshot(channelId));
     const [focusedId, setFocusedId] = useState<string | null>(null);
-    const [connectingId, setConnectingId] = useState<string | null>(null);
+    const [connectingIds, setConnectingIds] = useState<Set<string>>(() => new Set());
 
     useEffect(() => {
         const refresh = () => setSnapshot(getSnapshot(channelId));
@@ -1185,10 +1192,21 @@ function P2PStageGridInner({
     }, [focusedId, tiles]);
 
     useEffect(() => {
-        if (connectingId && !unwatchedRemotes.some(s => s.streamId === connectingId)) {
-            setConnectingId(null);
-        }
-    }, [connectingId, unwatchedRemotes]);
+        if (connectingIds.size === 0) return;
+        const activeRemoteIds = new Set(unwatchedRemotes.map(s => s.streamId));
+        setConnectingIds(prev => {
+            let changed = false;
+            const next = new Set<string>();
+            for (const id of prev) {
+                if (activeRemoteIds.has(id)) {
+                    next.add(id);
+                } else {
+                    changed = true;
+                }
+            }
+            return changed ? next : prev;
+        });
+    }, [connectingIds.size, unwatchedRemotes]);
 
     const effectiveFocusId =
         focusedId && tiles.length > 1 && tiles.some(t => t.id === focusedId) ? focusedId : null;
@@ -1230,7 +1248,7 @@ function P2PStageGridInner({
             {unwatchedRemotes.length > 0 && (
                 <div className="vc-p2p-stage-unwatched">
                     {unwatchedRemotes.map(stream => {
-                        const isConnecting = connectingId === stream.streamId;
+                        const isConnecting = connectingIds.has(stream.streamId);
                         return (
                             <button
                                 key={stream.streamId}
@@ -1239,9 +1257,19 @@ function P2PStageGridInner({
                                 className="vc-p2p-watch-chip"
                                 onClick={() => {
                                     const sid = stream.streamId;
-                                    setConnectingId(sid);
+                                    setConnectingIds(prev => {
+                                        if (prev.has(sid)) return prev;
+                                        const next = new Set(prev);
+                                        next.add(sid);
+                                        return next;
+                                    });
                                     void onWatchRemote(stream).finally(() => {
-                                        setConnectingId(cur => (cur === sid ? null : cur));
+                                        setConnectingIds(prev => {
+                                            if (!prev.has(sid)) return prev;
+                                            const next = new Set(prev);
+                                            next.delete(sid);
+                                            return next;
+                                        });
                                     });
                                 }}
                             >

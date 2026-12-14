@@ -106,7 +106,9 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
         ? Math.max(30, Math.min(480, Math.round(opts.monitorRefreshRate!)))
         : undefined;
     const dynamicCeilingFps = safeRefresh ? Math.max(60, Math.min(240, safeRefresh)) : 144;
-    const fixedRateFallbackFps = isDynamic ? Math.min(120, dynamicCeilingFps) : safeFixedFps;
+    // Add 25% Nyquist/DWM jitter headroom so dynamic WGC/DXGI captures never beat-drop at 1.0x display Hz.
+    const dynamicCaptureFps = Math.min(240, Math.round(dynamicCeilingFps * 1.25));
+    const fixedRateFallbackFps = isDynamic ? Math.min(60, dynamicCeilingFps) : safeFixedFps;
 
     const scaledTarget = computeScaledDimensions(sourceWidth, sourceHeight, resolution);
     const cpuScaleExpr = scaledTarget?.scaled
@@ -139,10 +141,10 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
           })();
 
     const gfxMaxFramerate = isDynamic
-        ? dynamicCeilingFps
+        ? dynamicCaptureFps
         : Math.min(240, Math.max(120, safeFixedFps * 3));
     const ddagrabPollFps = isDynamic
-        ? dynamicCeilingFps
+        ? dynamicCaptureFps
         : Math.min(240, Math.max(120, safeFixedFps * 2));
 
     let inputArgs: string[];
@@ -153,6 +155,10 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
 
     if (captureBackend === "override" && captureInputOverride) {
         inputArgs = captureInputOverride;
+        if (isDynamic) {
+            useVfrOutput = true;
+            vfrDeclaredFps = dynamicCeilingFps;
+        }
     } else if (captureBackend === "ddagrab") {
         const ddaBase = `ddagrab=output_idx=${monitorIdx}:framerate=${ddagrabPollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1`;
         const baseFilter = vfrSelectFilter ? `${ddaBase},${vfrSelectFilter}` : ddaBase;
@@ -208,10 +214,16 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
                 "-vf", `${cpuScaleExpr},format=yuv420p`,
             ];
         } else {
-            inputArgs = [
-                "-filter_complex",
-                `ddagrab=output_idx=${monitorIdx}:framerate=${fixedRateFallbackFps},hwdownload,format=bgra,${cpuScaleExpr},format=yuv420p`,
-            ];
+            const safeBounds = sanitizeCaptureBounds(monitorBounds);
+            inputArgs = ["-f", "gdigrab", "-framerate", String(fixedRateFallbackFps), "-draw_mouse", "1"];
+            if (safeBounds) {
+                inputArgs.push(
+                    "-offset_x", String(safeBounds.x),
+                    "-offset_y", String(safeBounds.y),
+                    "-video_size", `${safeBounds.width}x${safeBounds.height}`
+                );
+            }
+            inputArgs.push("-i", "desktop", "-vf", `${cpuScaleExpr},format=yuv420p`);
         }
     } else {
         const display = /^:[0-9]+(?:\.[0-9]+)?$/.test(process.env.DISPLAY ?? "") ? process.env.DISPLAY! : ":0.0";
@@ -250,6 +262,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
     if (useVfrOutput) {
         encoderArgs.push(
             "-fps_mode", "vfr",
+            "-enc_time_base", "1/1000",
             "-force_key_frames", `expr:isnan(prev_forced_t)+gte(t,prev_forced_t+${gopSec})`
         );
     }
@@ -265,12 +278,13 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
     );
 
     // Hardware BRCs budget bits/frame using `avctx->framerate` (`vfrDeclaredFps` under `-fps_mode vfr`).
-    // Fixed FPS scales `maxrate` by `vfrDeclaredFps / safeFixedFps`; Dynamic FPS bounds scaling to <=1.5x
-    // so 60 FPS isn't starved on 144-240 Hz displays while full-refresh high-FPS motion stays bounded.
+    // Fixed FPS scales `maxrate` by `vfrDeclaredFps / safeFixedFps`; Dynamic FPS references ~2/3 of display
+    // ceiling (clamped 60..120) so 60 FPS isn't starved on 144-240 Hz displays while full-refresh bursts stay bounded.
+    const dynamicRefFps = Math.max(60, Math.min(120, Math.round(dynamicCeilingFps * 0.67)));
     const hwVfrRateScale = !useVfrOutput
         ? 1
         : isDynamic
-          ? Math.min(1.5, vfrDeclaredFps / Math.min(vfrDeclaredFps, 60))
+          ? vfrDeclaredFps / dynamicRefFps
           : vfrDeclaredFps / safeFixedFps;
     const hwMaxrateKbps = Math.round(maxrateKbps * hwVfrRateScale);
 
@@ -378,6 +392,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
             "-preset", isFidelity ? "veryfast" : "ultrafast",
             "-tune", "zerolatency",
             "-crf", String(cq),
+            "-forced-idr", "1",
             "-x265-params",
             `aq-mode=2:aq-strength=1.0:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
         );

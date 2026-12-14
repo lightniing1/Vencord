@@ -520,7 +520,7 @@ export class P2PStreamEngine {
             const streamId = randomToken(16);
             const streamerSecret = randomToken(32);
 
-            const streamStartNs = process.hrtime.bigint();
+            let captureTimelineStartNs: bigint | null = null;
             const injector = audioEnabled ? new MpegTsAudioInjector() : null;
             this.mpegtsAudioInjector = injector;
 
@@ -561,6 +561,9 @@ export class P2PStreamEngine {
                     this.captureProc = null;
                     void killProcessTree(prevProc, false);
                 }
+                injector?.reset();
+                captureTimelineStartNs = null;
+                this.previewBridge?.clearStaticKeyframe();
 
                 const effectiveCodec = codecOverride ?? currentVideoCodec;
                 const { args: captureArgs, zeroCopy } = buildCaptureArgsFromOpts({
@@ -619,6 +622,7 @@ export class P2PStreamEngine {
                 let tsResidual: Buffer = Buffer.alloc(0);
                 let gotVideoData = false;
                 proc.stdout!.on("data", (chunk: Buffer) => {
+                    if (this.captureProc !== proc || gen !== this.broadcastGen) return;
                     let buf: Buffer = tsResidual.length > 0 ? Buffer.concat([tsResidual, chunk]) : chunk;
 
                     // Ensure alignment to 188-byte MPEG-TS packet sync boundary (`0x47` verified across 2 packets when available)
@@ -646,6 +650,9 @@ export class P2PStreamEngine {
                     const toSend = buf.subarray(0, alignedLen);
                     tsResidual = alignedLen < buf.length ? Buffer.from(buf.subarray(alignedLen)) : Buffer.alloc(0);
                     gotVideoData = true;
+                    if (captureTimelineStartNs === null) {
+                        captureTimelineStartNs = process.hrtime.bigint();
+                    }
 
                     if (this.viewerRelays.size > 0) {
                         const relayChunk = injector ? injector.processVideoTsChunk(toSend) : toSend;
@@ -772,8 +779,8 @@ export class P2PStreamEngine {
                     audioEncProc.stdout!.pipe(opusExtractor);
 
                     opusExtractor.on("data", (opusPayload: Buffer) => {
-                        if (gen !== this.broadcastGen) return;
-                        const timestampUs = (process.hrtime.bigint() - streamStartNs) / 1000n;
+                        if (gen !== this.broadcastGen || captureTimelineStartNs === null) return;
+                        const timestampUs = (process.hrtime.bigint() - captureTimelineStartNs) / 1000n;
                         this.previewBridge?.writeAudioFrame(opusPayload, timestampUs);
                         if (this.viewerRelays.size > 0) {
                             const tsAudio = injector.packetizeOpusPacket(opusPayload, (timestampUs * 90n) / 1000n);
@@ -1629,7 +1636,7 @@ export class P2PStreamEngine {
                     watchClosed = true;
                 },
             });
-            if (abort.signal.aborted || (bridge.proc && bridge.proc.exitCode !== null) || this.watchedStreams.size >= MAX_WATCHED_STREAMS) {
+            if (watchClosed || abort.signal.aborted || (bridge.proc && bridge.proc.exitCode !== null) || this.watchedStreams.size >= MAX_WATCHED_STREAMS) {
                 await bridge.close();
                 throw new Error("Watch request cancelled.");
             }

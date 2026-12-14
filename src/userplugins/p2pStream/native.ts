@@ -155,18 +155,27 @@ async function enumerateSources(
             fetchWindowIcons,
         });
     } catch {
-        return displays.map((d, index) => ({
-            id: `screen:${index}:0`,
-            kind: "screen",
-            name: `Screen ${index + 1} (${d.size.width}x${d.size.height})${d.id === primaryDisplay.id ? " (Primary)" : ""}`,
-            displayIndex: index,
-            width: d.size.width,
-            height: d.size.height,
-            refreshRate: clampRefreshRate(d.displayFrequency),
-            primary: d.id === primaryDisplay.id,
-            thumbnailDataUrl: null,
-            appIconDataUrl: null,
-        }));
+        return displays.map((d, index) => {
+            const scale = d.scaleFactor > 0 ? d.scaleFactor : 1;
+            return {
+                id: `screen:${index}:0`,
+                kind: "screen",
+                name: `Screen ${index + 1} (${d.size.width}x${d.size.height})${d.id === primaryDisplay.id ? " (Primary)" : ""}`,
+                displayIndex: index,
+                width: d.size.width,
+                height: d.size.height,
+                bounds: {
+                    x: Math.round(d.bounds.x * scale),
+                    y: Math.round(d.bounds.y * scale),
+                    width: Math.round(d.size.width * scale),
+                    height: Math.round(d.size.height * scale),
+                },
+                refreshRate: clampRefreshRate(d.displayFrequency),
+                primary: d.id === primaryDisplay.id,
+                thumbnailDataUrl: null,
+                appIconDataUrl: null,
+            };
+        });
     }
 
     const IGNORED_EMPTY_WINDOWS = new Set([
@@ -350,8 +359,9 @@ export async function startStreaming(
         const displays = screen.getAllDisplays();
         if (resolved.sourceKind === "screen" && typeof resolved.monitorIndex === "number") {
             resolved.monitorRefreshRate = clampRefreshRate(displays[resolved.monitorIndex]?.displayFrequency);
+        } else if (resolved.sourceKind === "window") {
+            resolved.monitorRefreshRate = getMaxDisplayRefreshRate(displays);
         }
-        resolved.monitorRefreshRate ??= getMaxDisplayRefreshRate(displays);
     }
 
     if (

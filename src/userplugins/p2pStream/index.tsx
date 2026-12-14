@@ -203,9 +203,19 @@ const getPluginSettings = () => {
     const rawBitrate = Number(settings.store.audioBitrateKbps);
     const audioBitrateKbps: AudioBitrateKbps =
         rawBitrate === 128 || rawBitrate === 192 || rawBitrate === 256 || rawBitrate === 320 ? rawBitrate : 192;
-    const rawFps = Number(settings.store.defaultFps);
+    const storedFps: unknown = settings.store.defaultFps;
+    const rawFps =
+        typeof storedFps === "number"
+            ? storedFps
+            : typeof storedFps === "string" && storedFps.trim() !== ""
+              ? Number(storedFps)
+              : NaN;
     const defaultFps =
-        rawFps === DYNAMIC_FPS ? DYNAMIC_FPS : Number.isFinite(rawFps) && rawFps > 0 ? rawFps : 60;
+        rawFps === DYNAMIC_FPS
+            ? DYNAMIC_FPS
+            : Number.isFinite(rawFps) && rawFps > 0 && rawFps <= 240
+              ? rawFps
+              : 60;
     return {
         shareMode: (settings.store.shareMode || "ask") as ShareMode,
         signalingUrl: settings.store.signalingUrl,
