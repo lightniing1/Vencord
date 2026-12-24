@@ -569,6 +569,10 @@ export class P2PStreamEngine {
 
             let captureOriginPts90k: bigint | null = null;
             let captureOriginHrtimeNs: bigint | null = null;
+            let lastObservedVideoPts90k: bigint | null = null;
+            let lastObservedVideoWallNs: bigint | null = null;
+            let sustainedDriftStartNs: bigint | null = null;
+            let sustainedDriftCount = 0;
             let currentAudioLeadOffsetMs = 25;
             const injector = audioEnabled ? new MpegTsAudioInjector() : null;
             this.mpegtsAudioInjector = injector;
@@ -623,6 +627,10 @@ export class P2PStreamEngine {
                 injector?.reset();
                 captureOriginPts90k = null;
                 captureOriginHrtimeNs = null;
+                lastObservedVideoPts90k = null;
+                lastObservedVideoWallNs = null;
+                sustainedDriftStartNs = null;
+                sustainedDriftCount = 0;
                 this.previewBridge?.resetTimeline();
 
                 const effectiveCodec = codecOverride ?? currentVideoCodec;
@@ -662,6 +670,7 @@ export class P2PStreamEngine {
                 this.broadcastCaptureBackend = backend;
                 this.broadcastZeroCopy = zeroCopy;
                 this.broadcastHasBFrames = hasBFrames;
+                this.previewBridge?.setHasBFrames(hasBFrames);
                 if (this.broadcastMeta) {
                     this.broadcastMeta = {
                         ...this.broadcastMeta,
@@ -740,16 +749,47 @@ export class P2PStreamEngine {
                             // Anchor the unified 90 kHz A/V clock to the first observed video PES PTS + encoder lead offset.
                             captureOriginPts90k = expectedFromVideo90k;
                             captureOriginHrtimeNs = nowNs;
+                            lastObservedVideoPts90k = injector.latestVideoPts;
+                            lastObservedVideoWallNs = nowNs;
                         } else if (injector.latestVideoPts !== prevVideoPts) {
-                            // Re-anchor on encoder stalls / non-realtime jumps only when video is actively advancing.
+                            // Require sustained real-time video advance before re-anchoring so stale frames
+                            // flushed after a static VFR pause never yank live audio backward.
+                            const wallDeltaNs = lastObservedVideoWallNs !== null ? nowNs - lastObservedVideoWallNs : 0n;
+                            const ptsDeltaTicks =
+                                lastObservedVideoPts90k !== null
+                                    ? (injector.latestVideoPts - lastObservedVideoPts90k + PTS_MOD_90K) % PTS_MOD_90K
+                                    : 0n;
+                            const expectedTicks = (wallDeltaNs * 90n) / 1_000_000n;
+                            const isRealtimeStep =
+                                wallDeltaNs > 0n &&
+                                wallDeltaNs <= 250_000_000n &&
+                                ptsDeltaTicks < PTS_MOD_90K / 2n &&
+                                expectedTicks > 0n &&
+                                ptsDeltaTicks * 10n >= expectedTicks * 7n &&
+                                ptsDeltaTicks * 10n <= expectedTicks * 13n;
                             const elapsedTicks90k = ((nowNs - captureOriginHrtimeNs) * 90n) / 1_000_000n;
                             const predictedAudioPts90k = (captureOriginPts90k + elapsedTicks90k) % PTS_MOD_90K;
                             const diffMod = (predictedAudioPts90k - expectedFromVideo90k + PTS_MOD_90K) % PTS_MOD_90K;
                             const absDiff = diffMod < PTS_MOD_90K / 2n ? diffMod : PTS_MOD_90K - diffMod;
-                            if (absDiff > 31_500n) {
-                                captureOriginPts90k = expectedFromVideo90k;
-                                captureOriginHrtimeNs = nowNs;
+                            if (absDiff > 31_500n && isRealtimeStep) {
+                                if (sustainedDriftStartNs === null) {
+                                    sustainedDriftStartNs = nowNs;
+                                    sustainedDriftCount = 1;
+                                } else {
+                                    sustainedDriftCount++;
+                                }
+                                if (sustainedDriftCount >= 4 && nowNs - sustainedDriftStartNs >= 500_000_000n) {
+                                    captureOriginPts90k = expectedFromVideo90k;
+                                    captureOriginHrtimeNs = nowNs;
+                                    sustainedDriftStartNs = null;
+                                    sustainedDriftCount = 0;
+                                }
+                            } else {
+                                sustainedDriftStartNs = null;
+                                sustainedDriftCount = 0;
                             }
+                            lastObservedVideoPts90k = injector.latestVideoPts;
+                            lastObservedVideoWallNs = nowNs;
                         }
                     }
                     this.previewBridge?.writeMpegTs(toSend);
@@ -886,7 +926,8 @@ export class P2PStreamEngine {
                     opusExtractor.on("data", (opusPayload: Buffer) => {
                         if (gen !== this.broadcastGen || captureOriginPts90k === null || captureOriginHrtimeNs === null) return;
                         const elapsedTicks90k = ((process.hrtime.bigint() - captureOriginHrtimeNs) * 90n) / 1_000_000n;
-                        const liveAudioPts90k = (captureOriginPts90k + elapsedTicks90k) % PTS_MOD_90K;
+                        const wallAudioPts90k = (captureOriginPts90k + elapsedTicks90k) % PTS_MOD_90K;
+                        const liveAudioPts90k = injector.paceExternalAudioPts90k(wallAudioPts90k);
                         this.previewBridge?.writeAudioFramePts90k(opusPayload, liveAudioPts90k);
                         if (this.viewerRelays.size > 0) {
                             const tsAudio = injector.packetizeOpusPacket(opusPayload, liveAudioPts90k, liveAudioPts90k);
@@ -1250,6 +1291,7 @@ export class P2PStreamEngine {
             }
 
             this.previewBridge = bridge;
+            bridge.setHasBFrames(this.broadcastHasBFrames);
             return {
                 playerUrl: bridge.playerUrl,
                 playerToken: bridge.playerToken,

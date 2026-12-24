@@ -67,6 +67,7 @@ export class MpegTsAudioInjector {
     private videoAdvancedCount = 0;
     private lastVideoAdvanceOnAudio = 0;
     private audioPts90k: bigint | null = null;
+    private pacedAudioPts90k: bigint | null = null;
     private audioLeadOffset90k = 0n;
 
     get latestVideoPts(): bigint | null {
@@ -277,7 +278,39 @@ export class MpegTsAudioInjector {
         this.videoAdvancedCount = 0;
         this.lastVideoAdvanceOnAudio = 0;
         this.audioPts90k = null;
+        this.pacedAudioPts90k = null;
         this.audioCc = 0;
+    }
+
+    /**
+     * Advances a monotonic 90 kHz audio PTS clock by 20 ms (`1800` ticks) per Opus frame so
+     * burst-delivered packets never share identical wall-clock timestamps, while slewing gently
+     * (±1 ms per packet) outside the ±40 ms ITU-R BT.1359 deadband.
+     */
+    paceExternalAudioPts90k(targetPts90k: bigint): bigint {
+        const wrappedTarget = targetPts90k % PTS_MOD_90K;
+        if (this.pacedAudioPts90k === null) {
+            this.pacedAudioPts90k = wrappedTarget;
+            return wrappedTarget;
+        }
+        const candidate = (this.pacedAudioPts90k + 1800n) % PTS_MOD_90K;
+        const signedDelta = (wrappedTarget - candidate + PTS_MOD_90K) % PTS_MOD_90K;
+        const lag = signedDelta < PTS_MOD_90K / 2n ? signedDelta : 0n;
+        const lead = signedDelta >= PTS_MOD_90K / 2n ? PTS_MOD_90K - signedDelta : 0n;
+        let pts: bigint;
+        if (lag > 22_500n) {
+            pts = wrappedTarget;
+        } else if (lag > 3_600n) {
+            pts = (candidate + 90n) % PTS_MOD_90K;
+        } else if (lead > 22_500n) {
+            pts = (this.pacedAudioPts90k + 900n) % PTS_MOD_90K;
+        } else if (lead > 3_600n) {
+            pts = (candidate - 90n + PTS_MOD_90K) % PTS_MOD_90K;
+        } else {
+            pts = candidate;
+        }
+        this.pacedAudioPts90k = pts;
+        return pts;
     }
 
     /** Wraps one raw Opus frame into DVB-Opus PES + 188-byte MPEG-TS packets on `audioPid`. */
@@ -298,15 +331,20 @@ export class MpegTsAudioInjector {
             const signedDelta = (targetPts90k - candidate + PTS_MOD_90K) % PTS_MOD_90K;
             const lag = signedDelta < PTS_MOD_90K / 2n ? signedDelta : 0n;
             const lead = signedDelta >= PTS_MOD_90K / 2n ? PTS_MOD_90K - signedDelta : 0n;
+            const canAdjustActive =
+                externalAudioPts90k !== undefined || this.videoAdvancedCount > this.lastVideoAdvanceOnAudio;
             if (lag > 22_500n) {
                 // Audio lagged >250 ms behind target clock: jump forward monotonically.
                 pts = targetPts90k;
-            } else if (
-                lead > 22_500n &&
-                (externalAudioPts90k !== undefined || this.videoAdvancedCount > this.lastVideoAdvanceOnAudio)
-            ) {
+            } else if (externalAudioPts90k !== undefined && lag > 3_600n) {
+                // Gentle +1 ms catch-up outside ±40 ms deadband when locked to unified external clock.
+                pts = (candidate + 90n) % PTS_MOD_90K;
+            } else if (lead > 22_500n && canAdjustActive) {
                 // Pull back gently (0.5x) on WASAPI burst / active-video drift, never during static VFR pauses.
                 pts = (this.audioPts90k + 900n) % PTS_MOD_90K;
+            } else if (externalAudioPts90k !== undefined && lead > 3_600n) {
+                // Gentle -1 ms pull-back outside ±40 ms deadband when locked to unified external clock.
+                pts = (candidate - 90n + PTS_MOD_90K) % PTS_MOD_90K;
             } else {
                 // Keep 1.0x real-time monotonic audio PTS during normal playout and static VFR pauses.
                 pts = candidate;

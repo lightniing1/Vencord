@@ -59,14 +59,20 @@ export function resolveActiveEncoderName(
         : "libx264";
 }
 
-/** Returns true when `max_fidelity` is active and the resolved encoder supports real B-frame emission. */
+/** Returns true when `max_fidelity` is active, capture emits steady frames on static scenes, and encoder supports B-frames. */
 export function canUseBFrames(
     encoder: ConcreteEncoderKind,
     videoCodec: VideoCodecKind,
     latencyMode: StreamLatencyMode,
-    caps: Pick<FfmpegCapabilities, "availableH264Encoders" | "bframeEncoders">
+    caps: Pick<FfmpegCapabilities, "availableH264Encoders" | "bframeEncoders">,
+    captureBackend?: CaptureBackendKind,
+    fps?: number
 ): boolean {
     if (latencyMode !== "max_fidelity") return false;
+    // Event-driven WGC (`gfxcapture`) and Dynamic-FPS `ddagrab` (`dup_frames=0`) stop emitting
+    // frames on static scenes, which permanently starves B-frame reorder/lookahead buffers.
+    if (captureBackend === "gfxcapture") return false;
+    if (captureBackend === "ddagrab" && fps === DYNAMIC_FPS) return false;
     const actualEncoder = resolveActiveEncoderName(encoder, videoCodec, caps);
     if (actualEncoder === "libx265" || actualEncoder === "libx264") return true;
     return Boolean(caps.bframeEncoders?.includes(actualEncoder));
@@ -158,7 +164,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
     const isFidelity = latencyMode === "max_fidelity";
     const isH264 = videoCodec === "h264";
     const actualEncoder = resolveActiveEncoderName(encoder, videoCodec, caps);
-    const hasBFrames = canUseBFrames(encoder, videoCodec, latencyMode, caps);
+    const hasBFrames = canUseBFrames(encoder, videoCodec, latencyMode, caps, captureBackend, opts.fps);
     const cq = QUALITY_CQ[quality] ?? QUALITY_CQ.high;
     const maxrateKbps = QUALITY_MAXRATE_KBPS[quality] ?? QUALITY_MAXRATE_KBPS.high;
     const bufsizeKbps = Math.max(2000, Math.round(maxrateKbps / (isFidelity ? 1 : 2)));

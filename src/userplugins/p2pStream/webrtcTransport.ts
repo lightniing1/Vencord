@@ -13,6 +13,7 @@ import {
     DEFAULT_H264_CODEC,
     encodeQualityCode,
     FRAME_FLAG_AUDIO,
+    FRAME_FLAG_BFRAMES,
     FRAME_FLAG_H264,
     FRAME_FLAG_KEYFRAME,
     type IceServersResponse,
@@ -268,7 +269,8 @@ export class WebRtcStreamHost {
     private retryTimer: ReturnType<typeof setTimeout> | null = null;
     private retryAttempts = 0;
     private bridgeOp: Promise<void> = Promise.resolve();
-    private latestStaticKeyframe: { payload: Uint8Array; timestampUs: number } | null = null;
+    private latestStaticKeyframe: { payload: Uint8Array; timestampUs: number; cachedAtPerfMs: number } | null = null;
+    private latestAudioTimestampUs = 0;
     private hostFramesInWindow = 0;
     private hostDropsInWindow = 0;
     private hostWindowStartMs = 0;
@@ -523,10 +525,18 @@ export class WebRtcStreamHost {
                     }
                 }
                 if (this.latestStaticKeyframe && entry.needsKeyframe) {
+                    const elapsedUs = Math.max(
+                        0,
+                        Math.round((performance.now() - this.latestStaticKeyframe.cachedAtPerfMs) * 1000)
+                    );
+                    const replayTsUs = Math.max(
+                        this.latestStaticKeyframe.timestampUs + elapsedUs,
+                        this.latestAudioTimestampUs
+                    );
                     const frags = this.buildFrameFragments(
                         this.latestStaticKeyframe.payload,
                         true,
-                        this.latestStaticKeyframe.timestampUs
+                        replayTsUs
                     );
                     if (frags && this.sendFragmentsToPeer(entry, frags)) {
                         entry.needsKeyframe = false;
@@ -1014,7 +1024,8 @@ export class WebRtcStreamHost {
                     const isKey = (flags & FRAME_FLAG_KEYFRAME) !== 0;
                     const pktCodec: VideoCodecKind = (flags & FRAME_FLAG_H264) !== 0 ? "h264" : "hevc";
                     if (pktCodec === "h264" && this.activeCodec !== "h264") {
-                        this.broadcastCodecH264();
+                        const pktHasBFrames = (flags & FRAME_FLAG_BFRAMES) !== 0;
+                        this.broadcastCodecH264(pktHasBFrames);
                     }
                     if (this.activeCodec === "h264" && pktCodec !== "h264") {
                         return;
@@ -1191,7 +1202,9 @@ export class WebRtcStreamHost {
 
     private broadcastFrame(payload: Uint8Array, isKey: boolean, timestampUs: number): void {
         this.hostFramesInWindow++;
-        this.latestStaticKeyframe = isKey ? { payload: payload.slice(), timestampUs } : null;
+        this.latestStaticKeyframe = isKey
+            ? { payload: payload.slice(), timestampUs, cachedAtPerfMs: performance.now() }
+            : null;
 
         const fragCount = Math.ceil(payload.byteLength / DC_MAX_PAYLOAD_BYTES);
         if (fragCount <= 0 || fragCount > DC_MAX_FRAGS_PER_FRAME) return;
@@ -1266,6 +1279,9 @@ export class WebRtcStreamHost {
 
     private broadcastAudio(payload: Uint8Array, timestampUs: number): void {
         if (payload.byteLength === 0 || payload.byteLength > MAX_AUDIO_PACKET_BYTES) return;
+        if (timestampUs > this.latestAudioTimestampUs) {
+            this.latestAudioTimestampUs = timestampUs;
+        }
         let hasOpenAudio = false;
         for (const entry of this.peers.values()) {
             const adc = entry.audioDc;

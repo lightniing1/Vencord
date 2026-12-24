@@ -219,6 +219,7 @@ function StreamTile({
     onThumbRef.current = onThumbnail;
     const onTimeoutRef = useRef(tile.onFirstFrameTimeout);
     onTimeoutRef.current = tile.onFirstFrameTimeout;
+    const renderedBridgeKeyRef = useRef<string | null>(null);
 
     const [heightP, setHeightP] = useState<number>(0);
     const [fps, setFps] = useState<number>(0);
@@ -319,6 +320,8 @@ function StreamTile({
 
         let activeDecoderCodec = effectiveCodec;
         const hasBFrames = Boolean(tile.meta.hasBFrames);
+        const bridgeKey = tile.playerUrl && tile.playerToken ? `${tile.playerUrl}|${tile.playerToken}` : null;
+        const alreadyRenderedThisBridge = Boolean(bridgeKey && renderedBridgeKeyRef.current === bridgeKey);
         const abort = new AbortController();
         let closed = false;
         let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -474,6 +477,7 @@ function StreamTile({
                 triggeredFallback ||
                 closed ||
                 loggedFirstFrame ||
+                alreadyRenderedThisBridge ||
                 tile.isPreview ||
                 tile.tier !== "tier1_ipv6_srt" ||
                 !onTimeoutRef.current
@@ -489,7 +493,8 @@ function StreamTile({
         };
 
         // For Tier 1 SRT, automatically trigger silent fallback to WebRTC DC if no frame arrives in 3s
-        if (!tile.isPreview && tile.tier === "tier1_ipv6_srt" && onTimeoutRef.current) {
+        // (never re-arm on a mid-stream decoder reconfiguration over an already-working HTTP bridge).
+        if (!tile.isPreview && tile.tier === "tier1_ipv6_srt" && !alreadyRenderedThisBridge && onTimeoutRef.current) {
             firstFrameTimeoutTimer = setTimeout(() => {
                 if (!closed && !loggedFirstFrame && !triggeredFallback) {
                     triggeredFallback = true;
@@ -547,6 +552,9 @@ function StreamTile({
                     }
                     if (!loggedFirstFrame) {
                         loggedFirstFrame = true;
+                        if (bridgeKey) {
+                            renderedBridgeKeyRef.current = bridgeKey;
+                        }
                         if (firstFrameTimeoutTimer) {
                             clearTimeout(firstFrameTimeoutTimer);
                             firstFrameTimeoutTimer = null;

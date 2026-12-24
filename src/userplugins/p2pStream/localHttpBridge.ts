@@ -10,7 +10,7 @@ import http from "node:http";
 import { randomToken, timingSafeEqualStr } from "./crypto";
 import { type FramedMediaPacket, MpegTsMediaDemuxer } from "./mpegtsDemuxer";
 import { killProcessTree, spawnFfmpeg } from "./processUtils";
-import { FRAME_FLAG_AUDIO, FRAME_HEADER_BYTES, MAX_AUDIO_PACKET_BYTES } from "./protocol";
+import { FRAME_FLAG_AUDIO, FRAME_FLAG_BFRAMES, FRAME_HEADER_BYTES, MAX_AUDIO_PACKET_BYTES } from "./protocol";
 
 const MAX_LOCAL_HTTP_CLIENTS = 4;
 
@@ -34,6 +34,7 @@ export interface LocalHttpBridge {
     writeMpegTs(chunk: Buffer): void;
     writeAudioFrame(opusPayload: Buffer, timestampUs: bigint): void;
     writeAudioFramePts90k(opusPayload: Buffer, rawPts90k: bigint): void;
+    setHasBFrames(hasBFrames: boolean): void;
     clearStaticKeyframe(): void;
     resetTimeline(): void;
     close(sync?: boolean): Promise<void>;
@@ -58,7 +59,9 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
     const { ffmpegPath, mpegtsInputUrl, isAlive, onUnexpectedExit, onDemuxerError, onClose, pipeStdin = false } = opts;
     const token = randomToken(32);
     const clients = new Set<HttpClientState>();
-    let latestStaticKeyframe: Buffer | null = null;
+    let latestStaticKeyframe: { data: Buffer; origTsUs: bigint; cachedAtNs: bigint } | null = null;
+    let latestAudioTsUs: bigint | null = null;
+    let bridgeHasBFrames = false;
 
     let listenPort = 0;
     const server = http.createServer((req, res) => {
@@ -123,7 +126,14 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
         const state: HttpClientState = { res, needsKeyframe: true };
         if (latestStaticKeyframe !== null) {
             state.needsKeyframe = false;
-            res.write(latestStaticKeyframe);
+            const elapsedUs = (process.hrtime.bigint() - latestStaticKeyframe.cachedAtNs) / 1000n;
+            let replayTsUs = latestStaticKeyframe.origTsUs + (elapsedUs > 0n ? elapsedUs : 0n);
+            if (latestAudioTsUs !== null && latestAudioTsUs > replayTsUs) {
+                replayTsUs = latestAudioTsUs;
+            }
+            const replayBuf = Buffer.from(latestStaticKeyframe.data);
+            replayBuf.writeBigUInt64LE(replayTsUs, 1);
+            res.write(replayBuf);
         }
         clients.add(state);
         const evict = () => {
@@ -213,10 +223,17 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
     let sentAnyFrame = false;
     demuxer.on("data", (frame: FramedMediaPacket) => {
         sentAnyFrame = true;
-        if (!frame.isAudio) {
+        if (frame.isAudio) {
+            latestAudioTsUs = frame.data.readBigUInt64LE(1);
+        } else {
+            if (bridgeHasBFrames) {
+                frame.data[0] |= FRAME_FLAG_BFRAMES;
+            }
             // Only cache when the most recent video packet itself is a keyframe; clear on any delta
             // so a late-joining client never receives a stale IDR followed by mid-GOP P-frames.
-            latestStaticKeyframe = frame.isKeyframe ? frame.data : null;
+            latestStaticKeyframe = frame.isKeyframe
+                ? { data: frame.data, origTsUs: frame.data.readBigUInt64LE(1), cachedAtNs: process.hrtime.bigint() }
+                : null;
         }
         for (const client of clients) {
             const { res } = client;
@@ -269,6 +286,7 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
 
     const emitAudioFrame = (opusPayload: Buffer, timestampUs: bigint) => {
         if (opusPayload.length === 0 || opusPayload.length > MAX_AUDIO_PACKET_BYTES) return;
+        latestAudioTsUs = timestampUs;
         let hasReady = false;
         for (const client of clients) {
             if (!client.res.writableEnded && !client.res.destroyed && !client.needsKeyframe) {
@@ -312,12 +330,16 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
             if (tsUs === null) return;
             emitAudioFrame(opusPayload, tsUs);
         },
+        setHasBFrames(hasBFrames: boolean) {
+            bridgeHasBFrames = hasBFrames;
+        },
         clearStaticKeyframe() {
             latestStaticKeyframe = null;
             demuxer.clearPendingVideo();
         },
         resetTimeline() {
             latestStaticKeyframe = null;
+            latestAudioTsUs = null;
             demuxer.resetTimeline();
         },
         close,

@@ -241,6 +241,7 @@ const watchGenerations = new Map<string, number>();
 const missingStreamTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const lastKnownWatchedQuality = new Map<string, StreamQualityPreset>();
 const lastDcQualityNoticeAt = new Map<string, number>();
+const lastDcCodecNoticeAt = new Map<string, number>();
 const lastKnownWatchedEncoder = new Map<string, string>();
 const lastKnownWatchedCodec = new Map<string, string>();
 const lastKnownWatchedViewerIds = new Map<string, string[]>();
@@ -335,6 +336,7 @@ function clearWatchedTracking(streamId?: string): void {
         }
         lastKnownWatchedQuality.delete(streamId);
         lastDcQualityNoticeAt.delete(streamId);
+        lastDcCodecNoticeAt.delete(streamId);
         lastKnownWatchedEncoder.delete(streamId);
         lastKnownWatchedCodec.delete(streamId);
         lastKnownWatchedViewerIds.delete(streamId);
@@ -348,6 +350,7 @@ function clearWatchedTracking(streamId?: string): void {
     missingStreamTimers.clear();
     lastKnownWatchedQuality.clear();
     lastDcQualityNoticeAt.clear();
+    lastDcCodecNoticeAt.clear();
     lastKnownWatchedEncoder.clear();
     lastKnownWatchedCodec.clear();
     lastKnownWatchedViewerIds.clear();
@@ -1229,6 +1232,7 @@ function startWebRtcViewerTile(
             notifyViewerQualityUpgraded(target.streamId, target.meta.streamerName, toQuality);
         },
         onCodecSwitched: (codecString, hasBFrames) => {
+            lastDcCodecNoticeAt.set(target.streamId, Date.now());
             lastKnownWatchedCodec.set(target.streamId, codecString);
             if (hasBFrames !== undefined) {
                 lastKnownWatchedHasBFrames.set(target.streamId, hasBFrames);
@@ -1729,8 +1733,13 @@ function handleChannelRemoteStreams(found: ActiveStreamInfo[], channelId: string
             }
         }
         if (typeof remote.meta.hasBFrames === "boolean") {
+            const knownCodec = lastKnownWatchedCodec.get(remote.streamId);
+            const isStalePreSwitchHevc = Boolean(knownCodec?.startsWith("avc1.") && remote.meta.codec?.startsWith("hev1."));
+            const recentDcCodecNotice =
+                lastKnownWatchedHasBFrames.has(remote.streamId) &&
+                Date.now() - (lastDcCodecNoticeAt.get(remote.streamId) ?? 0) < 10_000;
             const prevB = lastKnownWatchedHasBFrames.get(remote.streamId);
-            if (prevB !== remote.meta.hasBFrames) {
+            if (!isStalePreSwitchHevc && !recentDcCodecNotice && prevB !== remote.meta.hasBFrames) {
                 lastKnownWatchedHasBFrames.set(remote.streamId, remote.meta.hasBFrames);
                 const rtcWatched = webrtcViewers.get(remote.streamId);
                 if (rtcWatched && rtcWatched.streamMeta.hasBFrames !== remote.meta.hasBFrames) {
