@@ -65,6 +65,7 @@ export interface P2PStageSnapshot {
     unwatchedRemotes: ActiveStreamInfo[];
     guildId?: string | null;
     videoScalerMode?: VideoScalerMode;
+    pausePreviewWhenUnfocused?: boolean;
 }
 
 export interface P2PStageGridProps {
@@ -86,6 +87,7 @@ const HEALTH_TELEMETRY_INTERVAL_MS = 60_000;
 const THUMB_INTERVAL_MS = 8_000;
 const THUMB_W = 240;
 const THUMB_H = 135;
+const PREVIEW_UNFOCUSED_PAUSE_DELAY_MS = 400;
 
 /** Process-local memory so H.264 HW->SW fallback isn't retried needlessly on subsequent tiles. */
 let cachedH264HwFailed = false;
@@ -207,6 +209,27 @@ function MinimizedWindowIcon() {
     );
 }
 
+function PausePreviewIcon() {
+    return (
+        <svg
+            width={36}
+            height={36}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={1.75}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="vc-p2p-minimized-icon"
+            aria-hidden="true"
+        >
+            <circle cx="12" cy="12" r="9" />
+            <line x1="10" y1="9" x2="10" y2="15" />
+            <line x1="14" y1="9" x2="14" y2="15" />
+        </svg>
+    );
+}
+
 function SpeakerIcon({ muted }: { muted: boolean }) {
     return (
         <svg width={16} height={16} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -224,6 +247,7 @@ interface StreamTileProps {
     focused: boolean;
     canToggleFocus: boolean;
     videoScalerMode: VideoScalerMode;
+    pausePreviewWhenUnfocused: boolean;
     onToggleFocus: () => void;
     onChangeSource?: () => void;
     onClose: () => void;
@@ -235,6 +259,7 @@ function StreamTile({
     focused,
     canToggleFocus,
     videoScalerMode,
+    pausePreviewWhenUnfocused,
     onToggleFocus,
     onChangeSource,
     onClose,
@@ -251,6 +276,8 @@ function StreamTile({
     const scalerModeRef = useRef<VideoScalerMode>(videoScalerMode);
     scalerModeRef.current = videoScalerMode;
     const renderedBridgeKeyRef = useRef<string | null>(null);
+    const emittedEarlyHealthBridgeRef = useRef<string | null>(null);
+    const fatalErrorRef = useRef<{ key: string; message: string } | null>(null);
 
     const [heightP, setHeightP] = useState<number>(0);
     const [fps, setFps] = useState<number>(0);
@@ -267,6 +294,9 @@ function StreamTile({
     showInfoRef.current = showInfo;
     const [streamStats, setStreamStats] = useState<LiveStreamStats | null>(null);
     const latestStatsRef = useRef<LiveStreamStats | null>(null);
+    const [previewPaused, setPreviewPaused] = useState<boolean>(() =>
+        Boolean(tile.isPreview && pausePreviewWhenUnfocused && (document.hidden || !document.hasFocus()))
+    );
     const [rtcMeta, setRtcMeta] = useState<WebRtcMetaSnapshot | null>(() => tile.webrtcViewer?.snapshotMeta ?? null);
     const audioState = useStateFromStores(
         [MediaEngineStore],
@@ -325,9 +355,69 @@ function StreamTile({
             : isValidVideoCodec(tile.meta.codec)
               ? tile.meta.codec
               : DEFAULT_HEVC_CODEC;
+    useEffect(() => {
+        if (!tile.isPreview || !pausePreviewWhenUnfocused) {
+            setPreviewPaused(false);
+            return;
+        }
+        const doc = tileRef.current?.ownerDocument ?? document;
+        const win = doc.defaultView ?? window;
+        let blurTimer: ReturnType<typeof setTimeout> | null = null;
+        const cancelBlurTimer = () => {
+            if (blurTimer) {
+                clearTimeout(blurTimer);
+                blurTimer = null;
+            }
+        };
+        const schedulePause = () => {
+            if (blurTimer) return;
+            blurTimer = setTimeout(() => {
+                blurTimer = null;
+                if (doc.hidden || !doc.hasFocus()) {
+                    setPreviewPaused(true);
+                }
+            }, PREVIEW_UNFOCUSED_PAUSE_DELAY_MS);
+        };
+        const handleFocus = () => {
+            cancelBlurTimer();
+            if (!doc.hidden) {
+                setPreviewPaused(false);
+            }
+        };
+        const handleBlur = () => {
+            schedulePause();
+        };
+        const handleVisibility = () => {
+            if (doc.hidden) {
+                // Pause immediately when hidden/minimized to avoid Chromium background timer throttling
+                cancelBlurTimer();
+                setPreviewPaused(true);
+            } else if (doc.hasFocus()) {
+                handleFocus();
+            }
+        };
+
+        if (doc.hidden || !doc.hasFocus()) {
+            setPreviewPaused(true);
+        } else {
+            setPreviewPaused(false);
+        }
+
+        win.addEventListener("blur", handleBlur);
+        win.addEventListener("focus", handleFocus);
+        doc.addEventListener("visibilitychange", handleVisibility);
+        return () => {
+            cancelBlurTimer();
+            win.removeEventListener("blur", handleBlur);
+            win.removeEventListener("focus", handleFocus);
+            doc.removeEventListener("visibilitychange", handleVisibility);
+        };
+    }, [tile.isPreview, pausePreviewWhenUnfocused]);
+
+    const isPreviewPaused = tile.isPreview && pausePreviewWhenUnfocused && previewPaused;
     const isWindowMinimized = Boolean(tile.meta.windowMinimized);
     const waitingForVideoFrames =
-        !connected && !error && !isWindowMinimized && Boolean(tile.webrtcViewer && rtcMeta?.state === "connected");
+        !connected && !error && !isWindowMinimized && !isPreviewPaused && Boolean(tile.webrtcViewer && rtcMeta?.state === "connected");
 
     useEffect(() => {
         if (!waitingForVideoFrames) {
@@ -340,6 +430,45 @@ function StreamTile({
     const codecEffectKey = tile.webrtcViewer ? effectiveCodec : "http-auto";
 
     useEffect(() => {
+        const bridgeKey = tile.playerUrl && tile.playerToken ? `${tile.playerUrl}|${tile.playerToken}` : null;
+        const fatalKey = `${bridgeKey ?? "rtc"}|${effectiveCodec}`;
+        if (isPreviewPaused) {
+            setConnected(false);
+            setFps(0);
+            if (latestStatsRef.current) {
+                const pausedStats: LiveStreamStats = {
+                    ...latestStatsRef.current,
+                    fps: 0,
+                    videoKbps: 0,
+                    audioKbps: 0,
+                    decodeQueueSize: 0,
+                };
+                latestStatsRef.current = pausedStats;
+                if (showInfoRef.current) {
+                    setStreamStats(pausedStats);
+                }
+            }
+            const canvas = canvasRef.current;
+            if (canvas) {
+                canvas.width = 0;
+                canvas.height = 0;
+            }
+            if (fatalErrorRef.current?.key === fatalKey) {
+                setError(fatalErrorRef.current.message);
+            } else {
+                setError(null);
+            }
+            return;
+        }
+        if (fatalErrorRef.current?.key === fatalKey) {
+            setError(fatalErrorRef.current.message);
+            setConnected(false);
+            setFps(0);
+            return;
+        }
+        if (fatalErrorRef.current && fatalErrorRef.current.key !== fatalKey) {
+            fatalErrorRef.current = null;
+        }
         const preError =
             tile.webrtcViewer?.snapshotMeta.state === "error"
                 ? (tile.webrtcViewer.snapshotMeta.error ?? null)
@@ -352,6 +481,7 @@ function StreamTile({
         if (typeof VideoDecoder === "undefined") {
             const msg = "WebCodecs VideoDecoder is unavailable in this Discord build.";
             logger.error(msg);
+            fatalErrorRef.current = { key: fatalKey, message: msg };
             p2pTelemetry.emit(
                 {
                     event: "viewer_failed",
@@ -368,7 +498,6 @@ function StreamTile({
 
         let activeDecoderCodec = effectiveCodec;
         const hasBFrames = Boolean(tile.meta.hasBFrames);
-        const bridgeKey = tile.playerUrl && tile.playerToken ? `${tile.playerUrl}|${tile.playerToken}` : null;
         const alreadyRenderedThisBridge = Boolean(bridgeKey && renderedBridgeKeyRef.current === bridgeKey);
         const abort = new AbortController();
         let closed = false;
@@ -488,6 +617,9 @@ function StreamTile({
         const failFatal = (msg: string) => {
             if (closed) return;
             closed = true;
+            if (tile.isPreview) {
+                fatalErrorRef.current = { key: fatalKey, message: msg };
+            }
             clearTimers();
             pacer.clear();
             renderer?.dispose();
@@ -621,9 +753,12 @@ function StreamTile({
                             clearTimeout(firstFrameTimeoutTimer);
                             firstFrameTimeoutTimer = null;
                         }
-                        if (!earlyHealthTimer) {
+                        if (!earlyHealthTimer && (!bridgeKey || emittedEarlyHealthBridgeRef.current !== bridgeKey)) {
                             earlyHealthTimer = setTimeout(() => {
                                 earlyHealthTimer = null;
+                                if (bridgeKey) {
+                                    emittedEarlyHealthBridgeRef.current = bridgeKey;
+                                }
                                 emitStreamHealth(true);
                             }, EARLY_HEALTH_TELEMETRY_MS);
                         }
@@ -1023,7 +1158,7 @@ function StreamTile({
             thumbCanvas.width = 0;
             thumbCanvas.height = 0;
         };
-    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, codecEffectKey, tile.meta.fps, tile.isPreview, tile.meta.streamerId, tile.meta.hasBFrames]);
+    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, codecEffectKey, tile.meta.fps, tile.isPreview, tile.meta.streamerId, tile.meta.hasBFrames, isPreviewPaused]);
 
     const toggleFullscreen = (e: React.MouseEvent) => {
         e.stopPropagation();
@@ -1044,9 +1179,11 @@ function StreamTile({
         ? heightP > 0
             ? `${heightP}P · PAUSED`
             : "PAUSED"
-        : heightP > 0
-          ? `${heightP}P ${fps > 0 ? `${fps}FPS` : initialFpsLabel}`
-          : "CONNECTING...";
+        : isPreviewPaused
+          ? "PREVIEW PAUSED"
+          : heightP > 0
+            ? `${heightP}P ${fps > 0 ? `${fps}FPS` : initialFpsLabel}`
+            : "CONNECTING...";
     const hostHasAudio = tile.meta.hasAudio !== false;
     const volumeTitle = audioState.deaf
         ? "Deafened in Discord — undeafen to hear stream audio"
@@ -1199,7 +1336,19 @@ function StreamTile({
                 </div>
             )}
 
-            {!connected && !error && !isWindowMinimized && rtcMeta?.state !== "reconnecting" && (
+            {isPreviewPaused && !error && !isWindowMinimized && (
+                <div className="vc-p2p-tile-center">
+                    <PausePreviewIcon />
+                    <Text size="sm" weight="semibold">
+                        Preview paused while Discord is unfocused
+                    </Text>
+                    <Text size="xs" style={{ opacity: 0.78 }}>
+                        Your stream is still live for viewers. Focus Discord to resume, or disable &ldquo;Pause Preview When Unfocused&rdquo; in settings.
+                    </Text>
+                </div>
+            )}
+
+            {!connected && !error && !isWindowMinimized && !isPreviewPaused && rtcMeta?.state !== "reconnecting" && (
                 <div className="vc-p2p-tile-center">
                     <div className="vc-p2p-spinner" />
                     <Text size="sm" weight="medium">
@@ -1537,6 +1686,7 @@ function P2PStageGridInner({
                         focused={tile.id === effectiveFocusId}
                         canToggleFocus={tiles.length > 1}
                         videoScalerMode={snapshot.videoScalerMode ?? "fsr"}
+                        pausePreviewWhenUnfocused={snapshot.pausePreviewWhenUnfocused !== false}
                         onToggleFocus={() =>
                             setFocusedId(cur => (cur === tile.id ? null : tile.id))
                         }

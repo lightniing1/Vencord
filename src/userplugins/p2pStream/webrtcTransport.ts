@@ -72,12 +72,13 @@ function buildWindowStatePacket(minimized: boolean): Uint8Array<ArrayBuffer> {
 }
 const DC_MAX_PAYLOAD_BYTES = 16_000;
 const DC_MAX_FRAGS_PER_FRAME = Math.ceil(MAX_FRAME_BYTES / DC_MAX_PAYLOAD_BYTES);
-const DC_BACKPRESSURE_LIMIT_BYTES = 1_048_576;
-const DC_BACKPRESSURE_RESUME_BYTES = 524_288;
+const DC_BACKPRESSURE_LIMIT_BYTES = 2_621_440;
+const DC_BACKPRESSURE_RESUME_BYTES = 1_048_576;
 const DC_AUDIO_BACKPRESSURE_LIMIT_BYTES = 65_536;
 const MAX_HOST_WEBRTC_VIEWERS = 8;
 const ADAPT_WINDOW_MS = 15_000;
 const ADAPT_MIN_DROPS_PER_PEER = 3;
+const ADAPT_MIN_SPAN_MS = 4_000;
 const ADAPT_COOLDOWN_MS = 20_000;
 
 function buildQualityNoticePacket(
@@ -291,6 +292,7 @@ export class WebRtcStreamHost {
     private switchingToH264 = false;
     private windowMinimized = false;
     private lastReportedViewerKey = "";
+    private readonly rttSeedPending = new Set<string>();
 
     constructor(deps: WebRtcHostDeps) {
         this.deps = deps;
@@ -908,6 +910,27 @@ export class WebRtcStreamHost {
             this.stopUpgradeCheckTimer();
             return;
         }
+        for (const entry of this.peers.values()) {
+            if (
+                entry.baselineRttMs === null &&
+                this.isPeerHealthyForCongestion(entry) &&
+                !this.rttSeedPending.has(entry.viewerId)
+            ) {
+                const { viewerId } = entry;
+                this.rttSeedPending.add(viewerId);
+                void inspectIceStats(entry.pc)
+                    .then(st => {
+                        if (this.closed || this.peers.get(viewerId) !== entry) return;
+                        if (st.rttMs !== null) {
+                            entry.baselineRttMs = updateBaselineRttValue(entry.baselineRttMs, st.rttMs);
+                        }
+                    })
+                    .catch(() => {})
+                    .finally(() => {
+                        this.rttSeedPending.delete(viewerId);
+                    });
+            }
+        }
         const handles = Array.from(this.peers.values(), entry => this.makeProbePeerHandle(entry));
         if (!this.qualityController.canStartProbe(handles)) {
             return;
@@ -1154,6 +1177,9 @@ export class WebRtcStreamHost {
             return;
         }
         const cutoff = now - ADAPT_WINDOW_MS;
+        const isPeerSustainedCongested = (entry: HostPeerEntry): boolean =>
+            entry.recentDropTimes.length >= ADAPT_MIN_DROPS_PER_PEER &&
+            entry.recentDropTimes[entry.recentDropTimes.length - 1] - entry.recentDropTimes[0] >= ADAPT_MIN_SPAN_MS;
         let openPeers = 0;
         let congestedPeers = 0;
         let maxBuffered = 0;
@@ -1167,7 +1193,7 @@ export class WebRtcStreamHost {
             while (entry.recentDropTimes.length > 0 && entry.recentDropTimes[0] < cutoff) {
                 entry.recentDropTimes.shift();
             }
-            if (entry.recentDropTimes.length >= ADAPT_MIN_DROPS_PER_PEER) {
+            if (isPeerSustainedCongested(entry)) {
                 congestedPeers++;
             }
         }
@@ -1179,7 +1205,7 @@ export class WebRtcStreamHost {
         this.qualityController.cancelProbe();
         const culpritIds = new Set<string>();
         for (const entry of this.peers.values()) {
-            if (this.isPeerHealthyForCongestion(entry) && entry.recentDropTimes.length >= ADAPT_MIN_DROPS_PER_PEER) {
+            if (this.isPeerHealthyForCongestion(entry) && isPeerSustainedCongested(entry)) {
                 culpritIds.add(entry.viewerId);
             }
         }

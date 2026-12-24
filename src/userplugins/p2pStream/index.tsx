@@ -252,6 +252,13 @@ const settings = definePluginSettings({
         ],
         onChange: () => notifyStageSettingsChanged(),
     },
+    pausePreviewWhenUnfocused: {
+        type: OptionType.BOOLEAN,
+        description:
+            "Pause your own stream preview (stops decoding & rendering) when Discord is out of focus to save GPU/CPU while gaming. Turn off to keep the preview running on a second monitor.",
+        default: true,
+        onChange: () => notifyStageSettingsChanged(),
+    },
     ffmpegPath: {
         type: OptionType.STRING,
         description: "Optional absolute local path to ffmpeg binary (leave blank to auto-detect or auto-download on first use)",
@@ -292,6 +299,7 @@ const getPluginSettings = () => {
             settings.store.videoScalerMode === "lanczos_cas" || settings.store.videoScalerMode === "none"
                 ? (settings.store.videoScalerMode as VideoScalerMode)
                 : "fsr",
+        pausePreviewWhenUnfocused: settings.store.pausePreviewWhenUnfocused !== false,
         ffmpegPath: settings.store.ffmpegPath,
     };
 };
@@ -345,6 +353,7 @@ function P2PMenuStreamVolumeSlider({
 }
 
 const userContextPatch: NavContextMenuPatchCallback = (children, props: { user?: User }) => {
+    const { pausePreviewWhenUnfocused } = settings.use(["pausePreviewWhenUnfocused"]);
     const user = props?.user;
     if (!user) return;
     if (hasMenuItemId(children, new Set(["vc-p2p-watch-or-preview"]))) return;
@@ -389,6 +398,16 @@ const userContextPatch: NavContextMenuPatchCallback = (children, props: { user?:
                       label="Change Window / Screen"
                       icon={ScreenshareIcon}
                       action={() => openChangeSourcePicker()}
+                  />,
+                  <Menu.MenuCheckboxItem
+                      key="vc-p2p-pause-preview-unfocused"
+                      id="vc-p2p-pause-preview-unfocused"
+                      label="Pause Preview When Unfocused"
+                      checked={pausePreviewWhenUnfocused !== false}
+                      action={() => {
+                          settings.store.pausePreviewWhenUnfocused = !(settings.store.pausePreviewWhenUnfocused !== false);
+                          notifyStageSettingsChanged();
+                      }}
                   />,
               ]
             : []),

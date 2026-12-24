@@ -138,6 +138,7 @@ export interface P2PSettingsSnapshot {
     defaultShareAudio: boolean;
     audioBitrateKbps: AudioBitrateKbps;
     videoScalerMode: VideoScalerMode;
+    pausePreviewWhenUnfocused: boolean;
     ffmpegPath: string;
 }
 
@@ -749,7 +750,8 @@ function buildStageSnapshot(channelId: string | null | undefined): P2PStageSnaps
     );
 
     const videoScalerMode: VideoScalerMode = settingsGetter?.().videoScalerMode ?? "fsr";
-    return { tiles, unwatchedRemotes, guildId, videoScalerMode };
+    const pausePreviewWhenUnfocused = settingsGetter?.().pausePreviewWhenUnfocused !== false;
+    return { tiles, unwatchedRemotes, guildId, videoScalerMode, pausePreviewWhenUnfocused };
 }
 
 function computeStageFingerprint(channelId: string | null): string {
@@ -758,6 +760,7 @@ function computeStageFingerprint(channelId: string | null): string {
     return JSON.stringify({
         c: channelId,
         sc: snap.videoScalerMode,
+        pp: snap.pausePreviewWhenUnfocused,
         t: snap.tiles.map(t => [
             t.id,
             t.playerUrl ?? "rtc",

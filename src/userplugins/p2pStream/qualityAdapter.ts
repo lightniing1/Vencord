@@ -72,19 +72,65 @@ export const DEFAULT_QUALITY_ADAPT_CONFIG: ResolvedQualityAdaptConfig = {
     probeRttAbsToleranceMs: 40,
 };
 
-/** Computes bitrate-scaled DataChannel abort and drain thresholds for a target quality tier. */
+const PROBE_BDP_MAX_RTT_MS = 250;
+const PROBE_BDP_ABORT_MAX_BYTES = 1_572_864; // 1.5 MiB (< 2.5 MiB DC_BACKPRESSURE_LIMIT_BYTES)
+const PROBE_BDP_DRAIN_MAX_BYTES = 1_048_576; // 1.0 MiB
+const PROBE_PRE_BDP_MAX_BYTES = 524_288; // 512 KiB
+
+/** Computes bitrate- and RTT/BDP-scaled DataChannel abort and drain thresholds for a target quality tier. */
 export function computeProbeBufferLimits(
     targetQuality: StreamQualityPreset,
-    config: ResolvedQualityAdaptConfig = DEFAULT_QUALITY_ADAPT_CONFIG
+    config: ResolvedQualityAdaptConfig = DEFAULT_QUALITY_ADAPT_CONFIG,
+    rttMs?: number
 ): { abortBytes: number; drainBytes: number } {
     const bytesPerMs = QUALITY_MAXRATE_KBPS[targetQuality] / 8;
-    const abortBytes =
-        config.probeAbortBufferedBytes ??
-        Math.max(config.probeAbortMinBytes, Math.min(config.probeAbortMaxBytes, Math.round(bytesPerMs * config.probeAbortQueueMs)));
-    const drainBytes =
-        config.probeDrainMaxBufferedBytes ??
-        Math.max(config.probeDrainMinBytes, Math.min(config.probeDrainMaxBytes, Math.round(bytesPerMs * config.probeDrainQueueMs)));
+    const baseAbort = Math.max(
+        config.probeAbortMinBytes,
+        Math.min(config.probeAbortMaxBytes, Math.round(bytesPerMs * config.probeAbortQueueMs))
+    );
+    const baseDrain = Math.max(
+        config.probeDrainMinBytes,
+        Math.min(config.probeDrainMaxBytes, Math.round(bytesPerMs * config.probeDrainQueueMs))
+    );
+    let bdpAbort = baseAbort;
+    let bdpDrain = baseDrain;
+    if (typeof rttMs === "number" && Number.isFinite(rttMs) && rttMs > 0) {
+        const bdpBytes = bytesPerMs * Math.min(PROBE_BDP_MAX_RTT_MS, rttMs);
+        const abortCap =
+            config.probeAbortMaxBytes === DEFAULT_QUALITY_ADAPT_CONFIG.probeAbortMaxBytes
+                ? PROBE_BDP_ABORT_MAX_BYTES
+                : config.probeAbortMaxBytes;
+        const drainCap =
+            config.probeDrainMaxBytes === DEFAULT_QUALITY_ADAPT_CONFIG.probeDrainMaxBytes
+                ? PROBE_BDP_DRAIN_MAX_BYTES
+                : config.probeDrainMaxBytes;
+        bdpAbort = Math.max(baseAbort, Math.min(abortCap, Math.round(bdpBytes * 2.0)));
+        bdpDrain = Math.max(baseDrain, Math.min(drainCap, Math.round(bdpBytes * 1.25)));
+    }
+    const abortBytes = config.probeAbortBufferedBytes ?? bdpAbort;
+    const drainBytes = config.probeDrainMaxBufferedBytes ?? bdpDrain;
     return { abortBytes, drainBytes };
+}
+
+/** Computes the pre-probe idle buffer ceiling, scaled up for high-RTT/BDP links when using default config. */
+export function computePreProbeMaxBufferedBytes(
+    currentQuality: StreamQualityPreset | null,
+    config: ResolvedQualityAdaptConfig = DEFAULT_QUALITY_ADAPT_CONFIG,
+    rttMs?: number | null
+): number {
+    const base = config.probePreMaxBufferedBytes;
+    if (
+        base !== DEFAULT_QUALITY_ADAPT_CONFIG.probePreMaxBufferedBytes ||
+        !currentQuality ||
+        typeof rttMs !== "number" ||
+        !Number.isFinite(rttMs) ||
+        rttMs <= 0
+    ) {
+        return base;
+    }
+    const bytesPerMs = QUALITY_MAXRATE_KBPS[currentQuality] / 8;
+    const bdpBytes = bytesPerMs * Math.min(PROBE_BDP_MAX_RTT_MS, rttMs);
+    return Math.max(base, Math.min(PROBE_PRE_BDP_MAX_BYTES, Math.round(bdpBytes * 1.1)));
 }
 
 export interface ProbePeerHandle {
@@ -361,7 +407,12 @@ export class QualityUpgradeController {
             if (peer.isConnecting()) return false;
             if (!peer.isHealthy()) return false;
             if (now - peer.connectedAt < this.config.minPeerAgeMs) return false;
-            if (peer.getBufferedAmount() > this.config.probePreMaxBufferedBytes) return false;
+            const preMaxBytes = computePreProbeMaxBufferedBytes(
+                this.currentQuality,
+                this.config,
+                peer.getBaselineRttMs()
+            );
+            if (peer.getBufferedAmount() > preMaxBytes) return false;
         }
         return true;
     }
@@ -401,7 +452,6 @@ export class QualityUpgradeController {
                 this.lastStepUpAt = 0;
             }
             this.fastRecoveryPending = false;
-            const { abortBytes, drainBytes } = computeProbeBufferLimits(targetQuality, this.config);
 
             const startDrops = new Map<string, number>();
             for (const peer of peers) {
@@ -409,13 +459,17 @@ export class QualityUpgradeController {
             }
 
             // Pre-probe RTT check: avoid bursting if any peer already shows elevated latency
+            const peerPreRttMs = new Map<string, number>();
             for (const peer of peers) {
                 const rtt = await peer.getRttMs();
                 if (isCancelled()) {
                     return cancelledResult("cancelled");
                 }
-                if (rtt !== null && (maxRttMs === null || rtt > maxRttMs)) {
-                    maxRttMs = rtt;
+                if (rtt !== null) {
+                    peerPreRttMs.set(peer.viewerId, rtt);
+                    if (maxRttMs === null || rtt > maxRttMs) {
+                        maxRttMs = rtt;
+                    }
                 }
                 const prevBaseline = peer.getBaselineRttMs();
                 const elevated =
@@ -429,10 +483,15 @@ export class QualityUpgradeController {
                 if (elevated && rtt !== null) {
                     const prevPreRtt = this.lastPreRttByPeer.get(peer.viewerId);
                     this.lastPreRttByPeer.set(peer.viewerId, rtt);
+                    const preMaxBytes = computePreProbeMaxBufferedBytes(
+                        this.currentQuality,
+                        this.config,
+                        Math.max(prevBaseline, rtt)
+                    );
                     // Stable elevated RTT across consecutive clean pre-probes indicates a permanent route shift (e.g. VPN)
                     if (
                         prevPreRtt !== undefined &&
-                        peer.getBufferedAmount() <= this.config.probePreMaxBufferedBytes &&
+                        peer.getBufferedAmount() <= preMaxBytes &&
                         Math.abs(rtt - prevPreRtt) <= Math.max(15, prevPreRtt * 0.25)
                     ) {
                         peer.resetBaselineRtt(rtt);
@@ -450,6 +509,13 @@ export class QualityUpgradeController {
                     maxBaselineRttMs = curBaseline;
                 }
             }
+
+            const peerLimits = new Map<string, { abortBytes: number; drainBytes: number }>();
+            for (const peer of peers) {
+                const peerRttMs = peer.getBaselineRttMs() ?? peerPreRttMs.get(peer.viewerId) ?? undefined;
+                peerLimits.set(peer.viewerId, computeProbeBufferLimits(targetQuality, this.config, peerRttMs));
+            }
+            const effectiveRttMs = maxBaselineRttMs > 0 ? maxBaselineRttMs : (maxRttMs ?? 0);
 
             const measuredVideoKbps = this.getMeasuredVideoKbps(this.nowFn());
             const bytesPerTick = computeProbeBytesPerTick(
@@ -491,7 +557,8 @@ export class QualityUpgradeController {
                     }
                     const buffered = peer.getBufferedAmount();
                     if (buffered > maxBuffered) maxBuffered = buffered;
-                    if (buffered > abortBytes) {
+                    const limits = peerLimits.get(peer.viewerId)!;
+                    if (buffered > limits.abortBytes) {
                         return this.recordProbeFailure("buffer_backpressure", targetQuality, maxBuffered, maxRttMs);
                     }
                 }
@@ -521,7 +588,7 @@ export class QualityUpgradeController {
 
             const settleMs = Math.max(
                 this.config.probeSettleMs,
-                Math.min(250, Math.round(maxBaselineRttMs * 1.25))
+                Math.min(250, Math.round(effectiveRttMs * 1.25))
             );
             await this.sleepFn(settleMs);
             if (isCancelled()) {
@@ -538,7 +605,8 @@ export class QualityUpgradeController {
                 }
                 const buffered = peer.getBufferedAmount();
                 if (buffered > maxBuffered) maxBuffered = buffered;
-                if (buffered > drainBytes) {
+                const limits = peerLimits.get(peer.viewerId)!;
+                if (buffered > limits.drainBytes) {
                     return this.recordProbeFailure("buffer_did_not_drain", targetQuality, maxBuffered, maxRttMs);
                 }
 
