@@ -280,10 +280,12 @@ export function ShareModal({
 
     const availableResolutionOptions = useMemo(() => {
         if (!maxMonitorDims) return RESOLUTION_OPTIONS;
+        const longSide = Math.max(maxMonitorDims.width, maxMonitorDims.height);
+        const shortSide = Math.min(maxMonitorDims.width, maxMonitorDims.height);
         return RESOLUTION_OPTIONS.filter(opt => {
             if (opt.value === "native") return true;
             const cap = RESOLUTION_CAPS[opt.value];
-            return cap.width <= maxMonitorDims.width && cap.height <= maxMonitorDims.height;
+            return cap.width <= longSide && cap.height <= shortSide;
         });
     }, [maxMonitorDims]);
 
@@ -360,11 +362,6 @@ export function ShareModal({
             ]}
         >
             <div className="vc-p2p-picker-body">
-                {tab === "window" && (
-                    <div className="vc-p2p-window-hint">
-                        Don&apos;t see an open app? Windows hides minimized apps from screen capture — restore or maximize the window once, then click <strong>Refresh</strong>.
-                    </div>
-                )}
                 {loading && sources.length === 0 ? (
                     <div className="vc-p2p-loading-box">
                         <div className="vc-p2p-spinner" />
@@ -397,6 +394,15 @@ export function ShareModal({
                                                 className="vc-p2p-source-thumb"
                                                 draggable={false}
                                             />
+                                        ) : src.appIconDataUrl ? (
+                                            <div className="vc-p2p-source-thumb-icon-wrap">
+                                                <img
+                                                    src={src.appIconDataUrl}
+                                                    alt={src.name}
+                                                    className="vc-p2p-source-thumb-icon"
+                                                    draggable={false}
+                                                />
+                                            </div>
                                         ) : (
                                             <div className="vc-p2p-source-thumb-empty">
                                                 <Text size="xs">No preview</Text>

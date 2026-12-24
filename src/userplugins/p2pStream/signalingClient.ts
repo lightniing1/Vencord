@@ -284,6 +284,7 @@ export function decryptPresenceRecords(
                     : undefined;
             meta.hasBFrames =
                 meta.hasBFrames === true ? true : meta.hasBFrames === false ? false : undefined;
+            meta.windowMinimized = meta.windowMinimized === true ? true : undefined;
             meta.thumbnailDataUrl = sanitizeThumbnail(meta.thumbnailDataUrl);
             const viewers = sanitizeViewerIds(meta.viewerIds, item.streamerId);
             meta.viewerIds = viewers.length > 0 ? viewers : undefined;

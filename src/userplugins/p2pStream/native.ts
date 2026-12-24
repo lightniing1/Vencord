@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 
 import { ConnectSrc, CspPolicies } from "@main/csp";
 import { RendererSettings } from "@main/settings";
 import { app, desktopCapturer, type IpcMainInvokeEvent, screen } from "electron";
 
 import { P2PStreamEngine } from "./engine";
+import { getWin32PowerShellPath, killProcessTree } from "./processUtils";
 import {
     type ActiveStreamInfo,
     type CaptureSource,
@@ -19,7 +20,6 @@ import {
     type EngineStatus,
     type HardwareCapabilitiesInfo,
     type IceServersResponse,
-    isValidWindowHwnd,
     type LocalPlayerEndpoint,
     type PendingWebRtcJoin,
     type PollStreamOptions,
@@ -133,8 +133,236 @@ function getMaxDisplayRefreshRate(displays: Electron.Display[]): number | undefi
     return maxHz;
 }
 
+const IGNORED_EMPTY_WINDOWS = new Set([
+    "Program Manager",
+    "Windows Input Experience",
+    "Default IME",
+    "MSCTFIME UI",
+]);
+
+interface MinimizedWin32Window {
+    hwndDecimal: string;
+    hwndHex: string;
+    title: string;
+    appIconDataUrl: string | null;
+}
+
+const MINIMIZED_WINDOWS_SCRIPT = [
+    "$ProgressPreference = 'SilentlyContinue'",
+    "Add-Type -AssemblyName System.Drawing",
+    "Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'",
+    "using System;",
+    "using System.Collections.Generic;",
+    "using System.Drawing;",
+    "using System.Drawing.Drawing2D;",
+    "using System.Drawing.Imaging;",
+    "using System.IO;",
+    "using System.Runtime.InteropServices;",
+    "using System.Text;",
+    "public static class MinWinEnum {",
+    "    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+    '    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
+    '    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+    '    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);',
+    '    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);',
+    '    [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hWnd);',
+    '    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);',
+    '    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);',
+    '    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);',
+    '    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);',
+    '    [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")] public static extern IntPtr GetClassLongPtr64(IntPtr hWnd, int nIndex);',
+    '    [DllImport("user32.dll", EntryPoint = "GetClassLongW")] public static extern IntPtr GetClassLong32(IntPtr hWnd, int nIndex);',
+    '    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hWnd, int dwAttribute, out int pvAttribute, int cbAttribute);',
+    '    [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);',
+    '    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);',
+    '    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr hObject);',
+    "    private static IntPtr GetClassLongPtrSafe(IntPtr hWnd, int nIndex) {",
+    "        return IntPtr.Size == 8 ? GetClassLongPtr64(hWnd, nIndex) : GetClassLong32(hWnd, nIndex);",
+    "    }",
+    "    private static string RenderIconBase64(Icon ico) {",
+    "        using (var bmp = new Bitmap(48, 48, PixelFormat.Format32bppArgb))",
+    "        using (var g = Graphics.FromImage(bmp))",
+    "        using (var srcBmp = ico.ToBitmap())",
+    "        using (var ms = new MemoryStream()) {",
+    "            g.InterpolationMode = InterpolationMode.HighQualityBicubic;",
+    "            g.PixelOffsetMode = PixelOffsetMode.HighQuality;",
+    "            g.SmoothingMode = SmoothingMode.HighQuality;",
+    "            g.Clear(Color.Transparent);",
+    "            g.DrawImage(srcBmp, 0, 0, 48, 48);",
+    "            bmp.Save(ms, ImageFormat.Png);",
+    "            return Convert.ToBase64String(ms.ToArray());",
+    "        }",
+    "    }",
+    "    private static string ExtractIconBase64(IntPtr hWnd, uint pid) {",
+    "        try {",
+    "            IntPtr hIcon = GetClassLongPtrSafe(hWnd, -14);",
+    "            if (hIcon == IntPtr.Zero) hIcon = GetClassLongPtrSafe(hWnd, -34);",
+    "            if (hIcon == IntPtr.Zero) {",
+    "                IntPtr res;",
+    "                if (SendMessageTimeout(hWnd, 0x007F, (IntPtr)1, IntPtr.Zero, 0x0002, 40, out res) != IntPtr.Zero && res != IntPtr.Zero) hIcon = res;",
+    "                else if (SendMessageTimeout(hWnd, 0x007F, (IntPtr)2, IntPtr.Zero, 0x0002, 40, out res) != IntPtr.Zero && res != IntPtr.Zero) hIcon = res;",
+    "                else if (SendMessageTimeout(hWnd, 0x007F, IntPtr.Zero, IntPtr.Zero, 0x0002, 40, out res) != IntPtr.Zero && res != IntPtr.Zero) hIcon = res;",
+    "            }",
+    "            if (hIcon != IntPtr.Zero) {",
+    "                using (var ico = Icon.FromHandle(hIcon)) {",
+    "                    return RenderIconBase64(ico);",
+    "                }",
+    "            }",
+    "        } catch {}",
+    "        try {",
+    "            IntPtr hProc = OpenProcess(0x1000, false, pid);",
+    "            if (hProc != IntPtr.Zero) {",
+    "                try {",
+    "                    int sz = 1024;",
+    "                    var sb = new StringBuilder(sz);",
+    "                    if (QueryFullProcessImageName(hProc, 0, sb, ref sz)) {",
+    "                        string exe = sb.ToString();",
+    "                        if (!string.IsNullOrEmpty(exe)) {",
+    "                            using (var ico = Icon.ExtractAssociatedIcon(exe)) {",
+    "                                if (ico != null) return RenderIconBase64(ico);",
+    "                            }",
+    "                        }",
+    "                    }",
+    "                } finally {",
+    "                    CloseHandle(hProc);",
+    "                }",
+    "            }",
+    "        } catch {}",
+    "        return null;",
+    "    }",
+    "    public static List<object> ListMinimized() {",
+    "        var list = new List<object>();",
+    "        EnumWindows((hWnd, lParam) => {",
+    "            if (!IsWindowVisible(hWnd) || !IsIconic(hWnd)) return true;",
+    "            int len = GetWindowTextLength(hWnd);",
+    "            if (len <= 0) return true;",
+    "            int exStyle = GetWindowLong(hWnd, -20);",
+    "            if ((exStyle & 0x00000080) != 0) return true;",
+    "            IntPtr owner = GetWindow(hWnd, 4);",
+    "            if (owner != IntPtr.Zero && (exStyle & 0x00040000) == 0) return true;",
+    "            int cloaked = 0;",
+    "            if (DwmGetWindowAttribute(hWnd, 14, out cloaked, 4) == 0 && cloaked != 0) return true;",
+    "            var sb = new StringBuilder(len + 1);",
+    "            GetWindowText(hWnd, sb, sb.Capacity);",
+    "            string title = sb.ToString().Trim();",
+    "            if (string.IsNullOrEmpty(title)) return true;",
+    "            uint pid = 0;",
+    "            GetWindowThreadProcessId(hWnd, out pid);",
+    "            string iconB64 = ExtractIconBase64(hWnd, pid);",
+    "            list.Add(new { hwnd = hWnd.ToInt64().ToString(), title = title, icon = iconB64 });",
+    "            return true;",
+    "        }, IntPtr.Zero);",
+    "        return list;",
+    "    }",
+    "}",
+    "'@",
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+    "$res = @([MinWinEnum]::ListMinimized())",
+    "ConvertTo-Json -InputObject $res -Compress",
+].join("\n");
+
+const MINIMIZED_WINDOWS_ENCODED = Buffer.from(MINIMIZED_WINDOWS_SCRIPT, "utf16le").toString("base64");
+
+async function enumerateMinimizedWin32Windows(): Promise<MinimizedWin32Window[]> {
+    if (process.platform !== "win32") return [];
+    return await new Promise(resolve => {
+        let settled = false;
+        let stdout = "";
+        let totalBytes = 0;
+        const maxBytes = 4 * 1024 * 1024;
+        const done = (items: MinimizedWin32Window[]) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(items);
+        };
+        let proc: ReturnType<typeof spawn>;
+        try {
+            proc = spawn(
+                getWin32PowerShellPath(),
+                ["-NoProfile", "-NonInteractive", "-EncodedCommand", MINIMIZED_WINDOWS_ENCODED],
+                { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], shell: false },
+            );
+        } catch {
+            done([]);
+            return;
+        }
+        const timer = setTimeout(() => {
+            void killProcessTree(proc, false);
+            done([]);
+        }, 5000);
+        timer.unref?.();
+        proc.stdout?.on("data", (chunk: Buffer) => {
+            if (settled) return;
+            totalBytes += chunk.byteLength;
+            if (totalBytes > maxBytes) {
+                void killProcessTree(proc, false);
+                done([]);
+                return;
+            }
+            stdout += chunk.toString("utf8");
+        });
+        proc.once("error", () => done([]));
+        proc.once("exit", code => {
+            if (settled) return;
+            if (code !== 0 || !stdout) {
+                done([]);
+                return;
+            }
+            const lines = stdout
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(Boolean);
+            let jsonLine: string | undefined;
+            for (let i = lines.length - 1; i >= 0; i--) {
+                if (lines[i].startsWith("[") || lines[i].startsWith("{")) {
+                    jsonLine = lines[i];
+                    break;
+                }
+            }
+            if (!jsonLine) {
+                done([]);
+                return;
+            }
+            try {
+                const parsed = JSON.parse(jsonLine) as unknown;
+                const items = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? [parsed] : [];
+                const out: MinimizedWin32Window[] = [];
+                for (const item of items) {
+                    if (!item || typeof item !== "object") continue;
+                    const rec = item as { hwnd?: unknown; title?: unknown; icon?: unknown };
+                    if (typeof rec.hwnd !== "string" || !/^\d{1,20}$/.test(rec.hwnd)) continue;
+                    let hwndVal: bigint;
+                    try {
+                        hwndVal = BigInt(rec.hwnd);
+                    } catch {
+                        continue;
+                    }
+                    if (hwndVal <= 0n) continue;
+                    const title = typeof rec.title === "string" ? rec.title.trim() : "";
+                    if (!title || IGNORED_EMPTY_WINDOWS.has(title)) continue;
+                    const appIconDataUrl =
+                        typeof rec.icon === "string" && rec.icon.length > 0 && /^[A-Za-z0-9+/=]+$/.test(rec.icon)
+                            ? `data:image/png;base64,${rec.icon}`
+                            : null;
+                    out.push({
+                        hwndDecimal: hwndVal.toString(10),
+                        hwndHex: `0x${hwndVal.toString(16)}`,
+                        title,
+                        appIconDataUrl,
+                    });
+                }
+                done(out);
+            } catch {
+                done([]);
+            }
+        });
+    });
+}
+
 /**
- * Enumerates live screens and application windows with thumbnails via Electron's `desktopCapturer`.
+ * Enumerates live screens and application windows with thumbnails via Electron's `desktopCapturer`,
+ * supplemented on Windows with minimized taskbar apps and their icons.
  */
 async function enumerateSources(
     thumbWidth: number,
@@ -147,6 +375,11 @@ async function enumerateSources(
     const displayById = new Map(displays.map((d, index) => [String(d.id), { d, index }]));
     const maxDisplayRefresh = getMaxDisplayRefreshRate(displays);
 
+    const minimizedPromise =
+        process.platform === "win32" && fetchWindowIcons
+            ? enumerateMinimizedWin32Windows().catch(() => [] as MinimizedWin32Window[])
+            : Promise.resolve([] as MinimizedWin32Window[]);
+
     let rawSources: Electron.DesktopCapturerSource[] = [];
     try {
         rawSources = await desktopCapturer.getSources({
@@ -155,7 +388,8 @@ async function enumerateSources(
             fetchWindowIcons,
         });
     } catch {
-        return displays.map((d, index) => {
+        const minimizedFallback = await minimizedPromise;
+        const fallbackResults: CaptureSource[] = displays.map((d, index) => {
             const scale = d.scaleFactor > 0 ? d.scaleFactor : 1;
             return {
                 id: `screen:${index}:0`,
@@ -176,14 +410,23 @@ async function enumerateSources(
                 appIconDataUrl: null,
             };
         });
+        for (const item of minimizedFallback) {
+            fallbackResults.push({
+                id: `window:${item.hwndDecimal}:0`,
+                kind: "window",
+                name: item.title,
+                windowHwnd: item.hwndHex,
+                refreshRate: maxDisplayRefresh,
+                minimized: true,
+                thumbnailDataUrl: null,
+                appIconDataUrl: item.appIconDataUrl,
+            });
+        }
+        return fallbackResults;
     }
 
-    const IGNORED_EMPTY_WINDOWS = new Set([
-        "Program Manager",
-        "Windows Input Experience",
-        "Default IME",
-        "MSCTFIME UI",
-    ]);
+    const minimizedWindows = await minimizedPromise;
+    const seenHwnds = new Set<string>();
     const results: CaptureSource[] = [];
     let fallbackScreenIdx = 0;
 
@@ -232,15 +475,34 @@ async function enumerateSources(
             const hwndMatch = /^window:(\d{1,20}):/.exec(src.id);
             const title = src.name.trim();
             if (!hwndMatch || !title || (thumbEmpty && IGNORED_EMPTY_WINDOWS.has(title))) continue;
+            const windowHwnd = `0x${BigInt(hwndMatch[1]).toString(16)}`;
+            seenHwnds.add(windowHwnd.toLowerCase());
             const iconEmpty = !src.appIcon || src.appIcon.isEmpty();
             results.push({
                 id: src.id,
                 kind: "window",
                 name: title,
-                windowHwnd: `0x${BigInt(hwndMatch[1]).toString(16)}`,
+                windowHwnd,
                 refreshRate: maxDisplayRefresh,
                 thumbnailDataUrl,
                 appIconDataUrl: iconEmpty ? null : src.appIcon.toDataURL(),
+            });
+        }
+    }
+
+    if (process.platform === "win32") {
+        for (const item of minimizedWindows) {
+            if (seenHwnds.has(item.hwndHex.toLowerCase())) continue;
+            seenHwnds.add(item.hwndHex.toLowerCase());
+            results.push({
+                id: `window:${item.hwndDecimal}:0`,
+                kind: "window",
+                name: item.title,
+                windowHwnd: item.hwndHex,
+                refreshRate: maxDisplayRefresh,
+                minimized: true,
+                thumbnailDataUrl: null,
+                appIconDataUrl: item.appIconDataUrl,
             });
         }
     }
@@ -250,39 +512,6 @@ async function enumerateSources(
 
 export async function getCaptureSources(_: IpcMainInvokeEvent): Promise<CaptureSource[]> {
     return enumerateSources(320, 180, 75, true);
-}
-
-async function resolveWin32WindowClientSize(
-    windowHwnd: string,
-): Promise<{ width: number; height: number } | null> {
-    if (process.platform !== "win32" || !isValidWindowHwnd(windowHwnd)) return null;
-    const hwndDecimal = BigInt(windowHwnd).toString(10);
-    const script = [
-        "Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class WR{[StructLayout(LayoutKind.Sequential)]public struct RECT{public int L,T,R,B;}[DllImport(\"user32.dll\")]public static extern bool SetProcessDpiAwarenessContext(IntPtr v);[DllImport(\"user32.dll\")]public static extern bool GetClientRect(IntPtr h,out RECT r);}'",
-        "[void][WR]::SetProcessDpiAwarenessContext([IntPtr](-4))",
-        `$r=New-Object WR+RECT;if([WR]::GetClientRect([IntPtr]${hwndDecimal},[ref]$r)){Write-Output "$($r.R-$r.L)x$($r.B-$r.T)"}`,
-    ].join("; ");
-    return await new Promise(resolve => {
-        execFile(
-            "powershell.exe",
-            ["-NoProfile", "-NonInteractive", "-Command", script],
-            { windowsHide: true, timeout: 1500 },
-            (err, stdout) => {
-                if (err || !stdout) {
-                    resolve(null);
-                    return;
-                }
-                const m = /^(\d{2,5})x(\d{2,5})$/.exec(stdout.trim());
-                if (!m) {
-                    resolve(null);
-                    return;
-                }
-                const width = Number(m[1]);
-                const height = Number(m[2]);
-                resolve(width > 0 && height > 0 ? { width, height } : null);
-            },
-        );
-    });
 }
 
 /**
@@ -361,21 +590,6 @@ export async function startStreaming(
             resolved.monitorRefreshRate = clampRefreshRate(displays[resolved.monitorIndex]?.displayFrequency);
         } else if (resolved.sourceKind === "window") {
             resolved.monitorRefreshRate = getMaxDisplayRefreshRate(displays);
-        }
-    }
-
-    if (
-        process.platform === "win32" &&
-        resolved.sourceKind === "window" &&
-        resolved.windowHwnd &&
-        resolved.resolution &&
-        resolved.resolution !== "native" &&
-        (!resolved.sourceWidth || !resolved.sourceHeight)
-    ) {
-        const size = await resolveWin32WindowClientSize(resolved.windowHwnd);
-        if (size) {
-            resolved.sourceWidth = size.width;
-            resolved.sourceHeight = size.height;
         }
     }
 

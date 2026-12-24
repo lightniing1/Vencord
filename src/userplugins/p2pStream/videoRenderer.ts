@@ -1098,7 +1098,11 @@ export class SharpVideoRenderer {
         if (this.ctx2d) {
             const ctx = this.ctx2d;
             // Invalidate any prior static redraw snapshot so repeated 1:1/Fit toggles capture fresh pixels once.
-            this.last2dSnap = null;
+            if (this.last2dSnap) {
+                this.last2dSnap.width = 0;
+                this.last2dSnap.height = 0;
+                this.last2dSnap = null;
+            }
             // HTML5 resets 2D context state whenever canvas width/height changes in computeRenderDimensions().
             ctx.imageSmoothingEnabled = true;
             ctx.imageSmoothingQuality = this.isLightweight ? "medium" : "high";
@@ -1189,7 +1193,11 @@ export class SharpVideoRenderer {
         this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);
         this.releaseGlObjects();
         this.last2dVp = null;
-        this.last2dSnap = null;
+        if (this.last2dSnap) {
+            this.last2dSnap.width = 0;
+            this.last2dSnap.height = 0;
+            this.last2dSnap = null;
+        }
         this.gl = null;
         this.ctx2d = null;
     }

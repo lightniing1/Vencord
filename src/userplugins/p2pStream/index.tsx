@@ -140,6 +140,23 @@ if (savedP2pSettings) {
     }
 }
 
+function ensureMigrationFlagsSet() {
+    const p2p = PlainSettings.plugins.P2PStream as Record<string, unknown> | undefined;
+    if (!p2p) return;
+    let changed = false;
+    if (!p2p.latencyDefaultMigratedV2) {
+        p2p.latencyDefaultMigratedV2 = true;
+        changed = true;
+    }
+    if (!p2p.resDefaultMigratedV2) {
+        p2p.resDefaultMigratedV2 = true;
+        changed = true;
+    }
+    if (changed) {
+        SettingsStore.markAsChanged();
+    }
+}
+
 const settings = definePluginSettings({
     shareMode: {
         type: OptionType.SELECT,
@@ -176,6 +193,7 @@ const settings = definePluginSettings({
         type: OptionType.SELECT,
         description: "Default maximum stream resolution (smaller sources are never upscaled)",
         options: RESOLUTION_OPTIONS.map(o => ({ ...o, ...(o.value === "native" ? { default: true } : {}) })),
+        onChange: () => ensureMigrationFlagsSet(),
     },
     defaultFps: {
         type: OptionType.SELECT,
@@ -191,6 +209,7 @@ const settings = definePluginSettings({
         type: OptionType.SELECT,
         description: "Max Fidelity for cleaner image quality; Low Latency for the fastest response",
         options: LATENCY_OPTIONS.map(o => ({ ...o, ...(o.value === "max_fidelity" ? { default: true } : {}) })),
+        onChange: () => ensureMigrationFlagsSet(),
     },
     encoder: {
         type: OptionType.SELECT,
@@ -500,6 +519,7 @@ export default definePlugin({
     renderP2PStage,
 
     start() {
+        ensureMigrationFlagsSet();
         startNativeBridge(getNative(), getPluginSettings);
     },
 

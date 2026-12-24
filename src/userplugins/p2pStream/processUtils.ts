@@ -22,6 +22,16 @@ function getWin32TaskkillPath(): string {
     return path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
 }
 
+export function getWin32PowerShellPath(): string {
+    return path.join(
+        process.env.SystemRoot ?? "C:\\Windows",
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe"
+    );
+}
+
 /**
  * Queries the OS kernel routing table (without sending any network packets)
  * to discover the exact RFC 6724 outbound global unicast IPv6 source address

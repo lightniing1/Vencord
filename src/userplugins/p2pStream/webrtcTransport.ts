@@ -58,12 +58,17 @@ const DC_MSG_TYPE_REQ_H264 = 4;
 const DC_NOTICE_QUALITY_DOWNGRADED = 1;
 const DC_NOTICE_CODEC_H264 = 2;
 const DC_NOTICE_QUALITY_UPGRADED = 3;
+const DC_NOTICE_WINDOW_STATE = 4;
 const DC_EOS_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_EOS]);
 const DC_REQ_H264_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_REQ_H264]);
 
 function buildCodecH264Packet(hasBFrames?: boolean): Uint8Array<ArrayBuffer> {
     const bframeByte = hasBFrames === true ? 2 : hasBFrames === false ? 1 : 0;
     return new Uint8Array([0x32, 0x50, DC_NOTICE_CODEC_H264, DC_MSG_TYPE_NOTICE, bframeByte, 0]);
+}
+
+function buildWindowStatePacket(minimized: boolean): Uint8Array<ArrayBuffer> {
+    return new Uint8Array([0x32, 0x50, DC_NOTICE_WINDOW_STATE, DC_MSG_TYPE_NOTICE, minimized ? 1 : 0, 0]);
 }
 const DC_MAX_PAYLOAD_BYTES = 16_000;
 const DC_MAX_FRAGS_PER_FRAME = Math.ceil(MAX_FRAME_BYTES / DC_MAX_PAYLOAD_BYTES);
@@ -284,6 +289,7 @@ export class WebRtcStreamHost {
     private activeCodec: VideoCodecKind = "hevc";
     private activeH264HasBFrames: boolean | undefined = undefined;
     private switchingToH264 = false;
+    private windowMinimized = false;
     private lastReportedViewerKey = "";
 
     constructor(deps: WebRtcHostDeps) {
@@ -309,6 +315,26 @@ export class WebRtcStreamHost {
         if (key === this.lastReportedViewerKey) return;
         this.lastReportedViewerKey = key;
         this.deps.onViewersChanged?.(ids);
+    }
+
+    setWindowMinimized(minimized: boolean): void {
+        if (this.windowMinimized === minimized) return;
+        this.windowMinimized = minimized;
+        if (minimized) {
+            this.latestStaticKeyframe = null;
+            this.latestAudioTimestampUs = 0;
+            this.qualityController.cancelProbe();
+        }
+        const notice = buildWindowStatePacket(minimized);
+        for (const entry of this.peers.values()) {
+            const { dc } = entry;
+            if (!dc || dc.readyState !== "open") continue;
+            try {
+                dc.send(notice);
+            } catch {
+                // ignore transient send errors
+            }
+        }
     }
 
     private broadcastCodecH264(hasBFrames?: boolean): void {
@@ -524,7 +550,12 @@ export class WebRtcStreamHost {
                         // ignore
                     }
                 }
-                if (this.latestStaticKeyframe && entry.needsKeyframe) {
+                try {
+                    dc.send(buildWindowStatePacket(this.windowMinimized));
+                } catch {
+                    // ignore
+                }
+                if (!this.windowMinimized && this.latestStaticKeyframe && entry.needsKeyframe) {
                     const elapsedUs = Math.max(
                         0,
                         Math.round((performance.now() - this.latestStaticKeyframe.cachedAtPerfMs) * 1000)
@@ -859,6 +890,7 @@ export class WebRtcStreamHost {
     private maybeProbeQualityStepUp(): void {
         if (
             this.closed ||
+            this.windowMinimized ||
             this.adaptingQuality ||
             this.switchingToH264 ||
             !this.deps.onRequestQualityStepUp
@@ -969,6 +1001,7 @@ export class WebRtcStreamHost {
         this.stopHostHealthTimer();
         this.stopUpgradeCheckTimer();
         this.latestStaticKeyframe = null;
+        this.latestAudioTimestampUs = 0;
         if (this.retryTimer) {
             clearTimeout(this.retryTimer);
             this.retryTimer = null;
@@ -1201,6 +1234,7 @@ export class WebRtcStreamHost {
     }
 
     private broadcastFrame(payload: Uint8Array, isKey: boolean, timestampUs: number): void {
+        if (this.windowMinimized) return;
         this.hostFramesInWindow++;
         this.latestStaticKeyframe = isKey
             ? { payload: payload.slice(), timestampUs, cachedAtPerfMs: performance.now() }
@@ -1279,7 +1313,10 @@ export class WebRtcStreamHost {
 
     private broadcastAudio(payload: Uint8Array, timestampUs: number): void {
         if (payload.byteLength === 0 || payload.byteLength > MAX_AUDIO_PACKET_BYTES) return;
-        if (timestampUs > this.latestAudioTimestampUs) {
+        if (
+            timestampUs > this.latestAudioTimestampUs ||
+            timestampUs + 5_000_000 < this.latestAudioTimestampUs
+        ) {
             this.latestAudioTimestampUs = timestampUs;
         }
         let hasOpenAudio = false;
@@ -1355,6 +1392,7 @@ export interface WebRtcViewerDeps {
     onQualityUpgraded?: (toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset) => void;
     supportsHevc?: boolean;
     onCodecSwitched?: (codecString: string, hasBFrames?: boolean) => void;
+    onWindowStateChanged?: (minimized: boolean) => void;
     canReconnect?: () => boolean;
     reconnectDelaysMs?: readonly number[];
 }
@@ -1689,6 +1727,8 @@ export class WebRtcStreamViewer {
                     this.needKeyframe = true;
                     this.updateMeta({ activeCodec: DEFAULT_H264_CODEC });
                     this.deps.onCodecSwitched?.(DEFAULT_H264_CODEC, hasBFrames);
+                } else if (pkt[2] === DC_NOTICE_WINDOW_STATE) {
+                    this.deps.onWindowStateChanged?.(pkt[4] === 1);
                 }
                 return;
             }

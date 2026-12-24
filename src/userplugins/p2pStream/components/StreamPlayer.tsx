@@ -187,6 +187,27 @@ function viewerEntriesEqual(a: ViewerEntry[], b: ViewerEntry[]): boolean {
     );
 }
 
+function MinimizedWindowIcon() {
+    return (
+        <svg
+            width={36}
+            height={36}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={1.75}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="vc-p2p-minimized-icon"
+            aria-hidden="true"
+        >
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <line x1="3" y1="9" x2="21" y2="9" />
+            <line x1="8" y1="15" x2="16" y2="15" />
+        </svg>
+    );
+}
+
 function SpeakerIcon({ muted }: { muted: boolean }) {
     return (
         <svg width={16} height={16} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -226,6 +247,8 @@ function StreamTile({
     onThumbRef.current = onThumbnail;
     const onTimeoutRef = useRef(tile.onFirstFrameTimeout);
     onTimeoutRef.current = tile.onFirstFrameTimeout;
+    const windowMinimizedRef = useRef<boolean>(Boolean(tile.meta.windowMinimized));
+    windowMinimizedRef.current = Boolean(tile.meta.windowMinimized);
     const scalerModeRef = useRef<VideoScalerMode>(videoScalerMode);
     scalerModeRef.current = videoScalerMode;
     const renderedBridgeKeyRef = useRef<string | null>(null);
@@ -303,7 +326,9 @@ function StreamTile({
             : isValidVideoCodec(tile.meta.codec)
               ? tile.meta.codec
               : DEFAULT_HEVC_CODEC;
-    const waitingForVideoFrames = !connected && !error && Boolean(tile.webrtcViewer && rtcMeta?.state === "connected");
+    const isWindowMinimized = Boolean(tile.meta.windowMinimized);
+    const waitingForVideoFrames =
+        !connected && !error && !isWindowMinimized && Boolean(tile.webrtcViewer && rtcMeta?.state === "connected");
 
     useEffect(() => {
         if (!waitingForVideoFrames) {
@@ -520,15 +545,23 @@ function StreamTile({
         };
 
         // For Tier 1 SRT, automatically trigger silent fallback to WebRTC DC if no frame arrives in 3s
-        // (never re-arm on a mid-stream decoder reconfiguration over an already-working HTTP bridge).
-        if (!tile.isPreview && tile.tier === "tier1_ipv6_srt" && !alreadyRenderedThisBridge && onTimeoutRef.current) {
+        // (never re-arm on a mid-stream decoder reconfiguration over an already-working HTTP bridge,
+        // and defer while the host's shared application window is minimized).
+        const scheduleFirstFrameTimeout = () => {
             firstFrameTimeoutTimer = setTimeout(() => {
-                if (!closed && !loggedFirstFrame && !triggeredFallback) {
-                    triggeredFallback = true;
-                    logger.warn("Tier 1 SRT produced no frames within 3s; switching to WebRTC DataChannel.");
-                    onTimeoutRef.current?.();
+                firstFrameTimeoutTimer = null;
+                if (closed || loggedFirstFrame || triggeredFallback) return;
+                if (windowMinimizedRef.current) {
+                    scheduleFirstFrameTimeout();
+                    return;
                 }
+                triggeredFallback = true;
+                logger.warn("Tier 1 SRT produced no frames within 3s; switching to WebRTC DataChannel.");
+                onTimeoutRef.current?.();
             }, TIER1_FIRST_FRAME_TIMEOUT_MS);
+        };
+        if (!tile.isPreview && tile.tier === "tier1_ipv6_srt" && !alreadyRenderedThisBridge && onTimeoutRef.current) {
+            scheduleFirstFrameTimeout();
         }
 
         const emitStreamHealth = (flushNow: boolean) => {
@@ -1008,8 +1041,13 @@ function StreamTile({
     const tierBadge = formatTierLabel(effectiveTier, rtcMeta?.state);
     const tierBadgeClass = tierClassName(effectiveTier);
     const initialFpsLabel = tile.meta.fps === DYNAMIC_FPS ? "VFR" : `${tile.meta.fps}FPS`;
-    const qualityText =
-        heightP > 0 ? `${heightP}P ${fps > 0 ? `${fps}FPS` : initialFpsLabel}` : "CONNECTING...";
+    const qualityText = isWindowMinimized
+        ? heightP > 0
+            ? `${heightP}P · PAUSED`
+            : "PAUSED"
+        : heightP > 0
+          ? `${heightP}P ${fps > 0 ? `${fps}FPS` : initialFpsLabel}`
+          : "CONNECTING...";
     const hostHasAudio = tile.meta.hasAudio !== false;
     const volumeTitle = audioState.deaf
         ? "Deafened in Discord — undeafen to hear stream audio"
@@ -1148,7 +1186,23 @@ function StreamTile({
                 </div>
             )}
 
-            {!connected && !error && rtcMeta?.state !== "reconnecting" && (
+            {isWindowMinimized && !error && rtcMeta?.state !== "reconnecting" && (
+                <div className="vc-p2p-tile-center">
+                    <MinimizedWindowIcon />
+                    <Text size="sm" weight="semibold">
+                        {tile.isPreview
+                            ? "Shared app is minimized"
+                            : `${tile.meta.streamerName} minimized the shared app`}
+                    </Text>
+                    <Text size="xs" style={{ opacity: 0.78 }}>
+                        {tile.isPreview
+                            ? "Restore the window to resume streaming."
+                            : "The stream will resume automatically when they bring it back up."}
+                    </Text>
+                </div>
+            )}
+
+            {!connected && !error && !isWindowMinimized && rtcMeta?.state !== "reconnecting" && (
                 <div className="vc-p2p-tile-center">
                     <div className="vc-p2p-spinner" />
                     <Text size="sm" weight="medium">

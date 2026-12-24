@@ -281,6 +281,45 @@ export function computeScaledDimensions(
     return { width: cap.width, height: cap.height, scaled: true };
 }
 
+/**
+ * Computes the even target encoded dimensions for a live window given its DPI-aware client rect.
+ * Returns `null` when minimized or smaller than 64×64.
+ */
+export function computeWindowTargetDimensions(
+    clientWidth: number | undefined,
+    clientHeight: number | undefined,
+    preset: StreamResolutionPreset
+): { width: number; height: number } | null {
+    if (
+        typeof clientWidth !== "number" ||
+        typeof clientHeight !== "number" ||
+        !Number.isFinite(clientWidth) ||
+        !Number.isFinite(clientHeight) ||
+        clientWidth < 64 ||
+        clientHeight < 64
+    ) {
+        return null;
+    }
+    if (preset === "native") {
+        return {
+            width: Math.max(2, Math.floor(clientWidth / 2) * 2),
+            height: Math.max(2, Math.floor(clientHeight / 2) * 2),
+        };
+    }
+    const scaled = computeScaledDimensions(clientWidth, clientHeight, preset);
+    return scaled ? { width: scaled.width, height: scaled.height } : null;
+}
+
+/** Returns true when a window resize changes target encoded dimensions by at least 4 px on either axis. */
+export function shouldRelaunchForWindowResize(
+    prev: { width: number; height: number } | null,
+    next: { width: number; height: number } | null
+): boolean {
+    if (!next) return false;
+    if (!prev) return true;
+    return Math.abs(next.width - prev.width) >= 4 || Math.abs(next.height - prev.height) >= 4;
+}
+
 export const QUALITY_LABELS: Record<StreamQualityPreset, string> = {
     very_low: "Very Low (4 Mbps)",
     low: "Low (7 Mbps)",
@@ -448,6 +487,7 @@ export interface CaptureSource {
     refreshRate?: number;
     bounds?: CaptureBounds;
     primary?: boolean;
+    minimized?: boolean;
     thumbnailDataUrl: string | null;
     appIconDataUrl: string | null;
 }
@@ -472,6 +512,8 @@ export interface StreamMeta {
     latencyMode?: StreamLatencyMode;
     /** True when the host's active encoder is emitting bidirectional B-frames (e.g. Max Fidelity on supported GPUs). */
     hasBFrames?: boolean;
+    /** True when the host's shared application window is currently minimized. */
+    windowMinimized?: boolean;
     /** True when the streamer has a global unicast IPv6 address capable of Tier 1 SRT Rendezvous. */
     hasIpv6?: boolean;
     hasAudio?: boolean;
@@ -553,6 +595,7 @@ export interface EngineStatus {
     quality?: StreamQualityPreset;
     initialQuality?: StreamQualityPreset;
     videoCodec?: VideoCodecKind;
+    windowMinimized?: boolean;
 }
 
 export interface StartStreamOptions {

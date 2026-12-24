@@ -11,6 +11,7 @@ import os from "node:os";
 import { ensureAudioHelper, resolveAudioHelper } from "./audioHelperManager";
 import {
     buildCaptureArgs as buildCaptureArgsFromOpts,
+    canUseBFrames,
     type CaptureBackendKind,
     estimateAudioLeadOffsetMs,
     resolveActiveEncoderName,
@@ -51,6 +52,7 @@ import {
     type CaptureSourceKind,
     type CodecSwitchResult,
     computeScaledDimensions,
+    computeWindowTargetDimensions,
     type ConcreteEncoderKind,
     DEFAULT_AUDIO_BITRATE_KBPS,
     DEFAULT_H264_CODEC,
@@ -83,6 +85,7 @@ import {
     type QualityStepDownResult,
     type RawEncryptedStreamRecord,
     sanitizeViewerIds,
+    shouldRelaunchForWindowResize,
     type StartStreamOptions,
     type StreamLatencyMode,
     type StreamMeta,
@@ -104,6 +107,11 @@ import {
     signalingFetch,
     waitForAccept,
 } from "./signalingClient";
+import {
+    startWin32WindowWatcher,
+    type Win32WindowState,
+    type Win32WindowWatcherHandle,
+} from "./win32WindowWatcher";
 
 export { detectOutboundIpv6, tryDetectOutboundIpv6 };
 
@@ -155,6 +163,9 @@ export class P2PStreamEngine {
     private initialBroadcastQuality: StreamQualityPreset | null = null;
     private broadcastVideoCodec: VideoCodecKind = "hevc";
     private broadcastHasBFrames = false;
+    private broadcastWindowMinimized = false;
+    private windowWatcher: Win32WindowWatcherHandle | null = null;
+    private windowResizeTimer: ReturnType<typeof setTimeout> | null = null;
     private relaunchCaptureForQuality: ((nextQuality: StreamQualityPreset) => void) | null = null;
     private relaunchCaptureForCodec: ((nextCodec: VideoCodecKind) => void) | null = null;
     private broadcastCaptureBackend: CaptureBackendKind | null = null;
@@ -263,6 +274,7 @@ export class P2PStreamEngine {
             quality: this.broadcastQuality ?? undefined,
             initialQuality: this.initialBroadcastQuality ?? undefined,
             videoCodec: this.broadcastActive ? this.broadcastVideoCodec : undefined,
+            windowMinimized: this.broadcastActive ? this.broadcastWindowMinimized : undefined,
         };
     }
 
@@ -537,7 +549,75 @@ export class P2PStreamEngine {
                 opts.resolution === "4k"
                     ? opts.resolution
                     : "native";
-            const scaledTarget = computeScaledDimensions(opts.sourceWidth, opts.sourceHeight, resolutionPreset);
+            let currentSourceWidth = opts.sourceWidth;
+            let currentSourceHeight = opts.sourceHeight;
+            let activeTargetDims = computeWindowTargetDimensions(currentSourceWidth, currentSourceHeight, resolutionPreset);
+            let activeCaptureScaled = Boolean(
+                computeScaledDimensions(currentSourceWidth, currentSourceHeight, resolutionPreset)?.scaled
+            );
+            let handleWindowStateChange: ((st: Win32WindowState) => void) | null = null;
+            let latestStartupWindowState: Win32WindowState | null = null;
+            const handleWatcherUnexpectedExit = () => {
+                if (gen !== this.broadcastGen || !this.broadcastActive) return;
+                this.windowWatcher = null;
+                if (this.broadcastWindowMinimized) {
+                    this.broadcastWindowMinimized = false;
+                    if (this.broadcastMeta) {
+                        this.broadcastMeta = { ...this.broadcastMeta, windowMinimized: undefined };
+                    }
+                    handleWindowStateChange?.({ exists: true, minimized: false, width: currentSourceWidth ?? 1280, height: currentSourceHeight ?? 720 });
+                }
+            };
+
+            if (process.platform === "win32" && sourceKind === "window" && windowHwnd && !this.callbacks.captureInputOverride) {
+                const watcher = startWin32WindowWatcher(
+                    windowHwnd,
+                    st => {
+                        if (gen !== this.broadcastGen) return;
+                        if (handleWindowStateChange) {
+                            handleWindowStateChange(st);
+                        } else {
+                            latestStartupWindowState = st;
+                        }
+                    },
+                    handleWatcherUnexpectedExit
+                );
+                if (watcher) {
+                    this.windowWatcher = watcher;
+                    const initialState = await watcher.initialState;
+                    if (gen !== this.broadcastGen) {
+                        await watcher.stop();
+                        throw new Error("Session cancelled.");
+                    }
+                    if (initialState) {
+                        if (!initialState.exists) {
+                            throw new Error(
+                                "Could not capture the selected window (it may have been closed). Try sharing another window or screen."
+                            );
+                        }
+                        const initiallyMinimized =
+                            initialState.minimized || initialState.width < 64 || initialState.height < 64;
+                        if (initiallyMinimized) {
+                            this.broadcastWindowMinimized = true;
+                            activeTargetDims = null;
+                        } else {
+                            this.broadcastWindowMinimized = false;
+                            currentSourceWidth = initialState.width;
+                            currentSourceHeight = initialState.height;
+                            activeTargetDims = computeWindowTargetDimensions(
+                                currentSourceWidth,
+                                currentSourceHeight,
+                                resolutionPreset
+                            );
+                            activeCaptureScaled = Boolean(
+                                computeScaledDimensions(currentSourceWidth, currentSourceHeight, resolutionPreset)?.scaled
+                            );
+                        }
+                    }
+                }
+            }
+
+            const scaledTarget = computeScaledDimensions(currentSourceWidth, currentSourceHeight, resolutionPreset);
             const latencyMode: StreamLatencyMode =
                 opts.latencyMode === "low_latency" ? "low_latency" : "max_fidelity";
             const srtLatencyUs = latencyMode === "max_fidelity" ? SRT_LATENCY_FIDELITY_US : SRT_LATENCY_LOW_US;
@@ -648,8 +728,8 @@ export class P2PStreamEngine {
                     monitorBounds: opts.monitorBounds,
                     videoCodec: effectiveCodec,
                     resolution: resolutionPreset,
-                    sourceWidth: opts.sourceWidth,
-                    sourceHeight: opts.sourceHeight,
+                    sourceWidth: currentSourceWidth,
+                    sourceHeight: currentSourceHeight,
                     monitorRefreshRate,
                 });
                 currentAudioLeadOffsetMs = estimateAudioLeadOffsetMs(encoder, effectiveCodec, fps, hasBFrames, caps);
@@ -696,7 +776,7 @@ export class P2PStreamEngine {
                 let tsResidual: Buffer = Buffer.alloc(0);
                 let gotVideoData = false;
                 proc.stdout!.on("data", (chunk: Buffer) => {
-                    if (this.captureProc !== proc || gen !== this.broadcastGen) return;
+                    if (this.captureProc !== proc || gen !== this.broadcastGen || this.broadcastWindowMinimized) return;
                     let buf: Buffer = tsResidual.length > 0 ? Buffer.concat([tsResidual, chunk]) : chunk;
 
                     // Ensure alignment to 188-byte MPEG-TS packet sync boundary (`0x47` verified across 2 packets when available)
@@ -798,10 +878,36 @@ export class P2PStreamEngine {
                 proc.once("exit", code => {
                     if (this.captureProc !== proc || gen !== this.broadcastGen) return;
                     if (!this.broadcastActive) return;
+                    if (this.broadcastWindowMinimized) {
+                        this.captureProc = null;
+                        activeCapture = null;
+                        return;
+                    }
 
                     const stderrTail = spawned.getStderrTail();
                     if (isWgcWindowGone(backend, stderrTail)) {
                         pendingRecoveryReason = null;
+                        if (this.windowWatcher) {
+                            this.captureProc = null;
+                            activeCapture = null;
+                            this.captureRecoveryTimer = setTimeout(() => {
+                                this.captureRecoveryTimer = null;
+                                if (gen !== this.broadcastGen || !this.broadcastActive || this.broadcastWindowMinimized) {
+                                    return;
+                                }
+                                if (hadAnyVideoData) {
+                                    this.setLastError(null);
+                                } else {
+                                    this.setLastError(
+                                        "Could not capture the selected window (it may be minimized, protected, or closed). Try sharing the screen instead.",
+                                        "streamer"
+                                    );
+                                }
+                                void this.stopStreaming();
+                            }, 600);
+                            this.captureRecoveryTimer.unref?.();
+                            return;
+                        }
                         if (hadAnyVideoData) {
                             // Captured window closed during an active broadcast — stop cleanly without a critical crash error.
                             this.setLastError(null);
@@ -821,7 +927,7 @@ export class P2PStreamEngine {
                             pendingRecoveryReason = "ddagrab_recovered";
                             this.captureRecoveryTimer = setTimeout(() => {
                                 this.captureRecoveryTimer = null;
-                                if (gen === this.broadcastGen && this.broadcastActive) {
+                                if (gen === this.broadcastGen && this.broadcastActive && !this.broadcastWindowMinimized) {
                                     activeCapture = launchCapture("ddagrab");
                                 }
                             }, 350);
@@ -833,7 +939,7 @@ export class P2PStreamEngine {
                             this.captureFallbackReason = "ddagrab_to_gfxcapture";
                             this.captureRecoveryTimer = setTimeout(() => {
                                 this.captureRecoveryTimer = null;
-                                if (gen === this.broadcastGen && this.broadcastActive) {
+                                if (gen === this.broadcastGen && this.broadcastActive && !this.broadcastWindowMinimized) {
                                     activeCapture = launchCapture("gfxcapture");
                                 }
                             }, 150);
@@ -845,7 +951,7 @@ export class P2PStreamEngine {
                         pendingRecoveryReason = "gfxcapture_recovered";
                         this.captureRecoveryTimer = setTimeout(() => {
                             this.captureRecoveryTimer = null;
-                            if (gen === this.broadcastGen && this.broadcastActive) {
+                            if (gen === this.broadcastGen && this.broadcastActive && !this.broadcastWindowMinimized) {
                                 activeCapture = launchCapture("gfxcapture");
                             }
                         }, 500);
@@ -863,7 +969,8 @@ export class P2PStreamEngine {
                 return spawned;
             };
 
-            let activeCapture = launchCapture(initialBackend);
+            let activeCapture: { proc: ChildProcess; getStderrTail: () => string } | null =
+                this.broadcastWindowMinimized ? null : launchCapture(initialBackend);
 
             if (audioEnabled && injector) {
                 const audioInputArgs = this.callbacks.audioInputOverride
@@ -1038,6 +1145,7 @@ export class P2PStreamEngine {
                     resolutionPreset,
                     latencyMode,
                     hasBFrames: this.broadcastHasBFrames,
+                    ...(this.broadcastWindowMinimized ? { windowMinimized: true } : {}),
                     hasIpv6: canUseSrt,
                     hasAudio: audioEnabled,
                     audioCodec: audioEnabled ? "opus" : undefined,
@@ -1092,10 +1200,19 @@ export class P2PStreamEngine {
             this.activeGuildKeys = guildKeys;
             this.activeStreamerSecret = streamerSecret;
 
+            const isPendingStartupMinimized = () =>
+                Boolean(
+                    latestStartupWindowState &&
+                        latestStartupWindowState.exists &&
+                        (latestStartupWindowState.minimized ||
+                            latestStartupWindowState.width < 64 ||
+                            latestStartupWindowState.height < 64)
+                );
+
             try {
                 await announce();
             } catch (announceErr) {
-                if (activeCapture.proc.exitCode !== null || activeCapture.proc.signalCode !== null) {
+                if (activeCapture && (activeCapture.proc.exitCode !== null || activeCapture.proc.signalCode !== null)) {
                     throw new Error(
                         formatStartupExitError(this.broadcastCaptureBackend, activeCapture.proc.exitCode, activeCapture.getStderrTail())
                     );
@@ -1104,6 +1221,7 @@ export class P2PStreamEngine {
             }
             if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
             if (
+                activeCapture &&
                 this.broadcastCaptureBackend === "ddagrab" &&
                 (activeCapture.proc.exitCode !== null || activeCapture.proc.signalCode !== null) &&
                 caps.hasGfxcapture
@@ -1113,10 +1231,16 @@ export class P2PStreamEngine {
                 await new Promise(resolve => setTimeout(resolve, 150));
                 if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
             }
-            if (activeCapture.proc.exitCode !== null || activeCapture.proc.signalCode !== null) {
-                throw new Error(
-                    formatStartupExitError(this.broadcastCaptureBackend, activeCapture.proc.exitCode, activeCapture.getStderrTail())
-                );
+            if (activeCapture && (activeCapture.proc.exitCode !== null || activeCapture.proc.signalCode !== null)) {
+                if (isPendingStartupMinimized()) {
+                    this.broadcastWindowMinimized = true;
+                    this.captureProc = null;
+                    activeCapture = null;
+                } else {
+                    throw new Error(
+                        formatStartupExitError(this.broadcastCaptureBackend, activeCapture.proc.exitCode, activeCapture.getStderrTail())
+                    );
+                }
             }
 
             this.broadcastActive = true;
@@ -1124,6 +1248,20 @@ export class P2PStreamEngine {
             this.broadcastSrtLatencyUs = srtLatencyUs;
             this.ipv6 = ipv6;
             this.broadcastMeta = buildMeta();
+            const killCaptureIfRunning = () => {
+                if (this.captureRecoveryTimer) {
+                    clearTimeout(this.captureRecoveryTimer);
+                    this.captureRecoveryTimer = null;
+                }
+                if (this.captureProc && this.captureProc.exitCode === null) {
+                    const prevProc = this.captureProc;
+                    this.captureProc = null;
+                    void killProcessTree(prevProc, false);
+                } else {
+                    this.captureProc = null;
+                }
+                activeCapture = null;
+            };
             this.relaunchCaptureForQuality = (nextQuality: StreamQualityPreset) => {
                 if (gen !== this.broadcastGen || !this.broadcastActive) return;
                 pendingRecoveryReason = null;
@@ -1132,7 +1270,11 @@ export class P2PStreamEngine {
                 if (this.broadcastMeta) {
                     this.broadcastMeta = { ...this.broadcastMeta, quality: nextQuality };
                 }
-                activeCapture = launchCapture(this.broadcastCaptureBackend ?? initialBackend, nextQuality);
+                if (this.broadcastWindowMinimized) {
+                    killCaptureIfRunning();
+                } else {
+                    activeCapture = launchCapture(this.broadcastCaptureBackend ?? initialBackend, nextQuality);
+                }
                 void announce().catch(() => {});
             };
             this.relaunchCaptureForCodec = (nextCodec: VideoCodecKind) => {
@@ -1141,7 +1283,13 @@ export class P2PStreamEngine {
                 currentVideoCodec = nextCodec;
                 this.broadcastVideoCodec = nextCodec;
                 this.previewBridge?.clearStaticKeyframe();
-                activeCapture = launchCapture(this.broadcastCaptureBackend ?? initialBackend, currentQuality, nextCodec);
+                if (this.broadcastWindowMinimized) {
+                    const effectiveBackend = this.broadcastCaptureBackend ?? initialBackend;
+                    this.broadcastHasBFrames = canUseBFrames(encoder, nextCodec, latencyMode, caps, effectiveBackend, fps);
+                    killCaptureIfRunning();
+                } else {
+                    activeCapture = launchCapture(this.broadcastCaptureBackend ?? initialBackend, currentQuality, nextCodec);
+                }
                 if (this.broadcastMeta) {
                     this.broadcastMeta = {
                         ...this.broadcastMeta,
@@ -1157,6 +1305,94 @@ export class P2PStreamEngine {
                 }
                 void announce().catch(() => {});
             };
+
+            handleWindowStateChange = (st: Win32WindowState) => {
+                if (gen !== this.broadcastGen || !this.broadcastActive) return;
+                if (!st.exists) {
+                    if (this.windowResizeTimer) {
+                        clearTimeout(this.windowResizeTimer);
+                        this.windowResizeTimer = null;
+                    }
+                    this.setLastError(null);
+                    void this.stopStreaming();
+                    return;
+                }
+                const isMin = st.minimized || st.width < 64 || st.height < 64;
+                if (isMin) {
+                    if (this.windowResizeTimer) {
+                        clearTimeout(this.windowResizeTimer);
+                        this.windowResizeTimer = null;
+                    }
+                    if (!this.broadcastWindowMinimized) {
+                        this.broadcastWindowMinimized = true;
+                        killCaptureIfRunning();
+                        this.previewBridge?.clearStaticKeyframe();
+                        if (this.broadcastMeta) {
+                            this.broadcastMeta = { ...this.broadcastMeta, windowMinimized: true };
+                        }
+                        void announce().catch(() => {});
+                    }
+                    return;
+                }
+
+                const wasMinimized = this.broadcastWindowMinimized;
+                if (wasMinimized) {
+                    this.broadcastWindowMinimized = false;
+                    if (this.broadcastMeta) {
+                        this.broadcastMeta = { ...this.broadcastMeta, windowMinimized: undefined };
+                    }
+                    void announce().catch(() => {});
+                }
+
+                // Always track the latest DPI-aware client size so quality/codec relaunches never see stale dims.
+                currentSourceWidth = st.width;
+                currentSourceHeight = st.height;
+                const nextScaled = Boolean(computeScaledDimensions(st.width, st.height, resolutionPreset)?.scaled);
+                const nextTarget = computeWindowTargetDimensions(st.width, st.height, resolutionPreset);
+                const gdigrabScaleFlipped =
+                    (this.broadcastCaptureBackend ?? initialBackend) === "gdigrab" &&
+                    nextScaled !== activeCaptureScaled;
+                const needLaunch =
+                    !this.captureProc ||
+                    this.captureProc.exitCode !== null ||
+                    gdigrabScaleFlipped ||
+                    shouldRelaunchForWindowResize(activeTargetDims, nextTarget);
+                if (this.windowResizeTimer) {
+                    clearTimeout(this.windowResizeTimer);
+                    this.windowResizeTimer = null;
+                }
+                if (needLaunch && nextTarget) {
+                    const delayMs = wasMinimized ? 250 : 800;
+                    const targetW = st.width;
+                    const targetH = st.height;
+                    this.windowResizeTimer = setTimeout(() => {
+                        this.windowResizeTimer = null;
+                        if (gen !== this.broadcastGen || !this.broadcastActive || this.broadcastWindowMinimized) return;
+                        const stillNeedsLaunch =
+                            !this.captureProc ||
+                            this.captureProc.exitCode !== null ||
+                            ((this.broadcastCaptureBackend ?? initialBackend) === "gdigrab" &&
+                                nextScaled !== activeCaptureScaled) ||
+                            shouldRelaunchForWindowResize(activeTargetDims, nextTarget);
+                        if (!stillNeedsLaunch) return;
+                        currentSourceWidth = targetW;
+                        currentSourceHeight = targetH;
+                        activeTargetDims = nextTarget;
+                        activeCaptureScaled = nextScaled;
+                        pendingRecoveryReason = null;
+                        this.previewBridge?.clearStaticKeyframe();
+                        activeCapture = launchCapture(this.broadcastCaptureBackend ?? initialBackend);
+                        void announce().catch(() => {});
+                    }, delayMs);
+                    this.windowResizeTimer.unref?.();
+                }
+            };
+
+            if (latestStartupWindowState) {
+                const pendingState = latestStartupWindowState;
+                latestStartupWindowState = null;
+                handleWindowStateChange(pendingState);
+            }
 
             const syncBroadcastMetaViewers = () => {
                 if (!this.broadcastMeta) return;
@@ -1598,8 +1834,8 @@ export class P2PStreamEngine {
             return;
         }
 
-        // Tier 1: Direct IPv6 SRT Rendezvous
-        if (!this.ipv6 || !this.ffmpegCaps?.hasLibsrt || !isGlobalUnicastIpv6(join.ipv6, allowLoopback)) {
+        // Tier 1: Direct IPv6 SRT Rendezvous (skip while minimized so relayProc never wedges waiting on pipe:0)
+        if (this.broadcastWindowMinimized || !this.ipv6 || !this.ffmpegCaps?.hasLibsrt || !isGlobalUnicastIpv6(join.ipv6, allowLoopback)) {
             return;
         }
         if (this.seenJoinNonces.has(join.joinNonce)) return;
@@ -1976,6 +2212,15 @@ export class P2PStreamEngine {
             clearTimeout(this.captureRecoveryTimer);
             this.captureRecoveryTimer = null;
         }
+        if (this.windowResizeTimer) {
+            clearTimeout(this.windowResizeTimer);
+            this.windowResizeTimer = null;
+        }
+        if (this.windowWatcher) {
+            const watcher = this.windowWatcher;
+            this.windowWatcher = null;
+            kills.push(watcher.stop(syncKill));
+        }
         if (this.viewerAnnounceTimer) {
             clearTimeout(this.viewerAnnounceTimer);
             this.viewerAnnounceTimer = null;
@@ -2124,6 +2369,7 @@ export class P2PStreamEngine {
         this.initialBroadcastQuality = null;
         this.broadcastVideoCodec = "hevc";
         this.broadcastHasBFrames = false;
+        this.broadcastWindowMinimized = false;
         this.relaunchCaptureForQuality = null;
         this.relaunchCaptureForCodec = null;
         if (this.viewerAnnounceTimer) {

@@ -247,6 +247,8 @@ const lastKnownWatchedEncoder = new Map<string, string>();
 const lastKnownWatchedCodec = new Map<string, string>();
 const lastKnownWatchedViewerIds = new Map<string, string[]>();
 const lastKnownWatchedHasBFrames = new Map<string, boolean>();
+const lastKnownWatchedWindowMinimized = new Map<string, boolean>();
+const lastDcWindowStateAt = new Map<string, number>();
 const notifiedCodecFallback = new Set<string>();
 let cachedHevcDecodeSupport: boolean | null = null;
 
@@ -342,6 +344,8 @@ function clearWatchedTracking(streamId?: string): void {
         lastKnownWatchedCodec.delete(streamId);
         lastKnownWatchedViewerIds.delete(streamId);
         lastKnownWatchedHasBFrames.delete(streamId);
+        lastKnownWatchedWindowMinimized.delete(streamId);
+        lastDcWindowStateAt.delete(streamId);
         notifiedCodecFallback.delete(streamId);
         return;
     }
@@ -356,6 +360,8 @@ function clearWatchedTracking(streamId?: string): void {
     lastKnownWatchedCodec.clear();
     lastKnownWatchedViewerIds.clear();
     lastKnownWatchedHasBFrames.clear();
+    lastKnownWatchedWindowMinimized.clear();
+    lastDcWindowStateAt.clear();
     notifiedCodecFallback.clear();
 }
 
@@ -467,7 +473,15 @@ function applyLocalStatusFromEngine(s: EngineStatus): void {
         const knownCodec = lastKnownWatchedCodec.get(w.streamId);
         const knownViewers = lastKnownWatchedViewerIds.get(w.streamId);
         const knownBFrames = lastKnownWatchedHasBFrames.get(w.streamId);
-        if (knownQuality || knownEncoder || knownCodec || knownViewers || knownBFrames !== undefined) {
+        const knownWindowMinimized = lastKnownWatchedWindowMinimized.get(w.streamId);
+        if (
+            knownQuality ||
+            knownEncoder ||
+            knownCodec ||
+            knownViewers ||
+            knownBFrames !== undefined ||
+            knownWindowMinimized !== undefined
+        ) {
             w.streamMeta = {
                 ...w.streamMeta,
                 ...(knownQuality ? { quality: knownQuality } : {}),
@@ -475,6 +489,9 @@ function applyLocalStatusFromEngine(s: EngineStatus): void {
                 ...(knownCodec ? { codec: knownCodec } : {}),
                 ...(knownViewers ? { viewerIds: knownViewers.length > 0 ? knownViewers : undefined } : {}),
                 ...(knownBFrames !== undefined ? { hasBFrames: knownBFrames } : {}),
+                ...(knownWindowMinimized !== undefined
+                    ? { windowMinimized: knownWindowMinimized ? true : undefined }
+                    : {}),
             };
         }
     }
@@ -749,6 +766,7 @@ function computeStageFingerprint(channelId: string | null): string {
             t.meta.quality,
             t.meta.encoderLabel,
             t.meta.hasBFrames ?? false,
+            t.meta.windowMinimized ?? false,
             t.meta.viewerIds ?? [],
         ]),
         u: snap.unwatchedRemotes.map(r => [r.streamId, r.meta.sourceName, r.meta.viewerIds ?? []]),
@@ -1195,6 +1213,9 @@ function startWebRtcViewerTile(
     if (typeof target.meta.hasBFrames === "boolean") {
         lastKnownWatchedHasBFrames.set(target.streamId, target.meta.hasBFrames);
     }
+    if (target.meta.windowMinimized === true) {
+        lastKnownWatchedWindowMinimized.set(target.streamId, true);
+    }
     if (target.meta.viewerIds && target.meta.viewerIds.length > 0) {
         lastKnownWatchedViewerIds.set(
             target.streamId,
@@ -1263,6 +1284,17 @@ function startWebRtcViewerTile(
                 });
             }
         },
+        onWindowStateChanged: minimized => {
+            const cur = webrtcViewers.get(target.streamId);
+            if (cur?.viewer !== viewer) return;
+            lastDcWindowStateAt.set(target.streamId, Date.now());
+            lastKnownWatchedWindowMinimized.set(target.streamId, minimized);
+            const nextMin = minimized ? true : undefined;
+            if (cur.streamMeta.windowMinimized !== nextMin) {
+                cur.streamMeta = { ...cur.streamMeta, windowMinimized: nextMin };
+                syncDiscordStores();
+            }
+        },
         onRemoteEnded: () => {
             const cur = webrtcViewers.get(target.streamId);
             if (cur?.viewer !== viewer) return;
@@ -1320,7 +1352,7 @@ async function fallbackSrtToWebRtc(
     recentFallbacks.set(streamId, Date.now());
     const blockedStreamerId =
         activeTarget?.streamerId ?? target?.streamerId ?? watchedMeta?.streamerId;
-    if (blockedStreamerId) {
+    if (blockedStreamerId && !activeTarget?.meta.windowMinimized) {
         srtBlockedStreamers.set(blockedStreamerId, Date.now());
     }
     try {
@@ -1410,6 +1442,7 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
             return;
         }
         const streamerHasIpv6 = target.meta.hasIpv6 !== false;
+        const isTargetMinimized = target.meta.windowMinimized === true;
         const blockedAt = srtBlockedStreamers.get(target.streamerId);
         const srtRecentlyBlocked =
             blockedAt !== undefined && Date.now() - blockedAt < SRT_BLOCKED_TTL_MS;
@@ -1417,18 +1450,19 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
             srtBlockedStreamers.delete(target.streamerId);
         }
 
+        const useSrtTier1 =
+            viewerHasIpv6 && streamerHasIpv6 && !srtRecentlyBlocked && !isTargetMinimized;
+
         p2pTelemetry.emit({
             event: "viewer_join_started",
             role: "viewer",
             hasIpv6: viewerHasIpv6,
-            tier:
-                viewerHasIpv6 && streamerHasIpv6 && !srtRecentlyBlocked
-                    ? "tier1_ipv6_srt"
-                    : "tier2_ice_p2p",
+            tier: useSrtTier1 ? "tier1_ipv6_srt" : "tier2_ice_p2p",
         });
 
-        // Tier 1: Direct IPv6 SRT Rendezvous (only when BOTH peers have global IPv6 and SRT wasn't blocked)
-        if (viewerHasIpv6 && streamerHasIpv6 && !srtRecentlyBlocked) {
+        // Tier 1: Direct IPv6 SRT Rendezvous (only when BOTH peers have global IPv6, SRT wasn't blocked,
+        // and the host's shared window isn't currently minimized).
+        if (useSrtTier1) {
             if (!localStatus?.ffmpegReady) {
                 showToast({
                     text: "Setting up P2P engine (downloading FFmpeg 9.1 on first use)...",
@@ -1462,6 +1496,9 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
                 }
                 if (typeof target.meta.hasBFrames === "boolean") {
                     lastKnownWatchedHasBFrames.set(target.streamId, target.meta.hasBFrames);
+                }
+                if (target.meta.windowMinimized === true) {
+                    lastKnownWatchedWindowMinimized.set(target.streamId, true);
                 }
                 if (target.meta.viewerIds && target.meta.viewerIds.length > 0) {
                     lastKnownWatchedViewerIds.set(
@@ -1519,11 +1556,13 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
                 }
             }
         } else {
-            const reason = srtRecentlyBlocked
-                ? "srt_cached_blocked"
-                : !streamerHasIpv6
-                  ? "streamer_no_ipv6"
-                  : "viewer_no_ipv6";
+            const reason = isTargetMinimized
+                ? "window_minimized"
+                : srtRecentlyBlocked
+                  ? "srt_cached_blocked"
+                  : !streamerHasIpv6
+                    ? "streamer_no_ipv6"
+                    : "viewer_no_ipv6";
             p2pTelemetry.emit(
                 {
                     event: "viewer_fallback",
@@ -1755,6 +1794,25 @@ function handleChannelRemoteStreams(found: ActiveStreamInfo[], channelId: string
                 const srtWatched = localStatus?.watched.find(w => w.streamId === remote.streamId);
                 if (srtWatched && srtWatched.streamMeta.hasBFrames !== remote.meta.hasBFrames) {
                     srtWatched.streamMeta = { ...srtWatched.streamMeta, hasBFrames: remote.meta.hasBFrames };
+                }
+            }
+        }
+        {
+            const remoteMinimized = remote.meta.windowMinimized === true;
+            const recentDcWinState =
+                lastKnownWatchedWindowMinimized.has(remote.streamId) &&
+                Date.now() - (lastDcWindowStateAt.get(remote.streamId) ?? 0) < 3_000;
+            const prevMin = lastKnownWatchedWindowMinimized.get(remote.streamId) === true;
+            if (!recentDcWinState && prevMin !== remoteMinimized) {
+                lastKnownWatchedWindowMinimized.set(remote.streamId, remoteMinimized);
+                const nextMin = remoteMinimized ? true : undefined;
+                const rtcWatched = webrtcViewers.get(remote.streamId);
+                if (rtcWatched && rtcWatched.streamMeta.windowMinimized !== nextMin) {
+                    rtcWatched.streamMeta = { ...rtcWatched.streamMeta, windowMinimized: nextMin };
+                }
+                const srtWatched = localStatus?.watched.find(w => w.streamId === remote.streamId);
+                if (srtWatched && srtWatched.streamMeta.windowMinimized !== nextMin) {
+                    srtWatched.streamMeta = { ...srtWatched.streamMeta, windowMinimized: nextMin };
                 }
             }
         }
@@ -2037,6 +2095,7 @@ function handleVoiceChannelChange() {
 
             // Drain any pending Tier 2/3 WebRTC viewer SDP offers queued for our active broadcast
             if (s.streaming) {
+                webrtcHost?.setWindowMinimized(Boolean(s.windowMinimized));
                 if (s.videoCodec === "h264") {
                     notifyHostCodecSwitchedToH264();
                 }
@@ -2305,7 +2364,7 @@ async function startP2PBroadcast(params: {
                 isPublicGuildChannelForAutoPresence(targetChannelId, targetGuildId))
                 ? targetGuildId
                 : undefined;
-        await nativeApi.startStreaming({
+        const startStatus = await nativeApi.startStreaming({
             signalingUrl: latestCfg.signalingUrl,
             groupKey: resolveEffectiveGroupKey(latestCfg.groupKey, targetChannelId),
             channelId: targetChannelId,
@@ -2344,7 +2403,7 @@ async function startP2PBroadcast(params: {
         }
 
         teardownWebRtcHost();
-        ensureWebRtcHost();
+        ensureWebRtcHost()?.setWindowMinimized(Boolean(startStatus.windowMinimized));
 
         try {
             await nativeApi.startPreview();
@@ -2369,6 +2428,7 @@ async function startP2PBroadcast(params: {
             return;
         }
         applyLocalStatusFromEngine(postStartStatus);
+        ensureWebRtcHost()?.setWindowMinimized(Boolean(postStartStatus.windowMinimized));
         lastNotifiedHostCodec = postStartStatus.videoCodec ?? "hevc";
         lastLoggedEngineError = null;
         syncDiscordStores();
