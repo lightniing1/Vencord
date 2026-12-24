@@ -294,10 +294,9 @@ export function ShareModal({
     }, [availableResolutionOptions, resolution]);
 
     const isHighResWarning =
-        resolution === "1440p" ||
         resolution === "4k" ||
         (resolution === "native" &&
-            Boolean(maxMonitorDims && (maxMonitorDims.width > 1920 || maxMonitorDims.height > 1080)));
+            Boolean(maxMonitorDims && (maxMonitorDims.width >= 3840 || maxMonitorDims.height >= 2160)));
 
     const submit = (src: CaptureSource | null) => {
         if (!src || loading) return;
@@ -538,7 +537,7 @@ export function ShareModal({
 
                 {isHighResWarning && (
                     <div className="vc-p2p-res-hint">
-                        Streaming above 1080p: your PC encodes one shared stream for all viewers (no media server to re-encode per viewer). Try <strong>1080p</strong> if anyone has a slower connection or older PC.
+                        Streaming at 4K or higher: your PC encodes one shared stream for all viewers (no media server to re-encode per viewer). Try <strong>1080p</strong> or <strong>1440p</strong> if anyone has a slower connection or older PC.
                     </div>
                 )}
 

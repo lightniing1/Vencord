@@ -654,6 +654,8 @@ export class SharpVideoRenderer {
     private lastSrcW = 0;
     private lastSrcH = 0;
     private last2dVp: FitViewport | null = null;
+    private last2dSnap: HTMLCanvasElement | null = null;
+    private lastMode: VideoScaleMode = "fit";
     private contextLost = false;
     private glFailed = false;
     private disposed = false;
@@ -689,9 +691,10 @@ export class SharpVideoRenderer {
                 for (const entry of entries) {
                     if (entry.target === this.canvas) {
                         const { width, height } = entry.contentRect;
-                        if (width > 0 && height > 0) {
+                        if (width > 0 && height > 0 && (width !== this.cssW || height !== this.cssH)) {
                             this.cssW = width;
                             this.cssH = height;
+                            this.redraw(this.lastMode);
                         }
                     }
                 }
@@ -1074,6 +1077,7 @@ export class SharpVideoRenderer {
 
     draw(frame: VideoFrame, mode: VideoScaleMode = "fit"): void {
         if (this.disposed) return;
+        this.lastMode = mode;
         const srcW = frame.displayWidth;
         const srcH = frame.displayHeight;
         if (srcW <= 0 || srcH <= 0) return;
@@ -1093,6 +1097,11 @@ export class SharpVideoRenderer {
 
         if (this.ctx2d) {
             const ctx = this.ctx2d;
+            // Invalidate any prior static redraw snapshot so repeated 1:1/Fit toggles capture fresh pixels once.
+            this.last2dSnap = null;
+            // HTML5 resets 2D context state whenever canvas width/height changes in computeRenderDimensions().
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = this.isLightweight ? "medium" : "high";
             if (vp.x > 0 || vp.y > 0 || vp.width < target.width || vp.height < target.height) {
                 ctx.fillStyle = "#000000";
                 ctx.fillRect(0, 0, target.width, target.height);
@@ -1105,9 +1114,10 @@ export class SharpVideoRenderer {
         }
     }
 
-    /** Re-renders the already uploaded GPU texture or last 2D frame (used when toggling `Fit` / `1:1 Pixels` while paused/static). */
+    /** Re-renders the already uploaded GPU texture or cached 2D frame (used on `Fit` / `1:1 Pixels` toggle and resize). */
     redraw(mode: VideoScaleMode): void {
         if (this.disposed) return;
+        this.lastMode = mode;
         if (
             this.gl &&
             !this.contextLost &&
@@ -1127,31 +1137,45 @@ export class SharpVideoRenderer {
             this.ctx2d &&
             this.lastSrcW > 0 &&
             this.lastSrcH > 0 &&
-            this.last2dVp &&
             typeof document !== "undefined"
         ) {
-            const prevVp = this.last2dVp;
-            if (prevVp.width <= 0 || prevVp.height <= 0) return;
-            const snap = document.createElement("canvas");
-            snap.width = prevVp.width;
-            snap.height = prevVp.height;
-            const snapCtx = snap.getContext("2d", { alpha: false });
-            if (!snapCtx) return;
-            snapCtx.drawImage(
-                this.canvas,
-                prevVp.x,
-                prevVp.y,
-                prevVp.width,
-                prevVp.height,
-                0,
-                0,
-                prevVp.width,
-                prevVp.height
-            );
+            if (!this.last2dSnap) {
+                const prevVp = this.last2dVp;
+                if (!prevVp || prevVp.width <= 0 || prevVp.height <= 0) return;
+                const snap = document.createElement("canvas");
+                snap.width = prevVp.width;
+                snap.height = prevVp.height;
+                const snapCtx = snap.getContext("2d", { alpha: false });
+                if (!snapCtx) return;
+                snapCtx.drawImage(
+                    this.canvas,
+                    prevVp.x,
+                    prevVp.y,
+                    prevVp.width,
+                    prevVp.height,
+                    0,
+                    0,
+                    prevVp.width,
+                    prevVp.height
+                );
+                this.last2dSnap = snap;
+            }
             const { target, vp } = this.computeRenderDimensions(this.lastSrcW, this.lastSrcH, mode);
+            this.ctx2d.imageSmoothingEnabled = true;
+            this.ctx2d.imageSmoothingQuality = this.isLightweight ? "medium" : "high";
             this.ctx2d.fillStyle = "#000000";
             this.ctx2d.fillRect(0, 0, target.width, target.height);
-            this.ctx2d.drawImage(snap, 0, 0, prevVp.width, prevVp.height, vp.x, vp.y, vp.width, vp.height);
+            this.ctx2d.drawImage(
+                this.last2dSnap,
+                0,
+                0,
+                this.last2dSnap.width,
+                this.last2dSnap.height,
+                vp.x,
+                vp.y,
+                vp.width,
+                vp.height
+            );
             this.last2dVp = vp;
         }
     }
@@ -1165,6 +1189,7 @@ export class SharpVideoRenderer {
         this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);
         this.releaseGlObjects();
         this.last2dVp = null;
+        this.last2dSnap = null;
         this.gl = null;
         this.ctx2d = null;
     }
