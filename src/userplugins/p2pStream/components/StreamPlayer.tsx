@@ -9,7 +9,7 @@ import ErrorBoundary from "@components/ErrorBoundary";
 import { ScreenshareIcon } from "@components/Icons";
 import { Text } from "@components/Text";
 import { Logger } from "@utils/Logger";
-import { MediaEngineStore, React, useEffect, useRef, useState, useStateFromStores } from "@webpack/common";
+import { GuildMemberStore, MediaEngineStore, React, useEffect, useRef, UserStore, useState, useStateFromStores } from "@webpack/common";
 
 import {
     getDiscordStreamAudioState,
@@ -43,6 +43,7 @@ const logger = new Logger("P2PStream:Stage");
 export interface StageTileDescriptor {
     id: string;
     streamKey: string;
+    guildId?: string | null;
     playerUrl?: string;
     playerToken?: string;
     webrtcViewer?: WebRtcStreamViewer;
@@ -56,6 +57,7 @@ export interface StageTileDescriptor {
 export interface P2PStageSnapshot {
     tiles: StageTileDescriptor[];
     unwatchedRemotes: ActiveStreamInfo[];
+    guildId?: string | null;
 }
 
 export interface P2PStageGridProps {
@@ -135,6 +137,51 @@ function tierClassName(tier: TransportTier): string {
     return "vc-p2p-tier-pill";
 }
 
+function EyeIcon() {
+    return (
+        <svg width={13} height={13} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 5C6.5 5 2 9.4 1 12c1 2.6 5.5 7 11 7s10-4.4 11-7c-1-2.6-5.5-7-11-7zm0 11.5A4.5 4.5 0 1 1 12 7.5a4.5 4.5 0 0 1 0 9zm0-7a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z" />
+        </svg>
+    );
+}
+
+interface ViewerEntry {
+    id: string;
+    name: string;
+    avatarUrl: string | null;
+    isSelf: boolean;
+}
+
+function resolveViewerEntries(
+    viewerIds: readonly string[],
+    guildId: string | null | undefined,
+    currentUserId: string | undefined
+): ViewerEntry[] {
+    return viewerIds.map(id => {
+        const user = UserStore.getUser(id);
+        const nick = guildId ? GuildMemberStore.getNick(guildId, id) : null;
+        const name = nick || user?.globalName || user?.username || "Viewer";
+        const avatarUrl =
+            typeof user?.getAvatarURL === "function"
+                ? user.getAvatarURL(guildId ?? undefined, 32)
+                : null;
+        return { id, name, avatarUrl, isSelf: Boolean(currentUserId && id === currentUserId) };
+    });
+}
+
+function viewerEntriesEqual(a: ViewerEntry[], b: ViewerEntry[]): boolean {
+    return (
+        a.length === b.length &&
+        a.every(
+            (item, i) =>
+                item.id === b[i].id &&
+                item.name === b[i].name &&
+                item.avatarUrl === b[i].avatarUrl &&
+                item.isSelf === b[i].isSelf
+        )
+    );
+}
+
 function SpeakerIcon({ muted }: { muted: boolean }) {
     return (
         <svg width={16} height={16} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -194,6 +241,14 @@ function StreamTile({
         () => getDiscordStreamAudioState(tile.meta.streamerId),
         [tile.meta.streamerId],
         (a, b) => a.volume === b.volume && a.muted === b.muted && a.deaf === b.deaf
+    );
+    const viewerIds = tile.meta.viewerIds ?? [];
+    const viewerIdsKey = viewerIds.join(",");
+    const viewers = useStateFromStores(
+        [UserStore, GuildMemberStore],
+        () => resolveViewerEntries(viewerIds, tile.guildId, UserStore.getCurrentUser()?.id),
+        [viewerIdsKey, tile.guildId],
+        viewerEntriesEqual
     );
 
     useEffect(() => {
@@ -1001,6 +1056,15 @@ function StreamTile({
                         <span className="vc-p2p-stats-value">
                             {`Net: ${tile.webrtcViewer?.droppedFramesCount ?? 0} · Dec: ${activeStats.decodeDrops} (q: ${activeStats.decodeQueueSize}) · Rec: ${activeStats.recoveries}`}
                         </span>
+                        <span className="vc-p2p-stats-label">Viewers</span>
+                        <span
+                            className="vc-p2p-stats-value"
+                            title={viewers.length > 0 ? viewers.map(v => (v.isSelf ? `${v.name} (You)` : v.name)).join(", ") : "No viewers yet"}
+                        >
+                            {viewers.length > 0
+                                ? `${viewers.length} · ${viewers.map(v => (v.isSelf ? `${v.name} (You)` : v.name)).join(", ")}`
+                                : "0"}
+                        </span>
                     </div>
                 </div>
             )}
@@ -1051,6 +1115,67 @@ function StreamTile({
             )}
 
             <div className="vc-p2p-tile-top-right">
+                {(viewers.length > 0 || tile.isPreview) && (
+                    <div
+                        className="vc-p2p-viewers-wrap"
+                        tabIndex={0}
+                        aria-label={viewers.length > 0 ? `${viewers.length} watching` : "No viewers yet"}
+                        onClick={e => e.stopPropagation()}
+                        onDoubleClick={e => e.stopPropagation()}
+                    >
+                        <span className="vc-p2p-viewers-pill">
+                            <EyeIcon />
+                            <span>{viewers.length}</span>
+                            {viewers.length > 0 && (
+                                <span className="vc-p2p-viewer-avatar-stack">
+                                    {viewers.slice(0, 3).map(v =>
+                                        v.avatarUrl ? (
+                                            <img
+                                                key={v.id}
+                                                className="vc-p2p-viewer-avatar"
+                                                src={v.avatarUrl}
+                                                alt=""
+                                                onError={e => {
+                                                    e.currentTarget.style.display = "none";
+                                                }}
+                                            />
+                                        ) : null
+                                    )}
+                                </span>
+                            )}
+                        </span>
+                        <div className="vc-p2p-viewers-popover">
+                            <div className="vc-p2p-viewers-popover-header">
+                                {viewers.length > 0 ? `Watching (${viewers.length})` : "No viewers yet"}
+                            </div>
+                            {viewers.length > 0 ? (
+                                viewers.map(v => (
+                                    <div key={v.id} className="vc-p2p-viewers-popover-row">
+                                        {v.avatarUrl ? (
+                                            <img
+                                                className="vc-p2p-viewers-popover-avatar"
+                                                src={v.avatarUrl}
+                                                alt=""
+                                                onError={e => {
+                                                    e.currentTarget.style.display = "none";
+                                                }}
+                                            />
+                                        ) : (
+                                            <span className="vc-p2p-viewers-popover-avatar vc-p2p-viewers-popover-avatar-fallback">
+                                                {v.name.slice(0, 1).toUpperCase()}
+                                            </span>
+                                        )}
+                                        <span className="vc-p2p-viewers-popover-name">
+                                            {v.isSelf ? `${v.name} (You)` : v.name}
+                                        </span>
+                                    </div>
+                                ))
+                            ) : (
+                                <div className="vc-p2p-viewers-popover-empty">Waiting for viewers to join</div>
+                            )}
+                        </div>
+                    </div>
+                )}
                 <span className={tierBadgeClass}>{tierBadge}</span>
                 <span className="vc-p2p-quality-pill">{qualityText}</span>
                 <span className="vc-p2p-badge">{tile.isPreview ? "LIVE · YOU" : "LIVE"}</span>
@@ -1204,6 +1329,40 @@ function P2PStageGridInner({
     }, [channelId, getSnapshot, subscribe]);
 
     const { tiles, unwatchedRemotes } = snapshot;
+    const chipGuildId = snapshot.guildId ?? tiles[0]?.guildId ?? null;
+    const unwatchedViewerKey = unwatchedRemotes
+        .map(s => `${s.streamId}:${(s.meta.viewerIds ?? []).join(",")}`)
+        .join("|");
+    const unwatchedViewerNames = useStateFromStores(
+        [UserStore, GuildMemberStore],
+        () => {
+            const out: Record<string, string[]> = {};
+            const selfId = UserStore.getCurrentUser()?.id;
+            for (const s of unwatchedRemotes) {
+                const ids = s.meta.viewerIds ?? [];
+                if (ids.length > 0) {
+                    out[s.streamId] = resolveViewerEntries(ids, chipGuildId, selfId).map(v =>
+                        v.isSelf ? `${v.name} (You)` : v.name
+                    );
+                }
+            }
+            return out;
+        },
+        [unwatchedViewerKey, chipGuildId],
+        (a, b) => {
+            const aKeys = Object.keys(a);
+            const bKeys = Object.keys(b);
+            return (
+                aKeys.length === bKeys.length &&
+                aKeys.every(
+                    k =>
+                        b[k] !== undefined &&
+                        a[k].length === b[k].length &&
+                        a[k].every((name, i) => name === b[k][i])
+                )
+            );
+        }
+    );
 
     useEffect(() => {
         if (focusedId && (tiles.length <= 1 || !tiles.some(t => t.id === focusedId))) {
@@ -1269,6 +1428,7 @@ function P2PStageGridInner({
                 <div className="vc-p2p-stage-unwatched">
                     {unwatchedRemotes.map(stream => {
                         const isConnecting = connectingIds.has(stream.streamId);
+                        const viewerNames = unwatchedViewerNames[stream.streamId];
                         return (
                             <button
                                 key={stream.streamId}
@@ -1299,6 +1459,15 @@ function P2PStageGridInner({
                                     {stream.meta.streamerName}
                                     {stream.meta.sourceName ? ` · ${stream.meta.sourceName}` : ""}
                                 </span>
+                                {viewerNames && viewerNames.length > 0 && (
+                                    <span
+                                        className="vc-p2p-watch-chip-viewers"
+                                        title={`Watching: ${viewerNames.join(", ")}`}
+                                    >
+                                        <EyeIcon />
+                                        <span>{viewerNames.length}</span>
+                                    </span>
+                                )}
                             </button>
                         );
                     })}

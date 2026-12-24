@@ -81,6 +81,7 @@ import {
     QUALITY_RANK,
     type QualityStepDownResult,
     type RawEncryptedStreamRecord,
+    sanitizeViewerIds,
     type StartStreamOptions,
     type StreamLatencyMode,
     type StreamMeta,
@@ -178,6 +179,9 @@ export class P2PStreamEngine {
     private audioEncodeProc: ChildProcess | null = null;
     private mpegtsAudioInjector: MpegTsAudioInjector | null = null;
     private readonly viewerRelays = new Map<string, ViewerRelay>();
+    private webrtcViewerIds: string[] = [];
+    private viewerAnnounceTimer: ReturnType<typeof setTimeout> | null = null;
+    private triggerViewerAnnounce: (() => void) | null = null;
     private readonly reservedPorts = new Set<number>();
     private readonly seenJoinNonces = new Set<string>();
     private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
@@ -204,6 +208,13 @@ export class P2PStreamEngine {
         this.callbacks = callbacks;
     }
 
+    private getCombinedViewerIds(): string[] {
+        return sanitizeViewerIds(
+            [...this.viewerRelays.keys(), ...this.webrtcViewerIds],
+            this.broadcastMeta?.streamerId
+        );
+    }
+
     getStatus(): EngineStatus {
         const watchedList: WatchedStreamStatus[] = Array.from(this.watchedStreams.values()).map(w => ({
             streamId: w.streamId,
@@ -214,6 +225,8 @@ export class P2PStreamEngine {
             streamMeta: w.streamMeta,
         }));
         const firstWatched = watchedList[0] ?? null;
+        const srtViewerIds = Array.from(this.viewerRelays.keys());
+        const combinedViewerIds = this.getCombinedViewerIds();
         const role: EngineRole = this.broadcastActive
             ? "streaming"
             : watchedList.length > 0
@@ -226,7 +239,8 @@ export class P2PStreamEngine {
             channelId: this.broadcastChannelId ?? firstWatched?.channelId ?? null,
             streamId: this.broadcastStreamId ?? firstWatched?.streamId ?? null,
             ipv6: this.ipv6,
-            viewerCount: this.viewerRelays.size,
+            viewerCount: combinedViewerIds.length,
+            srtViewerIds,
             playerUrl: this.previewUiActive ? (this.previewBridge?.playerUrl ?? null) : (firstWatched?.playerUrl ?? null),
             playerToken: this.previewUiActive ? (this.previewBridge?.playerToken ?? null) : (firstWatched?.playerToken ?? null),
             previewActive: this.broadcastActive && this.previewUiActive && this.previewBridge !== null,
@@ -931,31 +945,35 @@ export class P2PStreamEngine {
                     ? deriveRoomKeys(opts.guildGroupKey, `guild:${opts.guildId}`)
                     : null;
 
-            const buildMeta = (): StreamMeta => ({
-                streamerName: opts.streamerName.slice(0, 64),
-                streamerId: opts.streamerId,
-                channelId: opts.channelId,
-                sourceName,
-                sourceKind,
-                thumbnailDataUrl: this.broadcastMeta?.thumbnailDataUrl ?? safeThumb,
-                codec: currentVideoCodec === "h264" ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC,
-                encoderLabel: formatEncoderHardwareLabel(
-                    resolveActiveEncoderName(encoder, currentVideoCodec, caps),
-                    this.broadcastZeroCopy,
-                    safeEncoderGpu
-                ),
-                width: 0,
-                height: 0,
-                fps,
-                quality: currentQuality,
-                resolutionPreset,
-                hasIpv6: canUseSrt,
-                hasAudio: audioEnabled,
-                audioCodec: audioEnabled ? "opus" : undefined,
-                audioSampleRate: audioEnabled ? DEFAULT_OPUS_SAMPLE_RATE : undefined,
-                audioChannels: audioEnabled ? DEFAULT_OPUS_CHANNELS : undefined,
-                issuedAt: Date.now(),
-            });
+            const buildMeta = (): StreamMeta => {
+                const viewerIds = this.getCombinedViewerIds();
+                return {
+                    streamerName: opts.streamerName.slice(0, 64),
+                    streamerId: opts.streamerId,
+                    channelId: opts.channelId,
+                    sourceName,
+                    sourceKind,
+                    thumbnailDataUrl: this.broadcastMeta?.thumbnailDataUrl ?? safeThumb,
+                    ...(viewerIds.length > 0 ? { viewerIds } : {}),
+                    codec: currentVideoCodec === "h264" ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC,
+                    encoderLabel: formatEncoderHardwareLabel(
+                        resolveActiveEncoderName(encoder, currentVideoCodec, caps),
+                        this.broadcastZeroCopy,
+                        safeEncoderGpu
+                    ),
+                    width: 0,
+                    height: 0,
+                    fps,
+                    quality: currentQuality,
+                    resolutionPreset,
+                    hasIpv6: canUseSrt,
+                    hasAudio: audioEnabled,
+                    audioCodec: audioEnabled ? "opus" : undefined,
+                    audioSampleRate: audioEnabled ? DEFAULT_OPUS_SAMPLE_RATE : undefined,
+                    audioChannels: audioEnabled ? DEFAULT_OPUS_CHANNELS : undefined,
+                    issuedAt: Date.now(),
+                };
+            };
 
             const announce = async () => {
                 const freshMeta = buildMeta();
@@ -1064,6 +1082,27 @@ export class P2PStreamEngine {
                     };
                 }
                 void announce().catch(() => {});
+            };
+
+            const syncBroadcastMetaViewers = () => {
+                if (!this.broadcastMeta) return;
+                const ids = this.getCombinedViewerIds();
+                this.broadcastMeta = {
+                    ...this.broadcastMeta,
+                    viewerIds: ids.length > 0 ? ids : undefined,
+                };
+            };
+
+            this.triggerViewerAnnounce = () => {
+                if (gen !== this.broadcastGen || !this.broadcastActive) return;
+                syncBroadcastMetaViewers();
+                if (this.viewerAnnounceTimer) return;
+                this.viewerAnnounceTimer = setTimeout(() => {
+                    this.viewerAnnounceTimer = null;
+                    if (gen !== this.broadcastGen || !this.broadcastActive) return;
+                    void announce().catch(() => {});
+                }, 350);
+                this.viewerAnnounceTimer.unref?.();
             };
 
             const scheduleHeartbeat = (delayMs = HEARTBEAT_MS) => {
@@ -1308,6 +1347,20 @@ export class P2PStreamEngine {
         }
     }
 
+    /** Updates connected WebRTC DataChannel viewer IDs so encrypted heartbeats include all viewers. */
+    setWebRtcViewerIds(viewerIds: string[]): void {
+        if (!this.broadcastActive || !this.broadcastMeta) return;
+        const next = sanitizeViewerIds(viewerIds, this.broadcastMeta.streamerId);
+        if (
+            next.length === this.webrtcViewerIds.length &&
+            next.every((id, i) => id === this.webrtcViewerIds[i])
+        ) {
+            return;
+        }
+        this.webrtcViewerIds = next;
+        this.triggerViewerAnnounce?.();
+    }
+
     /** Closes only the streamer's local preview without interrupting live viewers (SRT or WebRTC). */
     async stopLocalPreview(): Promise<EngineStatus> {
         this.previewUiActive = false;
@@ -1437,6 +1490,7 @@ export class P2PStreamEngine {
             void killProcessTree(existing.process);
             this.reservedPorts.delete(existing.srtPort);
             this.viewerRelays.delete(viewerId);
+            this.triggerViewerAnnounce?.();
         };
 
         const markJoinNonce = (nonce: string) => {
@@ -1533,6 +1587,7 @@ export class P2PStreamEngine {
                     if (relay && this.viewerRelays.get(viewerId) === relay) {
                         this.viewerRelays.delete(viewerId);
                         this.reservedPorts.delete(srtPort);
+                        this.triggerViewerAnnounce?.();
                     } else if (!relay) {
                         this.reservedPorts.delete(srtPort);
                     }
@@ -1540,11 +1595,13 @@ export class P2PStreamEngine {
             ));
             relay = { viewerId, srtPort, process: relayProc };
             this.viewerRelays.set(viewerId, relay);
+            this.triggerViewerAnnounce?.();
 
             relayProc.once("exit", () => {
                 if (relay && this.viewerRelays.get(viewerId) === relay) {
                     this.viewerRelays.delete(viewerId);
                     this.reservedPorts.delete(srtPort);
+                    this.triggerViewerAnnounce?.();
                     if (this.broadcastActive && this.viewerRelays.size === 0 && this.webrtcHostRefCount <= 0) {
                         this.resetBroadcastQualityIfIdle();
                     }
@@ -1554,6 +1611,7 @@ export class P2PStreamEngine {
             this.reservedPorts.delete(srtPort);
             if (relay && this.viewerRelays.get(viewerId) === relay) {
                 this.viewerRelays.delete(viewerId);
+                this.triggerViewerAnnounce?.();
             }
             throw err;
         }
@@ -1591,6 +1649,7 @@ export class P2PStreamEngine {
             if (this.viewerRelays.get(viewerId) === relay) {
                 this.viewerRelays.delete(viewerId);
                 this.reservedPorts.delete(srtPort);
+                this.triggerViewerAnnounce?.();
             }
             try {
                 relayProc.stdin?.end();
@@ -1842,6 +1901,12 @@ export class P2PStreamEngine {
             clearTimeout(this.captureRecoveryTimer);
             this.captureRecoveryTimer = null;
         }
+        if (this.viewerAnnounceTimer) {
+            clearTimeout(this.viewerAnnounceTimer);
+            this.viewerAnnounceTimer = null;
+        }
+        this.triggerViewerAnnounce = null;
+        this.webrtcViewerIds = [];
 
         for (const relay of this.viewerRelays.values()) {
             try {
@@ -1985,6 +2050,12 @@ export class P2PStreamEngine {
         this.broadcastVideoCodec = "hevc";
         this.relaunchCaptureForQuality = null;
         this.relaunchCaptureForCodec = null;
+        if (this.viewerAnnounceTimer) {
+            clearTimeout(this.viewerAnnounceTimer);
+            this.viewerAnnounceTimer = null;
+        }
+        this.triggerViewerAnnounce = null;
+        this.webrtcViewerIds = [];
         this.broadcastCaptureBackend = null;
         this.broadcastZeroCopy = false;
         this.captureFallbackReason = null;

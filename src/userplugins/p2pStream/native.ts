@@ -496,6 +496,11 @@ export function switchToH264(_: IpcMainInvokeEvent): CodecSwitchResult {
     return engine.switchBroadcastToH264();
 }
 
+export function setWebRtcViewerIds(_: IpcMainInvokeEvent, viewerIds: string[]): void {
+    if (!Array.isArray(viewerIds)) return;
+    engine.setWebRtcViewerIds(viewerIds);
+}
+
 export function getPresenceSession(
     _: IpcMainInvokeEvent,
     opts: PresenceRoomOptions,

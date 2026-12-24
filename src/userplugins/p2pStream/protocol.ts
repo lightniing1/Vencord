@@ -458,6 +458,8 @@ export interface StreamMeta {
     sourceKind: CaptureSourceKind;
     /** Small E2E-encrypted JPEG data URL for Discord's native hover-over-LIVE preview popout */
     thumbnailDataUrl?: string | null;
+    /** E2E-encrypted Discord user IDs currently watching the stream (SRT + WebRTC combined). */
+    viewerIds?: string[];
     codec: string;
     encoderLabel?: string;
     width: number;
@@ -525,6 +527,7 @@ export interface EngineStatus {
     streamId: string | null;
     ipv6: string | null;
     viewerCount: number;
+    srtViewerIds?: string[];
     playerUrl: string | null;
     playerToken: string | null;
     previewActive: boolean;
@@ -622,6 +625,20 @@ const HWND_HEX_RE = /^0x[0-9a-fA-F]{1,16}$/;
 
 export function isValidId(value: unknown): value is string {
     return typeof value === "string" && ID_RE.test(value);
+}
+
+/** Deduplicates and validates viewer user IDs, optionally excluding the streamer and capping count. */
+export function sanitizeViewerIds(raw: unknown, excludeStreamerId?: string, maxCount = 16): string[] {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const entry of raw) {
+        if (!isValidId(entry) || entry === excludeStreamerId || seen.has(entry)) continue;
+        seen.add(entry);
+        out.push(entry);
+        if (out.length >= maxCount) break;
+    }
+    return out;
 }
 
 export function isValidScopeId(value: unknown): value is string {

@@ -26,6 +26,7 @@ import {
     type PresenceSessionInfo,
     type RawEncryptedStreamRecord,
     redactTelemetryString,
+    sanitizeViewerIds,
     type StreamMeta,
     type StreamQualityPreset,
     type TelemetryEvent,
@@ -278,6 +279,8 @@ export function decryptPresenceRecords(
                     ? (meta.quality as StreamQualityPreset)
                     : undefined;
             meta.thumbnailDataUrl = sanitizeThumbnail(meta.thumbnailDataUrl);
+            const viewers = sanitizeViewerIds(meta.viewerIds, item.streamerId);
+            meta.viewerIds = viewers.length > 0 ? viewers : undefined;
             meta.channelId = isValidId(meta.channelId) ? meta.channelId : undefined;
             if (typeof meta.encoderLabel === "string") {
                 const cleanedLabel = meta.encoderLabel.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 96);

@@ -225,6 +225,7 @@ export interface WebRtcHostDeps {
     onResetQualityIfIdle?: () => Promise<QualityStepDownResult>;
     getQualityState?: () => { current: StreamQualityPreset | null; initial: StreamQualityPreset | null };
     onRequestSwitchToH264?: (reason: string) => Promise<CodecSwitchResult>;
+    onViewersChanged?: (viewerIds: string[]) => void;
     adaptConfig?: QualityAdaptConfig;
 }
 
@@ -276,12 +277,31 @@ export class WebRtcStreamHost {
     private qualityChangeGen = 0;
     private activeCodec: VideoCodecKind = "hevc";
     private switchingToH264 = false;
+    private lastReportedViewerKey = "";
 
     constructor(deps: WebRtcHostDeps) {
         this.deps = deps;
         this.qualityController = new QualityUpgradeController(deps.adaptConfig);
         this.upgradeCheckIntervalMs =
             deps.adaptConfig?.checkIntervalMs ?? DEFAULT_QUALITY_ADAPT_CONFIG.checkIntervalMs;
+    }
+
+    getConnectedViewerIds(): string[] {
+        const ids: string[] = [];
+        for (const entry of this.peers.values()) {
+            if (entry.dc && entry.dc.readyState === "open") {
+                ids.push(entry.viewerId);
+            }
+        }
+        return ids;
+    }
+
+    private notifyViewersChanged(): void {
+        const ids = this.getConnectedViewerIds();
+        const key = ids.join(",");
+        if (key === this.lastReportedViewerKey) return;
+        this.lastReportedViewerKey = key;
+        this.deps.onViewersChanged?.(ids);
     }
 
     private broadcastCodecH264(): void {
@@ -392,11 +412,13 @@ export class WebRtcStreamHost {
         try {
             ice = await this.deps.getIceServers(ctx);
         } catch {
+            this.notifyViewersChanged();
             this.scheduleIdleQualityReset();
             return;
         }
         if (this.closed) return;
         if (!this.peers.has(join.viewerId) && this.peers.size >= MAX_HOST_WEBRTC_VIEWERS) {
+            this.notifyViewersChanged();
             this.scheduleIdleQualityReset();
             return;
         }
@@ -481,6 +503,7 @@ export class WebRtcStreamHost {
                 if (opened || this.closed || this.peers.get(join.viewerId) !== entry) return;
                 opened = true;
                 entry.dcOpenedAt = performance.now();
+                this.notifyViewersChanged();
                 if (entry.handshakeTimer) {
                     clearTimeout(entry.handshakeTimer);
                     entry.handshakeTimer = null;
@@ -681,6 +704,9 @@ export class WebRtcStreamHost {
         }
         this.qualityController.cancelProbe();
         this.qualityController.prunePeer(viewerId);
+        if (!this.closed && reason !== "rejoined") {
+            this.notifyViewersChanged();
+        }
         if (this.peers.size === 0) {
             this.stopFrameLoop();
             if (!this.closed && reason !== "rejoined" && reason !== "host_stopped" && reason !== "source_switched") {
@@ -1287,6 +1313,7 @@ export class WebRtcStreamHost {
         for (const viewerId of Array.from(this.peers.keys())) {
             this.removePeer(viewerId, reason);
         }
+        this.notifyViewersChanged();
         this.stopFrameLoop();
     }
 }

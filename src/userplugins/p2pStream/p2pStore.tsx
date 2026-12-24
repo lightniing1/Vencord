@@ -49,6 +49,7 @@ import {
     QUALITY_RANK,
     type QualityStepDownResult,
     type RawEncryptedStreamRecord,
+    sanitizeViewerIds,
     type StartStreamOptions,
     type StreamLatencyMode,
     type StreamMeta,
@@ -116,6 +117,7 @@ export interface P2PNativeApi {
     stepUpQuality(): Promise<QualityStepDownResult>;
     resetQualityIfIdle(): Promise<QualityStepDownResult>;
     switchToH264(): Promise<CodecSwitchResult>;
+    setWebRtcViewerIds(viewerIds: string[]): Promise<void>;
     getPresenceSession(opts: PresenceRoomOptions): Promise<PresenceSessionInfo>;
     decryptPresenceStreams(
         opts: { groupKey: string; scopeId: string },
@@ -241,6 +243,7 @@ const lastKnownWatchedQuality = new Map<string, StreamQualityPreset>();
 const lastDcQualityNoticeAt = new Map<string, number>();
 const lastKnownWatchedEncoder = new Map<string, string>();
 const lastKnownWatchedCodec = new Map<string, string>();
+const lastKnownWatchedViewerIds = new Map<string, string[]>();
 const notifiedCodecFallback = new Set<string>();
 let cachedHevcDecodeSupport: boolean | null = null;
 
@@ -333,6 +336,7 @@ function clearWatchedTracking(streamId?: string): void {
         lastDcQualityNoticeAt.delete(streamId);
         lastKnownWatchedEncoder.delete(streamId);
         lastKnownWatchedCodec.delete(streamId);
+        lastKnownWatchedViewerIds.delete(streamId);
         notifiedCodecFallback.delete(streamId);
         return;
     }
@@ -344,12 +348,14 @@ function clearWatchedTracking(streamId?: string): void {
     lastDcQualityNoticeAt.clear();
     lastKnownWatchedEncoder.clear();
     lastKnownWatchedCodec.clear();
+    lastKnownWatchedViewerIds.clear();
     notifiedCodecFallback.clear();
 }
 
 let nativeApi: P2PNativeApi | null = null;
 let settingsGetter: (() => P2PSettingsSnapshot) | null = null;
 let webrtcHost: WebRtcStreamHost | null = null;
+let hostWebRtcViewerIds: string[] = [];
 
 let currentVoiceChannelId: string | null = null;
 let localStatus: EngineStatus | null = null;
@@ -427,17 +433,39 @@ function dispatchPreviewThumbnail(streamKey: string, thumbnailDataUrl: string | 
     });
 }
 
+function getHostCombinedViewerIds(): string[] {
+    return sanitizeViewerIds(
+        [...(localStatus?.srtViewerIds ?? []), ...hostWebRtcViewerIds],
+        localStatus?.streamMeta?.streamerId,
+    );
+}
+
+function getMergedWatchedViewerIds(
+    streamId: string,
+    streamerId: string,
+    metaViewerIds?: string[],
+): string[] {
+    const currentUser = UserStore.getCurrentUser();
+    const base = lastKnownWatchedViewerIds.get(streamId) ?? metaViewerIds ?? [];
+    return sanitizeViewerIds(
+        [...base, ...(currentUser ? [currentUser.id] : [])],
+        streamerId,
+    );
+}
+
 function applyLocalStatusFromEngine(s: EngineStatus): void {
     for (const w of s.watched) {
         const knownQuality = lastKnownWatchedQuality.get(w.streamId);
         const knownEncoder = lastKnownWatchedEncoder.get(w.streamId);
         const knownCodec = lastKnownWatchedCodec.get(w.streamId);
-        if (knownQuality || knownEncoder || knownCodec) {
+        const knownViewers = lastKnownWatchedViewerIds.get(w.streamId);
+        if (knownQuality || knownEncoder || knownCodec || knownViewers) {
             w.streamMeta = {
                 ...w.streamMeta,
                 ...(knownQuality ? { quality: knownQuality } : {}),
                 ...(knownEncoder ? { encoderLabel: knownEncoder } : {}),
                 ...(knownCodec ? { codec: knownCodec } : {}),
+                ...(knownViewers ? { viewerIds: knownViewers.length > 0 ? knownViewers : undefined } : {}),
             };
         }
     }
@@ -556,6 +584,11 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
                 }
                 return res;
             },
+            onViewersChanged: ids => {
+                hostWebRtcViewerIds = ids;
+                void nativeApi?.setWebRtcViewerIds(ids).catch(() => {});
+                syncDiscordStores();
+            },
             onRequestSwitchToH264: async () => {
                 if (!nativeApi)
                     return { changed: false, codec: "hevc", codecString: DEFAULT_HEVC_CODEC };
@@ -583,6 +616,7 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
 }
 
 function teardownWebRtcHost(reason = "host_stopped") {
+    hostWebRtcViewerIds = [];
     if (webrtcHost) {
         webrtcHost.close(reason);
         webrtcHost = null;
@@ -620,10 +654,14 @@ function buildStageSnapshot(channelId: string | null | undefined): P2PStageSnaps
         tiles.push({
             id: `preview:${localStatus.streamId ?? currentUser.id}`,
             streamKey,
+            guildId,
             playerUrl: localStatus.previewUrl,
             playerToken: localStatus.previewToken,
             tier: "preview",
-            meta: localStatus.streamMeta,
+            meta: {
+                ...localStatus.streamMeta,
+                viewerIds: getHostCombinedViewerIds(),
+            },
             isPreview: true,
             onHevcDecodeFailed: markLocalHevcUnsupported,
         });
@@ -637,10 +675,14 @@ function buildStageSnapshot(channelId: string | null | undefined): P2PStageSnaps
         tiles.push({
             id: `watch:srt:${w.streamId}`,
             streamKey,
+            guildId,
             playerUrl: w.playerUrl,
             playerToken: w.playerToken,
             tier: "tier1_ipv6_srt",
-            meta: w.streamMeta,
+            meta: {
+                ...w.streamMeta,
+                viewerIds: getMergedWatchedViewerIds(w.streamId, w.streamerId, w.streamMeta.viewerIds),
+            },
             isPreview: false,
             onFirstFrameTimeout: () => {
                 const target = remoteStreams.find(r => r.streamId === w.streamId);
@@ -663,9 +705,13 @@ function buildStageSnapshot(channelId: string | null | undefined): P2PStageSnaps
         tiles.push({
             id: `watch:rtc:${entry.streamId}`,
             streamKey,
+            guildId,
             webrtcViewer: entry.viewer,
             tier: entry.viewer.snapshotMeta.tier,
-            meta: entry.streamMeta,
+            meta: {
+                ...entry.streamMeta,
+                viewerIds: getMergedWatchedViewerIds(entry.streamId, entry.streamerId, entry.streamMeta.viewerIds),
+            },
             isPreview: false,
             onHevcDecodeFailed: markLocalHevcUnsupported,
         });
@@ -676,7 +722,7 @@ function buildStageSnapshot(channelId: string | null | undefined): P2PStageSnaps
         s => s.streamerId !== currentUser?.id && !watchedIds.has(s.streamId),
     );
 
-    return { tiles, unwatchedRemotes };
+    return { tiles, unwatchedRemotes, guildId };
 }
 
 function computeStageFingerprint(channelId: string | null): string {
@@ -691,8 +737,9 @@ function computeStageFingerprint(channelId: string | null): string {
             t.meta.codec,
             t.meta.quality,
             t.meta.encoderLabel,
+            t.meta.viewerIds ?? [],
         ]),
-        u: snap.unwatchedRemotes.map(r => [r.streamId, r.meta.sourceName]),
+        u: snap.unwatchedRemotes.map(r => [r.streamId, r.meta.sourceName, r.meta.viewerIds ?? []]),
     });
 }
 
@@ -797,7 +844,7 @@ function syncDiscordStores() {
             active: true,
             sourceName: localStatus.streamMeta.sourceName || "P2P Screen",
             sourceIcon: localSourceIcon,
-            viewerIds: [],
+            viewerIds: getHostCombinedViewerIds(),
             streamId: localStatus.streamId ?? undefined,
             thumbnailDataUrl: localStatus.streamMeta.thumbnailDataUrl,
         });
@@ -812,7 +859,7 @@ function syncDiscordStores() {
             ownerId: w.streamerId,
             active: true,
             sourceName: w.streamMeta.sourceName || "P2P Screen",
-            viewerIds: currentUser ? [currentUser.id] : [],
+            viewerIds: getMergedWatchedViewerIds(w.streamId, w.streamerId, w.streamMeta.viewerIds),
             streamId: w.streamId,
             thumbnailDataUrl: w.streamMeta.thumbnailDataUrl,
         });
@@ -827,7 +874,7 @@ function syncDiscordStores() {
             ownerId: entry.streamerId,
             active: true,
             sourceName: entry.streamMeta.sourceName || "P2P Screen",
-            viewerIds: currentUser ? [currentUser.id] : [],
+            viewerIds: getMergedWatchedViewerIds(entry.streamId, entry.streamerId, entry.streamMeta.viewerIds),
             streamId: entry.streamId,
             thumbnailDataUrl: entry.streamMeta.thumbnailDataUrl,
         });
@@ -1129,6 +1176,12 @@ function startWebRtcViewerTile(
     if (target.meta.quality) {
         lastKnownWatchedQuality.set(target.streamId, target.meta.quality);
     }
+    if (target.meta.viewerIds && target.meta.viewerIds.length > 0) {
+        lastKnownWatchedViewerIds.set(
+            target.streamId,
+            sanitizeViewerIds(target.meta.viewerIds, target.streamerId),
+        );
+    }
     if (target.meta.codec) {
         lastKnownWatchedCodec.set(target.streamId, target.meta.codec);
         if (target.meta.codec.startsWith("avc1.")) {
@@ -1378,6 +1431,12 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
                 if (target.meta.quality) {
                     lastKnownWatchedQuality.set(target.streamId, target.meta.quality);
                 }
+                if (target.meta.viewerIds && target.meta.viewerIds.length > 0) {
+                    lastKnownWatchedViewerIds.set(
+                        target.streamId,
+                        sanitizeViewerIds(target.meta.viewerIds, target.streamerId),
+                    );
+                }
                 if (target.meta.codec) {
                     lastKnownWatchedCodec.set(target.streamId, target.meta.codec);
                     if (target.meta.codec.startsWith("avc1.")) {
@@ -1626,6 +1685,28 @@ function handleChannelRemoteStreams(found: ActiveStreamInfo[], channelId: string
             webrtcViewers.has(remote.streamId) ||
             Boolean(localStatus?.watched.some(w => w.streamId === remote.streamId));
         if (!isWatching) continue;
+        const nextViewers = sanitizeViewerIds(remote.meta.viewerIds, remote.streamerId);
+        const prevViewers = lastKnownWatchedViewerIds.get(remote.streamId) ?? [];
+        const viewersChanged =
+            nextViewers.length !== prevViewers.length ||
+            nextViewers.some((id, i) => id !== prevViewers[i]);
+        lastKnownWatchedViewerIds.set(remote.streamId, nextViewers);
+        if (viewersChanged) {
+            const rtcWatched = webrtcViewers.get(remote.streamId);
+            if (rtcWatched) {
+                rtcWatched.streamMeta = {
+                    ...rtcWatched.streamMeta,
+                    viewerIds: nextViewers.length > 0 ? nextViewers : undefined,
+                };
+            }
+            const srtWatched = localStatus?.watched.find(w => w.streamId === remote.streamId);
+            if (srtWatched) {
+                srtWatched.streamMeta = {
+                    ...srtWatched.streamMeta,
+                    viewerIds: nextViewers.length > 0 ? nextViewers : undefined,
+                };
+            }
+        }
         if (remote.meta.quality) {
             const prev = lastKnownWatchedQuality.get(remote.streamId);
             const recentDcNotice =

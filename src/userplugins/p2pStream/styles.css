@@ -587,3 +587,145 @@
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+
+.vc-p2p-viewers-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    pointer-events: auto;
+    outline: none;
+}
+
+.vc-p2p-viewers-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    color: #fff;
+    background: rgba(15, 16, 20, 0.8);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    backdrop-filter: blur(4px);
+    cursor: default;
+}
+
+.vc-p2p-viewers-wrap:hover .vc-p2p-viewers-pill,
+.vc-p2p-viewers-wrap:focus-within .vc-p2p-viewers-pill {
+    border-color: var(--brand-500);
+}
+
+.vc-p2p-viewer-avatar-stack {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 1px;
+}
+
+.vc-p2p-viewer-avatar {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    object-fit: cover;
+    border: 1px solid rgba(15, 16, 20, 0.9);
+    margin-left: -4px;
+    background: var(--background-tertiary);
+}
+
+.vc-p2p-viewer-avatar:first-child {
+    margin-left: 0;
+}
+
+.vc-p2p-viewers-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 6;
+    min-width: 160px;
+    max-width: min(240px, calc(100vw - 48px));
+    max-height: 220px;
+    overflow-y: auto;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(15, 16, 20, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(6px);
+    color: #fff;
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+}
+
+.vc-p2p-stage-focused-layout .vc-p2p-tile:not(.vc-p2p-tile-focused) .vc-p2p-viewers-popover {
+    max-height: 92px;
+}
+
+.vc-p2p-viewers-wrap:focus-visible .vc-p2p-viewers-pill {
+    outline: 2px solid var(--brand-500);
+    outline-offset: 1px;
+}
+
+.vc-p2p-viewers-wrap:hover .vc-p2p-viewers-popover,
+.vc-p2p-viewers-wrap:focus-within .vc-p2p-viewers-popover {
+    display: flex;
+}
+
+.vc-p2p-viewers-popover-header {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: rgba(255, 255, 255, 0.65);
+}
+
+.vc-p2p-viewers-popover-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.vc-p2p-viewers-popover-avatar {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    object-fit: cover;
+    flex-shrink: 0;
+    background: var(--background-tertiary);
+}
+
+.vc-p2p-viewers-popover-avatar-fallback {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 700;
+    color: #fff;
+    background: var(--brand-500);
+}
+
+.vc-p2p-viewers-popover-name {
+    font-size: 12px;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.vc-p2p-viewers-popover-empty {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.6);
+}
+
+.vc-p2p-watch-chip-viewers {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding-left: 6px;
+    border-left: 1px solid rgba(255, 255, 255, 0.22);
+    font-size: 11px;
+    font-weight: 600;
+    opacity: 0.9;
+}
