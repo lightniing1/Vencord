@@ -118,37 +118,40 @@ export class MpegTsMediaDemuxer extends Transform {
     private basePts90k: bigint | null = null;
     private lastRawPts90k: bigint | null = null;
     private wrapOffset90k = 0n;
-    private lastValidTimestampUs = 0n;
+    private maxTimestampUs = 0n;
 
     constructor() {
         super({ readableObjectMode: true });
     }
 
     private ptsToRelativeUs(rawPts90k: bigint | null): bigint {
-        if (rawPts90k === null) return this.lastValidTimestampUs;
+        if (rawPts90k === null) return this.maxTimestampUs;
         let effectiveWrap = this.wrapOffset90k;
         if (this.lastRawPts90k !== null) {
             const diff = rawPts90k - this.lastRawPts90k;
-            // Handle forward 33-bit PTS wrap and out-of-order pre-wrap A/V packets cleanly
+            // Handle forward 33-bit PTS wrap and out-of-order pre-wrap B-frame/audio packets cleanly
             if (diff < -(PTS_WRAP_90K / 2n)) {
                 this.wrapOffset90k += PTS_WRAP_90K;
                 effectiveWrap = this.wrapOffset90k;
                 this.lastRawPts90k = rawPts90k;
             } else if (diff > PTS_WRAP_90K / 2n && this.wrapOffset90k >= PTS_WRAP_90K) {
                 effectiveWrap = this.wrapOffset90k - PTS_WRAP_90K;
-            } else {
+            } else if (diff > 0n) {
+                // Only advance high-water mark on forward progress so B-frame backward PTS stays safe
                 this.lastRawPts90k = rawPts90k;
             }
         } else {
             this.lastRawPts90k = rawPts90k;
         }
         const unwrapped = rawPts90k + effectiveWrap;
-        if (this.basePts90k === null || unwrapped < this.basePts90k) {
+        if (this.basePts90k === null) {
             this.basePts90k = unwrapped;
         }
-        const deltaTicks = unwrapped - this.basePts90k;
+        const deltaTicks = unwrapped > this.basePts90k ? unwrapped - this.basePts90k : 0n;
         const tsUs = (deltaTicks * 1_000_000n) / 90_000n;
-        this.lastValidTimestampUs = tsUs;
+        if (tsUs > this.maxTimestampUs) {
+            this.maxTimestampUs = tsUs;
+        }
         return tsUs;
     }
 
@@ -174,6 +177,17 @@ export class MpegTsMediaDemuxer extends Transform {
         this.videoPesChunks = [];
         this.videoPesBytes = 0;
         this.videoPesAppendedInChunk = false;
+    }
+
+    /** Resets PTS origin/wrap state on capture process restarts while preserving PID tables once re-learned. */
+    resetTimeline(): void {
+        this.clearPendingVideo();
+        this.audioPesChunks = [];
+        this.audioPesBytes = 0;
+        this.basePts90k = null;
+        this.lastRawPts90k = null;
+        this.wrapOffset90k = 0n;
+        this.maxTimestampUs = 0n;
     }
 
     private armVideoFlushTimer(): void {

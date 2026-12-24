@@ -234,8 +234,8 @@ export const QUALITY_OPTIONS: Array<{ label: string; value: StreamQualityPreset 
 ];
 
 export const LATENCY_OPTIONS: Array<{ label: string; value: StreamLatencyMode }> = [
-    { label: "Low Latency (~100 ms)", value: "low_latency" },
-    { label: "Max Fidelity (Higher Quality)", value: "max_fidelity" },
+    { label: "Max Fidelity (B-Frames · Higher Quality)", value: "max_fidelity" },
+    { label: "Low Latency (~120 ms · No B-Frames)", value: "low_latency" },
 ];
 
 export const DEFAULT_STUN_ICE_SERVERS: IceServerConfig[] = [
@@ -467,6 +467,9 @@ export interface StreamMeta {
     fps: number;
     quality?: StreamQualityPreset;
     resolutionPreset?: StreamResolutionPreset;
+    latencyMode?: StreamLatencyMode;
+    /** True when the host's active encoder is emitting bidirectional B-frames (e.g. Max Fidelity on supported GPUs). */
+    hasBFrames?: boolean;
     /** True when the streamer has a global unicast IPv6 address capable of Tier 1 SRT Rendezvous. */
     hasIpv6?: boolean;
     hasAudio?: boolean;

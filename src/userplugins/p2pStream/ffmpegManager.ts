@@ -11,7 +11,9 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+
 import { unzip } from "fflate";
+
 import type { ConcreteEncoderKind, VideoEncoderKind } from "./protocol";
 
 const execFileAsync = promisify(execFile);
@@ -55,6 +57,10 @@ export interface FfmpegCapabilities {
     hasPulse?: boolean;
     /** Available H.264 encoders for viewer compatibility fallback. */
     availableH264Encoders?: string[];
+    /** Encoders verified to emit real out-of-order B-frames on this machine's hardware/CPU. */
+    bframeEncoders?: string[];
+    /** NVENC encoders verified to support `-b_ref_mode middle` alongside `-bf 3 -delay 4`. */
+    bRefModeMiddleEncoders?: string[];
 }
 
 const probeCache = new Map<string, FfmpegCapabilities>();
@@ -223,6 +229,128 @@ async function testDirectD3d11DdagrabWorks(binaryPath: string, encoder: Concrete
     );
 }
 
+function hasOutOfOrderBFrames(framecrcOut: string): boolean {
+    const lineRe = /^0,\s*(-?\d+),\s*(-?\d+),/gm;
+    let count = 0;
+    let prevPts: number | null = null;
+    let sawBFrame = false;
+    let m: RegExpExecArray | null;
+    while ((m = lineRe.exec(framecrcOut)) !== null) {
+        const pts = Number(m[2]);
+        if (!Number.isFinite(pts)) continue;
+        count++;
+        if (prevPts !== null && pts < prevPts) {
+            sawBFrame = true;
+        }
+        prevPts = pts;
+    }
+    return count >= 6 && sawBFrame;
+}
+
+async function runBframeProbe(
+    binaryPath: string,
+    encoder: string,
+    encoderFlags: string[],
+    vaapiDevice?: string
+): Promise<boolean> {
+    const isVaapi = encoder.endsWith("_vaapi");
+    if (isVaapi && !vaapiDevice) return false;
+    const pixFmt =
+        (encoder === "hevc_qsv" || encoder === "h264_qsv") && process.platform !== "win32" ? "nv12" : "yuv420p";
+    const args = isVaapi
+        ? [
+              "-hide_banner",
+              "-loglevel", "error",
+              "-init_hw_device", `vaapi=va:${vaapiDevice}`,
+              "-filter_hw_device", "va",
+              "-f", "lavfi",
+              "-i", "testsrc2=size=256x256:rate=30:duration=0.4",
+              "-frames:v", "12",
+              "-vf", "format=nv12,hwupload",
+              "-c:v", encoder,
+              ...encoderFlags,
+              "-f", "framecrc",
+              "-",
+          ]
+        : [
+              "-hide_banner",
+              "-loglevel", "error",
+              "-f", "lavfi",
+              "-i", "testsrc2=size=256x256:rate=30:duration=0.4",
+              "-frames:v", "12",
+              "-pix_fmt", pixFmt,
+              "-c:v", encoder,
+              ...encoderFlags,
+              "-f", "framecrc",
+              "-",
+          ];
+    try {
+        const { stdout } = await execFileAsync(binaryPath, args, { timeout: 8000, windowsHide: true });
+        return hasOutOfOrderBFrames(stdout);
+    } catch {
+        return false;
+    }
+}
+
+/** Verifies whether an encoder genuinely emits B-frames (not just accepting the flag and silently emitting 0). */
+export async function testEncoderBframesWorks(
+    binaryPath: string,
+    encoder: string,
+    vaapiDevice?: string
+): Promise<{ supported: boolean; bRefModeMiddle: boolean }> {
+    if (encoder === "libx265" || encoder === "libx264") {
+        return { supported: true, bRefModeMiddle: false };
+    }
+    if (encoder === "hevc_nvenc" || encoder === "h264_nvenc") {
+        const midOk = await runBframeProbe(
+            binaryPath,
+            encoder,
+            ["-preset", "p5", "-tune", "hq", "-bf", "3", "-delay", "4", "-b_ref_mode", "middle", "-forced-idr", "1"],
+            vaapiDevice
+        );
+        if (midOk) return { supported: true, bRefModeMiddle: true };
+        const plainOk = await runBframeProbe(
+            binaryPath,
+            encoder,
+            ["-preset", "p5", "-tune", "hq", "-bf", "3", "-delay", "4", "-forced-idr", "1"],
+            vaapiDevice
+        );
+        return { supported: plainOk, bRefModeMiddle: false };
+    }
+    if (encoder === "h264_amf") {
+        const ok = await runBframeProbe(
+            binaryPath,
+            encoder,
+            ["-usage", "transcoding", "-rc", "vbr_peak", "-vbaq", "0", "-bf", "2", "-forced_idr", "1", "-async_depth", "4"],
+            vaapiDevice
+        );
+        return { supported: ok, bRefModeMiddle: false };
+    }
+    if (encoder === "hevc_amf") {
+        const ok = await runBframeProbe(
+            binaryPath,
+            encoder,
+            ["-usage", "transcoding", "-rc", "vbr_peak", "-vbaq", "0", "-bf", "2", "-header_insertion_mode", "idr", "-forced_idr", "1", "-async_depth", "4"],
+            vaapiDevice
+        );
+        return { supported: ok, bRefModeMiddle: false };
+    }
+    if (encoder === "hevc_qsv" || encoder === "h264_qsv") {
+        const ok = await runBframeProbe(
+            binaryPath,
+            encoder,
+            ["-preset", "faster", "-scenario", "livestreaming", "-extbrc", "1", "-mbbrc", "1", "-bf", "3", "-async_depth", "4", "-forced_idr", "1"],
+            vaapiDevice
+        );
+        return { supported: ok, bRefModeMiddle: false };
+    }
+    if (encoder === "hevc_vaapi" || encoder === "h264_vaapi") {
+        const ok = await runBframeProbe(binaryPath, encoder, ["-rc_mode", "VBR", "-bf", "3", "-async_depth", "4"], vaapiDevice);
+        return { supported: ok, bRefModeMiddle: false };
+    }
+    return { supported: false, bRefModeMiddle: false };
+}
+
 async function testDdagrabCpuWorks(binaryPath: string): Promise<boolean> {
     if (process.platform !== "win32") return false;
     try {
@@ -309,6 +437,26 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
         const ddagrabWorking =
             directD3d11DdagrabEncoders.length > 0 || (hasDdagrab && (await testDdagrabCpuWorks(binaryPath)));
 
+        // Probe real B-frame emission sequentially to avoid tripping consumer GPU session limits (e.g. NVENC)
+        const hwBframeCandidates = new Set<string>();
+        for (const enc of workingEncoders) {
+            if (enc === "libx265") continue;
+            hwBframeCandidates.add(enc);
+            const h264Pair = enc.replace(/^hevc_/, "h264_");
+            if (h264Pair !== enc && availableH264Encoders.includes(h264Pair)) {
+                hwBframeCandidates.add(h264Pair);
+            }
+        }
+        const bframeEncoders: string[] = [];
+        const bRefModeMiddleEncoders: string[] = [];
+        for (const enc of hwBframeCandidates) {
+            const r = await testEncoderBframesWorks(binaryPath, enc, vaapiDevice);
+            if (r.supported) bframeEncoders.push(enc);
+            if (r.bRefModeMiddle) bRefModeMiddleEncoders.push(enc);
+        }
+        if (availableEncoders.includes("libx265")) bframeEncoders.push("libx265");
+        if (availableH264Encoders.includes("libx264")) bframeEncoders.push("libx264");
+
         const caps: FfmpegCapabilities = {
             binaryPath,
             hasLibsrt,
@@ -322,6 +470,8 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
             vaapiDevice,
             hasPulse,
             availableH264Encoders,
+            bframeEncoders,
+            bRefModeMiddleEncoders,
         };
         probeCache.set(binaryPath, caps);
         return caps;

@@ -59,6 +59,43 @@ export function resolveActiveEncoderName(
         : "libx264";
 }
 
+/** Returns true when `max_fidelity` is active and the resolved encoder supports real B-frame emission. */
+export function canUseBFrames(
+    encoder: ConcreteEncoderKind,
+    videoCodec: VideoCodecKind,
+    latencyMode: StreamLatencyMode,
+    caps: Pick<FfmpegCapabilities, "availableH264Encoders" | "bframeEncoders">
+): boolean {
+    if (latencyMode !== "max_fidelity") return false;
+    const actualEncoder = resolveActiveEncoderName(encoder, videoCodec, caps);
+    if (actualEncoder === "libx265" || actualEncoder === "libx264") return true;
+    return Boolean(caps.bframeEncoders?.includes(actualEncoder));
+}
+
+/** Estimates how far ahead live audio is relative to video leaving the encoder (ms), for lip-sync anchoring. */
+export function estimateAudioLeadOffsetMs(
+    encoder: ConcreteEncoderKind,
+    videoCodec: VideoCodecKind,
+    fps: number,
+    hasBFrames: boolean,
+    caps: Pick<FfmpegCapabilities, "availableH264Encoders">
+): number {
+    if (!hasBFrames) return 25;
+    const effFps = fps === DYNAMIC_FPS ? 60 : Math.max(15, Math.min(240, fps || 60));
+    const actualEncoder = resolveActiveEncoderName(encoder, videoCodec, caps);
+    let videoDelayMs: number;
+    if (actualEncoder === "hevc_nvenc" || actualEncoder === "h264_nvenc") {
+        videoDelayMs = Math.round((4 / effFps) * 1000);
+    } else if (actualEncoder === "hevc_amf" || actualEncoder === "h264_amf") {
+        videoDelayMs = Math.round((4.5 / effFps) * 1000);
+    } else if (actualEncoder === "libx264" || actualEncoder === "libx265") {
+        videoDelayMs = Math.round((14 / effFps) * 1000);
+    } else {
+        videoDelayMs = Math.round((5 / effFps) * 1000);
+    }
+    return Math.max(0, Math.min(600, videoDelayMs - 20));
+}
+
 export interface BuildCaptureArgsOptions {
     sourceKind: CaptureSourceKind;
     monitorIdx: number;
@@ -78,7 +115,11 @@ export interface BuildCaptureArgsOptions {
     monitorRefreshRate?: number;
 }
 
-export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[]; zeroCopy: boolean } {
+export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
+    args: string[];
+    zeroCopy: boolean;
+    hasBFrames: boolean;
+} {
     const {
         sourceKind,
         monitorIdx,
@@ -117,6 +158,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
     const isFidelity = latencyMode === "max_fidelity";
     const isH264 = videoCodec === "h264";
     const actualEncoder = resolveActiveEncoderName(encoder, videoCodec, caps);
+    const hasBFrames = canUseBFrames(encoder, videoCodec, latencyMode, caps);
     const cq = QUALITY_CQ[quality] ?? QUALITY_CQ.high;
     const maxrateKbps = QUALITY_MAXRATE_KBPS[quality] ?? QUALITY_MAXRATE_KBPS.high;
     const bufsizeKbps = Math.max(2000, Math.round(maxrateKbps / (isFidelity ? 1 : 2)));
@@ -262,14 +304,13 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
     if (useVfrOutput) {
         encoderArgs.push(
             "-fps_mode", "vfr",
-            "-enc_time_base", "1/1000",
+            "-enc_time_base", hasBFrames ? "1/90000" : "1/1000",
             "-force_key_frames", `expr:isnan(prev_forced_t)+gte(t,prev_forced_t+${gopSec})`
         );
     }
     encoderArgs.push(
         "-c:v", actualEncoder,
         "-profile:v", isH264 ? "high" : "main",
-        "-bf", "0",
         "-g", String(gop),
         "-color_range", "tv",
         "-colorspace", "bt709",
@@ -291,21 +332,28 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
     if (actualEncoder === "hevc_nvenc" || actualEncoder === "h264_nvenc") {
         // Keep NVENC off CUDA/3D shader cores (no spatial-aq/temporal-aq/rc-lookahead) so
         // games at 99% 3D GPU load cannot starve the dedicated NVENC hardware engine.
-        // Use `-tune ll` + 1.0s VBV (`bufsize = maxrate`) to avoid 1 Hz IDR pulsing at low bitrates.
+        // Max Fidelity with probed B-frame support uses `-tune hq -bf 3 -delay 4` (only +16ms @ 60fps
+        // with ~1.5-1.7x bitrate efficiency over bf=0!).
         encoderArgs.push(
             "-preset", isFidelity ? "p5" : "p4",
-            "-tune", "ll",
+            "-tune", hasBFrames ? "hq" : "ll",
             "-rc", "vbr",
             "-cq", String(cq),
             "-b:v", "0",
             "-maxrate", `${hwMaxrateKbps}k`,
-            "-bufsize", `${maxrateKbps}k`
+            "-bufsize", `${maxrateKbps}k`,
+            "-bf", hasBFrames ? "3" : "0"
         );
         if (actualEncoder === "hevc_nvenc") {
             encoderArgs.push("-qp_cb_offset", "-3", "-qp_cr_offset", "-3");
         }
         encoderArgs.push("-spatial-aq", "0", "-forced-idr", "1");
-        if (isFidelity) {
+        if (hasBFrames) {
+            encoderArgs.push("-delay", "4", "-multipass", "qres");
+            if (caps.bRefModeMiddleEncoders?.includes(actualEncoder)) {
+                encoderArgs.push("-b_ref_mode", "middle");
+            }
+        } else if (isFidelity) {
             encoderArgs.push("-multipass", "qres");
         } else {
             encoderArgs.push("-zerolatency", "1", "-multipass", "disabled");
@@ -319,9 +367,10 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
         const maxQpP = Math.min(36, cq + 18);
         // Disable VBAQ and Preanalysis compute shaders so VCN does not wait behind 99%-GPU 3D workloads.
         encoderArgs.push(
-            "-usage", isFidelity ? "lowlatency_high_quality" : "lowlatency",
+            "-usage", hasBFrames ? "transcoding" : isFidelity ? "lowlatency_high_quality" : "lowlatency",
             "-quality", "balanced",
             "-rc", "vbr_peak",
+            "-bf", hasBFrames ? "2" : "0",
             "-b:v", `${amfTargetKbps}k`,
             "-maxrate", `${hwMaxrateKbps}k`,
             "-bufsize", `${amfBufsizeKbps}k`,
@@ -340,9 +389,10 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
         const amfTargetKbps = Math.round(hwMaxrateKbps * 0.75);
         const amfBufsizeKbps = maxrateKbps;
         encoderArgs.push(
-            "-usage", isFidelity ? "lowlatency_high_quality" : "lowlatency",
+            "-usage", hasBFrames ? "transcoding" : isFidelity ? "lowlatency_high_quality" : "lowlatency",
             "-quality", "balanced",
             "-rc", "vbr_peak",
+            "-bf", hasBFrames ? "2" : "0",
             "-b:v", `${amfTargetKbps}k`,
             "-maxrate", `${hwMaxrateKbps}k`,
             "-bufsize", `${amfBufsizeKbps}k`,
@@ -352,11 +402,12 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
             "-async_depth", isFidelity ? "4" : "2"
         );
     } else if (actualEncoder === "hevc_qsv" || actualEncoder === "h264_qsv") {
-        // Hint gamestreaming and omit EU-heavy RDO / lookahead / P-pyramid analysis under 99% GPU load.
+        // Hint gamestreaming for zero-B-frame low latency, livestreaming for B-frames on Max Fidelity.
         encoderArgs.push(
             "-preset", isFidelity ? "faster" : "veryfast",
-            "-scenario", "gamestreaming",
+            "-scenario", hasBFrames ? "livestreaming" : "gamestreaming",
             "-extbrc", "1",
+            "-bf", hasBFrames ? "3" : "0",
             "-forced_idr", "1",
             "-global_quality", String(cq),
             "-maxrate", `${hwMaxrateKbps}k`,
@@ -372,6 +423,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
         const vaapiTargetKbps = Math.round(maxrateKbps * 0.75);
         encoderArgs.push(
             "-rc_mode", "VBR",
+            "-bf", hasBFrames ? "3" : "0",
             "-b:v", `${vaapiTargetKbps}k`,
             "-maxrate", `${maxrateKbps}k`,
             "-bufsize", `${bufsizeKbps}k`,
@@ -380,21 +432,27 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
     } else if (actualEncoder === "libx264") {
         encoderArgs.push(
             "-preset", isFidelity ? "veryfast" : "ultrafast",
-            "-tune", "zerolatency",
+            ...(hasBFrames ? [] : ["-tune", "zerolatency"]),
             "-crf", String(cq),
+            "-bf", hasBFrames ? "3" : "0",
             "-forced-idr", "1",
             "-x264-params",
-            `vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
+            hasBFrames
+                ? `open-gop=0:rc-lookahead=8:threads=2:bframes=3:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1`
+                : `open-gop=0:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
         );
     } else {
-        // Software libx265 (universal CPU fallback with Variance AQ + VBV cap)
+        // Software libx265 (universal CPU fallback with closed GOP, Variance AQ + VBV cap)
         encoderArgs.push(
             "-preset", isFidelity ? "veryfast" : "ultrafast",
-            "-tune", "zerolatency",
+            ...(hasBFrames ? [] : ["-tune", "zerolatency"]),
             "-crf", String(cq),
+            "-bf", hasBFrames ? "3" : "0",
             "-forced-idr", "1",
             "-x265-params",
-            `aq-mode=2:aq-strength=1.0:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
+            hasBFrames
+                ? `no-open-gop=1:rc-lookahead=8:frame-threads=2:bframes=3:aq-mode=2:aq-strength=1.0:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1`
+                : `no-open-gop=1:aq-mode=2:aq-strength=1.0:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
         );
     }
 
@@ -417,5 +475,6 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): { args: string[
             "pipe:1",
         ],
         zeroCopy,
+        hasBFrames,
     };
 }

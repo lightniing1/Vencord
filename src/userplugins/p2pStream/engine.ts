@@ -12,6 +12,7 @@ import { ensureAudioHelper, resolveAudioHelper } from "./audioHelperManager";
 import {
     buildCaptureArgs as buildCaptureArgsFromOpts,
     type CaptureBackendKind,
+    estimateAudioLeadOffsetMs,
     resolveActiveEncoderName,
 } from "./captureArgs";
 import {
@@ -148,11 +149,12 @@ export class P2PStreamEngine {
     private broadcastChannelId: string | null = null;
     private broadcastStreamId: string | null = null;
     private broadcastMeta: StreamMeta | null = null;
-    private broadcastSrtLatencyUs = SRT_LATENCY_LOW_US;
+    private broadcastSrtLatencyUs = SRT_LATENCY_FIDELITY_US;
     private broadcastEncoder: ConcreteEncoderKind | null = null;
     private broadcastQuality: StreamQualityPreset | null = null;
     private initialBroadcastQuality: StreamQualityPreset | null = null;
     private broadcastVideoCodec: VideoCodecKind = "hevc";
+    private broadcastHasBFrames = false;
     private relaunchCaptureForQuality: ((nextQuality: StreamQualityPreset) => void) | null = null;
     private relaunchCaptureForCodec: ((nextCodec: VideoCodecKind) => void) | null = null;
     private broadcastCaptureBackend: CaptureBackendKind | null = null;
@@ -536,7 +538,7 @@ export class P2PStreamEngine {
                     : "native";
             const scaledTarget = computeScaledDimensions(opts.sourceWidth, opts.sourceHeight, resolutionPreset);
             const latencyMode: StreamLatencyMode =
-                opts.latencyMode === "max_fidelity" ? "max_fidelity" : "low_latency";
+                opts.latencyMode === "low_latency" ? "low_latency" : "max_fidelity";
             const srtLatencyUs = latencyMode === "max_fidelity" ? SRT_LATENCY_FIDELITY_US : SRT_LATENCY_LOW_US;
 
             const audioBitrateKbps: AudioBitrateKbps =
@@ -565,6 +567,7 @@ export class P2PStreamEngine {
             const streamerSecret = randomToken(32);
 
             let captureTimelineStartNs: bigint | null = null;
+            let currentAudioLeadOffsetMs = 25;
             const injector = audioEnabled ? new MpegTsAudioInjector() : null;
             this.mpegtsAudioInjector = injector;
 
@@ -617,10 +620,10 @@ export class P2PStreamEngine {
                 }
                 injector?.reset();
                 captureTimelineStartNs = null;
-                this.previewBridge?.clearStaticKeyframe();
+                this.previewBridge?.resetTimeline();
 
                 const effectiveCodec = codecOverride ?? currentVideoCodec;
-                const { args: captureArgs, zeroCopy } = buildCaptureArgsFromOpts({
+                const { args: captureArgs, zeroCopy, hasBFrames } = buildCaptureArgsFromOpts({
                     sourceKind,
                     monitorIdx,
                     windowHwnd,
@@ -638,6 +641,8 @@ export class P2PStreamEngine {
                     sourceHeight: opts.sourceHeight,
                     monitorRefreshRate,
                 });
+                currentAudioLeadOffsetMs = estimateAudioLeadOffsetMs(encoder, effectiveCodec, fps, hasBFrames, caps);
+                injector?.setAudioLeadOffsetMs(currentAudioLeadOffsetMs);
                 const spawned = spawnFfmpeg(
                     caps.binaryPath,
                     captureArgs,
@@ -653,9 +658,12 @@ export class P2PStreamEngine {
                 this.captureProc = proc;
                 this.broadcastCaptureBackend = backend;
                 this.broadcastZeroCopy = zeroCopy;
+                this.broadcastHasBFrames = hasBFrames;
                 if (this.broadcastMeta) {
                     this.broadcastMeta = {
                         ...this.broadcastMeta,
+                        hasBFrames,
+                        latencyMode,
                         encoderLabel: formatEncoderHardwareLabel(
                             resolveActiveEncoderName(encoder, effectiveCodec, caps),
                             zeroCopy,
@@ -710,7 +718,8 @@ export class P2PStreamEngine {
                         pendingRecoveryReason = null;
                     }
                     if (captureTimelineStartNs === null) {
-                        captureTimelineStartNs = process.hrtime.bigint();
+                        // Backdate audio origin by encoder video/B-frame reorder delay so live Opus shares video's capture clock
+                        captureTimelineStartNs = process.hrtime.bigint() - BigInt(currentAudioLeadOffsetMs) * 1_000_000n;
                     }
 
                     if (this.viewerRelays.size > 0) {
@@ -966,6 +975,8 @@ export class P2PStreamEngine {
                     fps,
                     quality: currentQuality,
                     resolutionPreset,
+                    latencyMode,
+                    hasBFrames: this.broadcastHasBFrames,
                     hasIpv6: canUseSrt,
                     hasAudio: audioEnabled,
                     audioCodec: audioEnabled ? "opus" : undefined,
@@ -1074,6 +1085,8 @@ export class P2PStreamEngine {
                     this.broadcastMeta = {
                         ...this.broadcastMeta,
                         codec: nextCodec === "h264" ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC,
+                        hasBFrames: this.broadcastHasBFrames,
+                        latencyMode,
                         encoderLabel: formatEncoderHardwareLabel(
                             resolveActiveEncoderName(encoder, nextCodec, caps),
                             this.broadcastZeroCopy,
@@ -1750,7 +1763,7 @@ export class P2PStreamEngine {
                 accept.passphrase,
                 false,
                 allowLoopback,
-                accept.srtLatencyUs ?? SRT_LATENCY_LOW_US
+                accept.srtLatencyUs ?? SRT_LATENCY_FIDELITY_US
             );
             let watchClosed = false;
             const bridge = await createLocalHttpFrameBridge({
@@ -2048,6 +2061,7 @@ export class P2PStreamEngine {
         this.broadcastQuality = null;
         this.initialBroadcastQuality = null;
         this.broadcastVideoCodec = "hevc";
+        this.broadcastHasBFrames = false;
         this.relaunchCaptureForQuality = null;
         this.relaunchCaptureForCodec = null;
         if (this.viewerAnnounceTimer) {

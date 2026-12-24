@@ -244,6 +244,7 @@ const lastDcQualityNoticeAt = new Map<string, number>();
 const lastKnownWatchedEncoder = new Map<string, string>();
 const lastKnownWatchedCodec = new Map<string, string>();
 const lastKnownWatchedViewerIds = new Map<string, string[]>();
+const lastKnownWatchedHasBFrames = new Map<string, boolean>();
 const notifiedCodecFallback = new Set<string>();
 let cachedHevcDecodeSupport: boolean | null = null;
 
@@ -337,6 +338,7 @@ function clearWatchedTracking(streamId?: string): void {
         lastKnownWatchedEncoder.delete(streamId);
         lastKnownWatchedCodec.delete(streamId);
         lastKnownWatchedViewerIds.delete(streamId);
+        lastKnownWatchedHasBFrames.delete(streamId);
         notifiedCodecFallback.delete(streamId);
         return;
     }
@@ -349,6 +351,7 @@ function clearWatchedTracking(streamId?: string): void {
     lastKnownWatchedEncoder.clear();
     lastKnownWatchedCodec.clear();
     lastKnownWatchedViewerIds.clear();
+    lastKnownWatchedHasBFrames.clear();
     notifiedCodecFallback.clear();
 }
 
@@ -459,13 +462,15 @@ function applyLocalStatusFromEngine(s: EngineStatus): void {
         const knownEncoder = lastKnownWatchedEncoder.get(w.streamId);
         const knownCodec = lastKnownWatchedCodec.get(w.streamId);
         const knownViewers = lastKnownWatchedViewerIds.get(w.streamId);
-        if (knownQuality || knownEncoder || knownCodec || knownViewers) {
+        const knownBFrames = lastKnownWatchedHasBFrames.get(w.streamId);
+        if (knownQuality || knownEncoder || knownCodec || knownViewers || knownBFrames !== undefined) {
             w.streamMeta = {
                 ...w.streamMeta,
                 ...(knownQuality ? { quality: knownQuality } : {}),
                 ...(knownEncoder ? { encoderLabel: knownEncoder } : {}),
                 ...(knownCodec ? { codec: knownCodec } : {}),
                 ...(knownViewers ? { viewerIds: knownViewers.length > 0 ? knownViewers : undefined } : {}),
+                ...(knownBFrames !== undefined ? { hasBFrames: knownBFrames } : {}),
             };
         }
     }
@@ -737,6 +742,7 @@ function computeStageFingerprint(channelId: string | null): string {
             t.meta.codec,
             t.meta.quality,
             t.meta.encoderLabel,
+            t.meta.hasBFrames ?? false,
             t.meta.viewerIds ?? [],
         ]),
         u: snap.unwatchedRemotes.map(r => [r.streamId, r.meta.sourceName, r.meta.viewerIds ?? []]),
@@ -1176,6 +1182,9 @@ function startWebRtcViewerTile(
     if (target.meta.quality) {
         lastKnownWatchedQuality.set(target.streamId, target.meta.quality);
     }
+    if (typeof target.meta.hasBFrames === "boolean") {
+        lastKnownWatchedHasBFrames.set(target.streamId, target.meta.hasBFrames);
+    }
     if (target.meta.viewerIds && target.meta.viewerIds.length > 0) {
         lastKnownWatchedViewerIds.set(
             target.streamId,
@@ -1430,6 +1439,9 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
                 }
                 if (target.meta.quality) {
                     lastKnownWatchedQuality.set(target.streamId, target.meta.quality);
+                }
+                if (typeof target.meta.hasBFrames === "boolean") {
+                    lastKnownWatchedHasBFrames.set(target.streamId, target.meta.hasBFrames);
                 }
                 if (target.meta.viewerIds && target.meta.viewerIds.length > 0) {
                     lastKnownWatchedViewerIds.set(
@@ -1705,6 +1717,20 @@ function handleChannelRemoteStreams(found: ActiveStreamInfo[], channelId: string
                     ...srtWatched.streamMeta,
                     viewerIds: nextViewers.length > 0 ? nextViewers : undefined,
                 };
+            }
+        }
+        if (typeof remote.meta.hasBFrames === "boolean") {
+            const prevB = lastKnownWatchedHasBFrames.get(remote.streamId);
+            if (prevB !== remote.meta.hasBFrames) {
+                lastKnownWatchedHasBFrames.set(remote.streamId, remote.meta.hasBFrames);
+                const rtcWatched = webrtcViewers.get(remote.streamId);
+                if (rtcWatched && rtcWatched.streamMeta.hasBFrames !== remote.meta.hasBFrames) {
+                    rtcWatched.streamMeta = { ...rtcWatched.streamMeta, hasBFrames: remote.meta.hasBFrames };
+                }
+                const srtWatched = localStatus?.watched.find(w => w.streamId === remote.streamId);
+                if (srtWatched && srtWatched.streamMeta.hasBFrames !== remote.meta.hasBFrames) {
+                    srtWatched.streamMeta = { ...srtWatched.streamMeta, hasBFrames: remote.meta.hasBFrames };
+                }
             }
         }
         if (remote.meta.quality) {

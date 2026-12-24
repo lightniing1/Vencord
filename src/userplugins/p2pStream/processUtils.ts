@@ -219,14 +219,14 @@ export function buildSrtUrl(
     passphrase: string,
     isSender: boolean,
     allowLoopback: boolean,
-    latencyUs = SRT_LATENCY_LOW_US
+    latencyUs = SRT_LATENCY_FIDELITY_US
 ): string {
     if (!isGlobalUnicastIpv6(ipv6, allowLoopback)) throw new Error("Invalid peer IPv6 address.");
     if (!isValidPort(port)) throw new Error("Invalid SRT port.");
     if (!isValidPassphrase(passphrase)) throw new Error("Invalid SRT passphrase.");
     const safeLatency = Number.isFinite(latencyUs)
         ? Math.max(40_000, Math.min(500_000, Math.trunc(latencyUs)))
-        : SRT_LATENCY_LOW_US;
+        : SRT_LATENCY_FIDELITY_US;
 
     const params = new URLSearchParams({
         mode,

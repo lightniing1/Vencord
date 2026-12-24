@@ -7,6 +7,7 @@
 import { findByPropsLazy } from "@webpack";
 import { FluxDispatcher, MediaEngineStore } from "@webpack/common";
 
+import { AudioSyncScheduler, type VideoPlayoutClock } from "./avSync";
 import { DEFAULT_OPUS_CHANNELS, DEFAULT_OPUS_SAMPLE_RATE } from "./protocol";
 
 const MediaEngineActions = findByPropsLazy("setLocalVolume", "toggleLocalMute") as {
@@ -62,23 +63,28 @@ export function toggleDiscordStreamMute(streamerId: string): void {
     });
 }
 
-const TARGET_JITTER_CUSHION_SEC = 0.045;
-const MAX_SCHEDULE_DRIFT_SEC = 0.25;
 const FADE_IN_SAMPLES = 96; // 2 ms @ 48 kHz
 const MAX_DECODER_RECOVERIES = 5;
+
+export interface P2PAudioPlayerOptions {
+    hasBFrames?: boolean;
+    getVideoClock?: () => VideoPlayoutClock | null;
+}
 
 /**
  * Low-latency WebCodecs Opus + Web Audio playback engine bound directly to Discord's
  * `MediaEngineStore` (`"stream"` context volume/mute + output device + output volume + self-deaf).
+ * Aligns decoded PCM playout to the video renderer's presentation clock for tight A/V lip-sync.
  */
 export class P2PAudioPlayer {
     private readonly streamerId: string;
+    private readonly syncScheduler: AudioSyncScheduler;
+    private readonly getVideoClock: (() => VideoPlayoutClock | null) | null;
     private readonly activeNodes = new Set<AudioBufferSourceNode>();
 
     private ctx: AudioContext | null = null;
     private gainNode: GainNode | null = null;
     private decoder: AudioDecoder | null = null;
-    private nextPlayTime = 0;
     private closed = false;
     private decoderExhausted = false;
     private recoveries = 0;
@@ -87,8 +93,10 @@ export class P2PAudioPlayer {
     private scratchBuffer: Float32Array<ArrayBuffer> = new Float32Array(0);
     private readonly storeListener: () => void;
 
-    constructor(streamerId: string) {
+    constructor(streamerId: string, opts: P2PAudioPlayerOptions = {}) {
         this.streamerId = streamerId;
+        this.syncScheduler = new AudioSyncScheduler({ hasBFrames: opts.hasBFrames });
+        this.getVideoClock = opts.getVideoClock ?? null;
         this.storeListener = () => {
             this.syncAudioSettings();
         };
@@ -188,6 +196,7 @@ export class P2PAudioPlayer {
                         // ignore
                     }
                     this.healthyPackets = 0;
+                    this.syncScheduler.reset();
                     if (this.recoveries < MAX_DECODER_RECOVERIES) {
                         this.recoveries++;
                         this.decoder = this.createDecoder();
@@ -215,18 +224,23 @@ export class P2PAudioPlayer {
             const channels = Math.min(DEFAULT_OPUS_CHANNELS, Math.max(1, data.numberOfChannels));
             if (frames <= 0) return;
 
-            const now = this.ctx.currentTime;
-            if (this.nextPlayTime > now + MAX_SCHEDULE_DRIFT_SEC) {
+            const sampleRate = data.sampleRate || DEFAULT_OPUS_SAMPLE_RATE;
+            const ctxWithLat = this.ctx as AudioContext & { outputLatency?: number; baseLatency?: number };
+            const outputLatencySec = (ctxWithLat.outputLatency ?? 0) + (ctxWithLat.baseLatency ?? 0);
+            const plan = this.syncScheduler.planPacket(
+                data.timestamp / 1000,
+                frames / sampleRate,
+                this.ctx.currentTime,
+                performance.now(),
+                outputLatencySec,
+                this.getVideoClock?.() ?? null
+            );
+            if (plan.action === "drop") {
                 return;
             }
+            const { applyFadeIn } = plan;
 
-            let applyFadeIn = false;
-            if (this.nextPlayTime < now + 0.005) {
-                this.nextPlayTime = now + TARGET_JITTER_CUSHION_SEC;
-                applyFadeIn = true;
-            }
-
-            const audioBuffer = this.ctx.createBuffer(channels, frames, data.sampleRate || DEFAULT_OPUS_SAMPLE_RATE);
+            const audioBuffer = this.ctx.createBuffer(channels, frames, sampleRate);
 
             if (data.format === "f32") {
                 const needed = frames * data.numberOfChannels;
@@ -265,16 +279,30 @@ export class P2PAudioPlayer {
                 }
             }
 
+            if (plan.hardResync) {
+                // Stop already-scheduled future nodes so a backward hard resync never doubles/overlaps audio.
+                for (const node of this.activeNodes) {
+                    try {
+                        node.onended = null;
+                        node.stop();
+                        node.disconnect();
+                    } catch {
+                        // ignore
+                    }
+                }
+                this.activeNodes.clear();
+            }
+
             const source = this.ctx.createBufferSource();
             source.buffer = audioBuffer;
+            source.playbackRate.value = plan.playbackRate;
             source.connect(this.gainNode);
             this.activeNodes.add(source);
             source.onended = () => {
                 this.activeNodes.delete(source);
                 source.disconnect();
             };
-            source.start(this.nextPlayTime);
-            this.nextPlayTime += audioBuffer.duration;
+            source.start(plan.playTimeSec);
 
             this.healthyPackets++;
             if (this.recoveries > 0 && this.healthyPackets >= 50) {
@@ -308,6 +336,7 @@ export class P2PAudioPlayer {
             }
             if (this.recoveries < MAX_DECODER_RECOVERIES) {
                 this.recoveries++;
+                this.syncScheduler.reset();
                 this.decoder = this.createDecoder();
             } else {
                 this.decoderExhausted = true;
@@ -319,6 +348,7 @@ export class P2PAudioPlayer {
     close(): void {
         if (this.closed) return;
         this.closed = true;
+        this.syncScheduler.reset();
         MediaEngineStore?.removeChangeListener?.(this.storeListener);
 
         for (const node of this.activeNodes) {

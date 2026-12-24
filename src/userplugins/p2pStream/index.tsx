@@ -157,8 +157,8 @@ const settings = definePluginSettings({
     },
     defaultLatencyMode: {
         type: OptionType.SELECT,
-        description: "Default priority mode — Low Latency for competitive games & live chat; Max Fidelity (+20–70 ms) for movies, dark/detailed scenes, or lower bitrates",
-        options: LATENCY_OPTIONS.map(o => ({ ...o, ...(o.value === "low_latency" ? { default: true } : {}) })),
+        description: "Default priority mode — Max Fidelity (B-Frames + A/V Sync) for best quality; Low Latency (~120 ms, no B-frames) for fast competitive/callout streams",
+        options: LATENCY_OPTIONS.map(o => ({ ...o, ...(o.value === "max_fidelity" ? { default: true } : {}) })),
     },
     encoder: {
         type: OptionType.SELECT,
@@ -223,7 +223,7 @@ const getPluginSettings = () => {
         defaultFps,
         defaultQuality: (settings.store.defaultQuality || "high") as StreamQualityPreset,
         defaultResolution: (settings.store.defaultResolution || "1080p") as StreamResolutionPreset,
-        defaultLatencyMode: (settings.store.defaultLatencyMode || "low_latency") as StreamLatencyMode,
+        defaultLatencyMode: (settings.store.defaultLatencyMode || "max_fidelity") as StreamLatencyMode,
         encoder: (settings.store.encoder || "auto") as VideoEncoderKind,
         defaultShareAudio: settings.store.defaultShareAudio === true,
         audioBitrateKbps,

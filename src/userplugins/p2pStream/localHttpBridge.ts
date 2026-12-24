@@ -34,6 +34,7 @@ export interface LocalHttpBridge {
     writeMpegTs(chunk: Buffer): void;
     writeAudioFrame(opusPayload: Buffer, timestampUs: bigint): void;
     clearStaticKeyframe(): void;
+    resetTimeline(): void;
     close(sync?: boolean): Promise<void>;
 }
 
@@ -304,6 +305,10 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
         clearStaticKeyframe() {
             latestStaticKeyframe = null;
             demuxer.clearPendingVideo();
+        },
+        resetTimeline() {
+            latestStaticKeyframe = null;
+            demuxer.resetTimeline();
         },
         close,
     };

@@ -318,12 +318,23 @@ function StreamTile({
         }
 
         let activeDecoderCodec = effectiveCodec;
+        const hasBFrames = Boolean(tile.meta.hasBFrames);
         const abort = new AbortController();
         let closed = false;
         let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
         let unsubscribeRtcFrames: (() => void) | null = null;
         let unsubscribeRtcAudio: (() => void) | null = null;
-        let audioPlayer: P2PAudioPlayer | null = tile.isPreview ? null : new P2PAudioPlayer(tile.meta.streamerId);
+        const pacer = new FramePacer<VideoFrame>({
+            targetFps: tile.meta.fps,
+            isPreview: tile.isPreview,
+            hasBFrames,
+        });
+        let audioPlayer: P2PAudioPlayer | null = tile.isPreview
+            ? null
+            : new P2PAudioPlayer(tile.meta.streamerId, {
+                  hasBFrames,
+                  getVideoClock: () => pacer.getPlayoutClock(),
+              });
         let framesThisSec = 0;
         let lastFpsTick = 0;
         let lastFrameAt = 0;
@@ -351,12 +362,13 @@ function StreamTile({
         let triggeredFallback = false;
         let requestedH264 = false;
         let lastThumbAt = 0;
-        const pacer = new FramePacer<VideoFrame>({
-            targetFps: tile.meta.fps,
-            isPreview: tile.isPreview,
-        });
-        const decodeQueueDropThreshold =
-            tile.meta.fps === DYNAMIC_FPS || tile.meta.fps > 60 ? 20 : DECODE_QUEUE_DROP_THRESHOLD;
+        const decodeQueueDropThreshold = hasBFrames
+            ? tile.meta.fps === DYNAMIC_FPS || tile.meta.fps > 60
+                ? 32
+                : 24
+            : tile.meta.fps === DYNAMIC_FPS || tile.meta.fps > 60
+              ? 20
+              : DECODE_QUEUE_DROP_THRESHOLD;
         let decoder: VideoDecoder | null = null;
         let rafId: number | null = null;
         let thumbInFlight = false;
@@ -737,7 +749,7 @@ function StreamTile({
                         activeDecoderCodec.startsWith("avc1.") && h264ForceSoftware
                             ? "no-preference"
                             : "prefer-hardware",
-                    optimizeForLatency: true,
+                    optimizeForLatency: !hasBFrames,
                 });
                 return dec;
             } catch (err) {
@@ -941,7 +953,7 @@ function StreamTile({
             thumbCanvas.width = 0;
             thumbCanvas.height = 0;
         };
-    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, codecEffectKey, tile.meta.fps, tile.isPreview, tile.meta.streamerId]);
+    }, [tile.playerUrl, tile.playerToken, tile.webrtcViewer, codecEffectKey, tile.meta.fps, tile.isPreview, tile.meta.streamerId, tile.meta.hasBFrames]);
 
     const toggleFullscreen = (e: React.MouseEvent) => {
         e.stopPropagation();
@@ -1040,6 +1052,10 @@ function StreamTile({
                         <span className="vc-p2p-stats-value">{statsBitrateText}</span>
                         <span className="vc-p2p-stats-label">Audio</span>
                         <span className="vc-p2p-stats-value">{statsAudioText}</span>
+                        <span className="vc-p2p-stats-label">B-Frames</span>
+                        <span className="vc-p2p-stats-value">
+                            {tile.meta.hasBFrames ? "On (A/V Sync)" : "Off"}
+                        </span>
                         {statsQualityPreset && (
                             <>
                                 <span className="vc-p2p-stats-label">Quality Preset</span>

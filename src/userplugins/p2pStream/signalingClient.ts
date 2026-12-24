@@ -278,6 +278,12 @@ export function decryptPresenceRecords(
                 typeof meta.quality === "string" && VALID_QUALITIES.has(meta.quality as StreamQualityPreset)
                     ? (meta.quality as StreamQualityPreset)
                     : undefined;
+            meta.latencyMode =
+                meta.latencyMode === "max_fidelity" || meta.latencyMode === "low_latency"
+                    ? meta.latencyMode
+                    : undefined;
+            meta.hasBFrames =
+                meta.hasBFrames === true ? true : meta.hasBFrames === false ? false : undefined;
             meta.thumbnailDataUrl = sanitizeThumbnail(meta.thumbnailDataUrl);
             const viewers = sanitizeViewerIds(meta.viewerIds, item.streamerId);
             meta.viewerIds = viewers.length > 0 ? viewers : undefined;

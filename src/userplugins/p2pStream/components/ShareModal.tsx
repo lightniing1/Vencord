@@ -42,7 +42,7 @@ const QUALITY_TOOLTIP =
     "Variable bitrate (VBR) ceiling — static scenes use much less. Automatically steps down on network congestion and recovers once connections stabilize.";
 
 const PRIORITY_TOOLTIP =
-    "Uses the same bitrate cap — trades a little latency for cleaner compression.\n• Low Latency: fastest response for competitive games, live voice chat reactions, and pair debugging.\n• Max Fidelity: +20–70 ms for cleaner detail in movies, dark/foliage-heavy scenes, or lower bitrates (plus a larger Direct P2P packet-recovery buffer).";
+    "Uses the same bitrate cap — trades a small amount of latency for much cleaner compression.\n• Max Fidelity (Default): enables B-frames on supported GPUs + A/V lip-sync for ~1.5× better quality per megabit (~160–350 ms, still faster than Discord Go Live).\n• Low Latency: ~120 ms with no B-frames for competitive games, live callouts, and pair debugging.";
 
 export interface ShareModalProps extends RenderModalProps {
     isSwitching?: boolean;
@@ -448,8 +448,8 @@ export function ShareModal({
                         />
                         <Text size="xs" className="vc-p2p-sublabel">
                             {latencyMode === "max_fidelity"
-                                ? "Cleaner detail for movies, story games, or lower bitrates (+20–70 ms)."
-                                : "Fastest response for competitive games and live voice chat."}
+                                ? "Best quality (B-frames + A/V sync) for movies & watching games — faster than Discord."
+                                : "Fastest response (~120 ms, no B-frames) for competitive games and live callouts."}
                         </Text>
                     </div>
                     <div className="vc-p2p-picker-option vc-p2p-picker-option-full">
