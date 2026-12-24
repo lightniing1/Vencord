@@ -1465,7 +1465,7 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
         if (useSrtTier1) {
             if (!localStatus?.ffmpegReady) {
                 showToast({
-                    text: "Setting up P2P engine (downloading FFmpeg 9.1 on first use)...",
+                    text: "Setting up P2P engine (downloading FFmpeg on first use)...",
                     variant: "default",
                     position: "bottom",
                     duration: 4000,
@@ -2344,10 +2344,17 @@ async function startP2PBroadcast(params: {
     try {
         if (!localStatus?.ffmpegReady) {
             showToast({
-                text: "Setting up P2P engine (downloading FFmpeg 9.1 on first use)...",
+                text: "Setting up P2P engine (downloading FFmpeg on first use)...",
                 variant: "default",
                 position: "bottom",
                 duration: 4000,
+            });
+        } else if (!latestCfg.ffmpegPath && localStatus.ffmpegNeedsUpgrade) {
+            showToast({
+                text: "Updating P2P engine (downloading FFmpeg for window B-frames)...",
+                variant: "default",
+                position: "bottom",
+                duration: 4500,
             });
         }
         lastNotifiedHostCodec = "hevc";
@@ -2388,7 +2395,6 @@ async function startP2PBroadcast(params: {
             resolution,
             sourceWidth: source.bounds?.width ?? source.width,
             sourceHeight: source.bounds?.height ?? source.height,
-            monitorRefreshRate: source.refreshRate,
             latencyMode,
             enableAudio: shareAudio,
             audioBitrateKbps: latestCfg.audioBitrateKbps,

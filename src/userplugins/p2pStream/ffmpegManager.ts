@@ -19,12 +19,13 @@ import type { ConcreteEncoderKind, VideoEncoderKind } from "./protocol";
 const execFileAsync = promisify(execFile);
 
 /**
- * Immutable pinned FFmpeg Windows release (GyanD/codexffmpeg 9.1 essentials with libsrt + NVENC/AMF/QSV).
+ * Immutable pinned FFmpeg Windows release (GyanD/codexffmpeg git build with `gfxcapture dup_frames`, libsrt, and NVENC/AMF/QSV).
+ * Includes upstream FFmpeg commit 9627f97678279549b45d459290f35a29b0dc0cfe (`avfilter/vsrc_gfxcapture: add dup_frames option`).
  * Download fails closed if SHA-256 verification fails or redirects leave the allowlisted HTTPS hosts.
  */
 const FFMPEG_WIN_DOWNLOAD = {
-    url: "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
-    sha256: "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+    url: "https://github.com/GyanD/codexffmpeg/releases/download/2026-12-24-git-2e805fa820/ffmpeg-2026-12-24-git-2e805fa820-essentials_build.zip",
+    sha256: "4da0bc2380c9dab04bfb6b0c9c2cf4a5fd36a6b79b2282c404416c75559efbc9",
     allowedHosts: new Set([
         "github.com",
         "objects.githubusercontent.com",
@@ -42,6 +43,8 @@ export interface FfmpegCapabilities {
     binaryPath: string;
     hasLibsrt: boolean;
     hasGfxcapture: boolean;
+    /** True when `gfxcapture` supports `dup_frames` (prevents static-window B-frame stalls). */
+    hasGfxcaptureDupFrames?: boolean;
     hasDdagrab: boolean;
     ddagrabWorking: boolean;
     availableEncoders: ConcreteEncoderKind[];
@@ -64,6 +67,7 @@ export interface FfmpegCapabilities {
 }
 
 const probeCache = new Map<string, FfmpegCapabilities>();
+const pendingProbes = new Map<string, Promise<FfmpegCapabilities | null>>();
 
 export function getManagedBinDir(): string {
     const base =
@@ -213,11 +217,16 @@ async function testDirectD3d11FilterWorks(
     }
 }
 
-async function testDirectD3d11Works(binaryPath: string, encoder: ConcreteEncoderKind): Promise<boolean> {
+async function testDirectD3d11Works(
+    binaryPath: string,
+    encoder: ConcreteEncoderKind,
+    hasGfxcaptureDupFrames = false
+): Promise<boolean> {
+    const dupOpt = hasGfxcaptureDupFrames ? ":dup_frames=1" : "";
     return testDirectD3d11FilterWorks(
         binaryPath,
         encoder,
-        "gfxcapture=monitor_idx=0:max_framerate=30:width=-2:height=-2"
+        `gfxcapture=monitor_idx=0:max_framerate=30${dupOpt}:width=-2:height=-2`
     );
 }
 
@@ -375,21 +384,37 @@ async function testDdagrabCpuWorks(binaryPath: string): Promise<boolean> {
 async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | null> {
     const cached = probeCache.get(binaryPath);
     if (cached) return cached;
+    const inflight = pendingProbes.get(binaryPath);
+    if (inflight) return inflight;
 
-    try {
-        const [{ stdout: verOut }, { stdout: encOut }, { stdout: fltOut }, devOut] = await Promise.all([
-            execFileAsync(binaryPath, ["-version"], { timeout: 5000, windowsHide: true }),
-            execFileAsync(binaryPath, ["-hide_banner", "-encoders"], { timeout: 5000, windowsHide: true }),
-            execFileAsync(binaryPath, ["-hide_banner", "-filters"], { timeout: 5000, windowsHide: true }),
-            process.platform === "linux"
-                ? execFileAsync(binaryPath, ["-hide_banner", "-devices"], { timeout: 5000, windowsHide: true })
-                      .then(r => r.stdout)
-                      .catch(() => "")
-                : Promise.resolve(""),
-        ]);
+    const promise = (async (): Promise<FfmpegCapabilities | null> => {
+        try {
+            const [{ stdout: verOut }, { stdout: encOut }, { stdout: fltOut }, devOut] = await Promise.all([
+                execFileAsync(binaryPath, ["-version"], { timeout: 5000, windowsHide: true }),
+                execFileAsync(binaryPath, ["-hide_banner", "-encoders"], { timeout: 5000, windowsHide: true }),
+                execFileAsync(binaryPath, ["-hide_banner", "-filters"], { timeout: 5000, windowsHide: true }),
+                process.platform === "linux"
+                    ? execFileAsync(binaryPath, ["-hide_banner", "-devices"], { timeout: 5000, windowsHide: true })
+                          .then(r => r.stdout)
+                          .catch(() => "")
+                    : Promise.resolve(""),
+            ]);
 
-        const hasLibsrt = verOut.includes("--enable-libsrt");
-        const hasGfxcapture = /\bgfxcapture\b/.test(fltOut);
+            const hasLibsrt = verOut.includes("--enable-libsrt");
+            const hasGfxcapture = /\bgfxcapture\b/.test(fltOut);
+            let gfxHelpOut = "";
+            if (process.platform === "win32" && hasGfxcapture) {
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    gfxHelpOut = await execFileAsync(binaryPath, ["-hide_banner", "-h", "filter=gfxcapture"], {
+                        timeout: 10_000,
+                        windowsHide: true,
+                    })
+                        .then(r => r.stdout)
+                        .catch(() => "");
+                    if (gfxHelpOut) break;
+                }
+            }
+            const hasGfxcaptureDupFrames = hasGfxcapture && /\bdup_frames\b/.test(gfxHelpOut);
         const hasDdagrab = /\bddagrab\b/.test(fltOut);
         const hasPulse = process.platform === "linux" && /\bpulse\b/.test(devOut);
         const vaapiDevice = findLinuxVaapiDevice();
@@ -403,6 +428,7 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
                 binaryPath,
                 hasLibsrt,
                 hasGfxcapture,
+                hasGfxcaptureDupFrames,
                 hasDdagrab,
                 ddagrabWorking: false,
                 availableEncoders,
@@ -424,7 +450,12 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
             const d3dCandidates = workingEncoders.filter(e => e === "hevc_nvenc" || e === "hevc_amf");
             const [gfxResults, ddaResults] = await Promise.all([
                 hasGfxcapture
-                    ? Promise.all(d3dCandidates.map(async enc => ({ enc, ok: await testDirectD3d11Works(binaryPath, enc) })))
+                    ? Promise.all(
+                          d3dCandidates.map(async enc => ({
+                              enc,
+                              ok: await testDirectD3d11Works(binaryPath, enc, hasGfxcaptureDupFrames),
+                          }))
+                      )
                     : Promise.resolve([]),
                 hasDdagrab
                     ? Promise.all(d3dCandidates.map(async enc => ({ enc, ok: await testDirectD3d11DdagrabWorks(binaryPath, enc) })))
@@ -461,6 +492,7 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
             binaryPath,
             hasLibsrt,
             hasGfxcapture,
+            hasGfxcaptureDupFrames,
             hasDdagrab,
             ddagrabWorking,
             availableEncoders,
@@ -475,8 +507,18 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
         };
         probeCache.set(binaryPath, caps);
         return caps;
-    } catch {
-        return null;
+        } catch {
+            return null;
+        }
+    })();
+
+    pendingProbes.set(binaryPath, promise);
+    try {
+        return await promise;
+    } finally {
+        if (pendingProbes.get(binaryPath) === promise) {
+            pendingProbes.delete(binaryPath);
+        }
     }
 }
 
@@ -485,10 +527,14 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
  * 1. Validated explicit user-configured path (accepted if it has `libsrt`)
  * 2. Managed plugin bin directory (`%APPDATA%/Vencord/p2pStream/bin/ffmpeg.exe`)
  * 3. System PATH (`ffmpeg`) — on Windows, requires `gfxcapture` (FFmpeg 8.1+) so older system installs
- *    don't shadow the plugin's own auto-downloaded FFmpeg 9.1 binary.
+ *    don't shadow the plugin's own auto-downloaded FFmpeg binary.
  */
-export async function resolveFfmpeg(customPath?: string): Promise<FfmpegCapabilities | null> {
+export async function resolveFfmpeg(
+    customPath?: string,
+    opts?: { requireGfxcaptureDupFrames?: boolean }
+): Promise<FfmpegCapabilities | null> {
     const requireLibsrt = process.platform === "win32";
+    const requireDupFrames = process.platform === "win32" && Boolean(opts?.requireGfxcaptureDupFrames);
     if (customPath && customPath.trim()) {
         const safePath = validateCustomFfmpegPath(customPath);
         if (!safePath) {
@@ -504,11 +550,25 @@ export async function resolveFfmpeg(customPath?: string): Promise<FfmpegCapabili
     const managed = getManagedFfmpegPath();
     if (fs.existsSync(managed)) {
         const caps = await probeBinary(managed);
-        if (caps && (!requireLibsrt || caps.hasLibsrt) && (!requireGfx || caps.hasGfxcapture)) return caps;
+        if (
+            caps &&
+            (!requireLibsrt || caps.hasLibsrt) &&
+            (!requireGfx || caps.hasGfxcapture) &&
+            (!requireDupFrames || Boolean(caps.hasGfxcaptureDupFrames))
+        ) {
+            return caps;
+        }
     }
 
     const sysCaps = await probeBinary("ffmpeg");
-    if (sysCaps && (!requireLibsrt || sysCaps.hasLibsrt) && (!requireGfx || sysCaps.hasGfxcapture)) return sysCaps;
+    if (
+        sysCaps &&
+        (!requireLibsrt || sysCaps.hasLibsrt) &&
+        (!requireGfx || sysCaps.hasGfxcapture) &&
+        (!requireDupFrames || Boolean(sysCaps.hasGfxcaptureDupFrames))
+    ) {
+        return sysCaps;
+    }
 
     return null;
 }
@@ -539,6 +599,7 @@ async function fetchAllowlistedHttps(initialUrl: string, signal: AbortSignal): P
         const res = await fetch(parsed.toString(), { redirect: "manual", signal });
         if (res.status >= 300 && res.status < 400) {
             const loc = res.headers.get("location");
+            void res.body?.cancel().catch(() => {});
             if (!loc) throw new Error(`Redirect response missing Location header (HTTP ${res.status}).`);
             current = new URL(loc, parsed).toString();
             continue;
@@ -642,19 +703,39 @@ export async function downloadManagedFfmpeg(
 
         // Verify the extracted binary BEFORE moving into final path
         const probed = await probeBinary(tmpExe);
-        if (!probed || !probed.hasLibsrt) {
-            throw new Error("Downloaded FFmpeg binary failed verification or lacks libsrt.");
+        if (!probed || !probed.hasLibsrt || !probed.hasGfxcapture || !probed.hasGfxcaptureDupFrames) {
+            throw new Error("Downloaded FFmpeg binary failed verification (missing libsrt or gfxcapture dup_frames).");
         }
 
         const targetPath = getManagedFfmpegPath();
-        await fsp.rename(tmpExe, targetPath);
-        probeCache.delete(tmpExe);
+        const oldPath = `${targetPath}.old`;
+        await fsp.rm(oldPath, { force: true }).catch(() => {});
+        try {
+            await fsp.rename(tmpExe, targetPath);
+        } catch (err) {
+            const code = (err as NodeJS.ErrnoException | undefined)?.code;
+            const retryable = code === "EPERM" || code === "EACCES" || code === "EBUSY";
+            if (!retryable || !fs.existsSync(targetPath)) {
+                throw err;
+            }
+            // NTFS permits renaming a running .exe on the same volume, letting us swap in place cleanly.
+            await fsp.rename(targetPath, oldPath);
+            try {
+                await fsp.rename(tmpExe, targetPath);
+            } catch (swapErr) {
+                await fsp.rename(oldPath, targetPath).catch(() => {});
+                throw swapErr;
+            }
+            void fsp.rm(oldPath, { force: true }).catch(() => {});
+        }
+        probeCache.delete(targetPath);
         const finalCaps: FfmpegCapabilities = { ...probed, binaryPath: targetPath };
         probeCache.set(targetPath, finalCaps);
         onProgress?.(100);
 
         return finalCaps;
     } finally {
+        probeCache.delete(tmpExe);
         await fsp.rm(tmpExe, { force: true }).catch(() => {});
     }
 }

@@ -10,7 +10,6 @@ import {
     type CaptureSourceKind,
     computeScaledDimensions,
     type ConcreteEncoderKind,
-    DYNAMIC_FPS,
     mapEncoderForCodec,
     QUALITY_MAXRATE_KBPS,
     type StreamLatencyMode,
@@ -59,20 +58,18 @@ export function resolveActiveEncoderName(
         : "libx264";
 }
 
-/** Returns true when `max_fidelity` is active, capture emits steady frames on static scenes, and encoder supports B-frames. */
+/** Returns true when `max_framerate`/capture emits steady frames on static scenes and the encoder supports B-frames. */
 export function canUseBFrames(
     encoder: ConcreteEncoderKind,
     videoCodec: VideoCodecKind,
     latencyMode: StreamLatencyMode,
-    caps: Pick<FfmpegCapabilities, "availableH264Encoders" | "bframeEncoders">,
-    captureBackend?: CaptureBackendKind,
-    fps?: number
+    caps: Pick<FfmpegCapabilities, "availableH264Encoders" | "bframeEncoders" | "hasGfxcaptureDupFrames">,
+    captureBackend?: CaptureBackendKind
 ): boolean {
     if (latencyMode !== "max_fidelity") return false;
-    // Event-driven WGC (`gfxcapture`) and Dynamic-FPS `ddagrab` (`dup_frames=0`) stop emitting
-    // frames on static scenes, which permanently starves B-frame reorder/lookahead buffers.
-    if (captureBackend === "gfxcapture") return false;
-    if (captureBackend === "ddagrab" && fps === DYNAMIC_FPS) return false;
+    // Older FFmpeg builds without `gfxcapture dup_frames` stop emitting frames on static windows,
+    // which permanently starves B-frame reorder/lookahead buffers.
+    if (captureBackend === "gfxcapture" && !caps.hasGfxcaptureDupFrames) return false;
     const actualEncoder = resolveActiveEncoderName(encoder, videoCodec, caps);
     if (actualEncoder === "libx265" || actualEncoder === "libx264") return true;
     return Boolean(caps.bframeEncoders?.includes(actualEncoder));
@@ -87,7 +84,7 @@ export function estimateAudioLeadOffsetMs(
     caps: Pick<FfmpegCapabilities, "availableH264Encoders">
 ): number {
     if (!hasBFrames) return 25;
-    const effFps = fps === DYNAMIC_FPS ? 60 : Math.max(15, Math.min(240, fps || 60));
+    const effFps = Math.max(15, Math.min(240, fps || 60));
     const actualEncoder = resolveActiveEncoderName(encoder, videoCodec, caps);
     let videoDelayMs: number;
     if (actualEncoder === "hevc_nvenc" || actualEncoder === "h264_nvenc") {
@@ -118,7 +115,6 @@ export interface BuildCaptureArgsOptions {
     resolution?: StreamResolutionPreset;
     sourceWidth?: number;
     sourceHeight?: number;
-    monitorRefreshRate?: number;
 }
 
 export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
@@ -143,19 +139,10 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
         sourceHeight,
     } = opts;
 
-    const isDynamic = opts.fps === DYNAMIC_FPS;
-    const safeFixedFps = isDynamic
-        ? 60
-        : Number.isFinite(opts.fps)
-          ? Math.max(15, Math.min(240, Math.trunc(opts.fps)))
-          : 60;
-    const safeRefresh = Number.isFinite(opts.monitorRefreshRate)
-        ? Math.max(30, Math.min(480, Math.round(opts.monitorRefreshRate!)))
-        : undefined;
-    const dynamicCeilingFps = safeRefresh ? Math.max(60, Math.min(240, safeRefresh)) : 144;
-    // Add 25% Nyquist/DWM jitter headroom so dynamic WGC/DXGI captures never beat-drop at 1.0x display Hz.
-    const dynamicCaptureFps = Math.min(240, Math.round(dynamicCeilingFps * 1.25));
-    const fixedRateFallbackFps = isDynamic ? Math.min(60, dynamicCeilingFps) : safeFixedFps;
+    const safeFixedFps =
+        Number.isFinite(opts.fps) && opts.fps > 0
+            ? Math.max(15, Math.min(240, Math.trunc(opts.fps)))
+            : 60;
 
     const scaledTarget = computeScaledDimensions(sourceWidth, sourceHeight, resolution);
     const cpuScaleExpr = scaledTarget?.scaled
@@ -164,7 +151,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
     const isFidelity = latencyMode === "max_fidelity";
     const isH264 = videoCodec === "h264";
     const actualEncoder = resolveActiveEncoderName(encoder, videoCodec, caps);
-    const hasBFrames = canUseBFrames(encoder, videoCodec, latencyMode, caps, captureBackend, opts.fps);
+    const hasBFrames = canUseBFrames(encoder, videoCodec, latencyMode, caps, captureBackend);
     const cq = QUALITY_CQ[quality] ?? QUALITY_CQ.high;
     const maxrateKbps = QUALITY_MAXRATE_KBPS[quality] ?? QUALITY_MAXRATE_KBPS.high;
     const bufsizeKbps = Math.max(2000, Math.round(maxrateKbps / (isFidelity ? 1 : 2)));
@@ -177,41 +164,30 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
         actualEncoder === "h264_amf";
 
     // Fixed FPS uses a Bresenham VFR token bucket with wide tolerance for arbitrary variable game framerates
-    // and any monitor VSync grid without half-rate limit cycles. Dynamic FPS omits `select` completely
-    // so gfxcapture/ddagrab deliver native event-driven VFR frames up to the display refresh ceiling.
-    const vfrSelectFilter = isDynamic
-        ? null
-        : (() => {
-              const frameIntervalSec = (1 / safeFixedFps).toFixed(6);
-              const triggerIntervalSec = (0.45 / safeFixedFps).toFixed(6);
-              const maxLagSec = (2.5 / safeFixedFps).toFixed(6);
-              return `select=if(isnan(prev_selected_t)\\,st(0\\,t)+1\\,if(gte(t\\,ld(0)+${triggerIntervalSec})\\,st(0\\,if(gt(t-ld(0)\\,${maxLagSec})\\,t\\,ld(0)+${frameIntervalSec}))+1\\,0))`;
-          })();
+    // and any monitor VSync grid without half-rate limit cycles.
+    const vfrSelectFilter = (() => {
+        const frameIntervalSec = (1 / safeFixedFps).toFixed(6);
+        const triggerIntervalSec = (0.45 / safeFixedFps).toFixed(6);
+        const maxLagSec = (2.5 / safeFixedFps).toFixed(6);
+        return `select=if(isnan(prev_selected_t)\\,st(0\\,t)+1\\,if(gte(t\\,ld(0)+${triggerIntervalSec})\\,st(0\\,if(gt(t-ld(0)\\,${maxLagSec})\\,t\\,ld(0)+${frameIntervalSec}))+1\\,0))`;
+    })();
 
-    const gfxMaxFramerate = isDynamic
-        ? dynamicCaptureFps
-        : Math.min(240, Math.max(120, safeFixedFps * 3));
-    const ddagrabPollFps = isDynamic
-        ? dynamicCaptureFps
-        : Math.min(240, Math.max(120, safeFixedFps * 2));
+    const gfxMaxFramerate = Math.min(240, Math.max(120, safeFixedFps * 3));
+    const ddagrabPollFps = Math.min(240, Math.max(120, safeFixedFps * 2));
 
     let inputArgs: string[];
     let needYuv420pFlag = true;
     let useVfrOutput = false;
-    let vfrDeclaredFps = fixedRateFallbackFps;
+    let vfrDeclaredFps = safeFixedFps;
     let zeroCopy = false;
 
     if (captureBackend === "override" && captureInputOverride) {
         inputArgs = captureInputOverride;
-        if (isDynamic) {
-            useVfrOutput = true;
-            vfrDeclaredFps = dynamicCeilingFps;
-        }
     } else if (captureBackend === "ddagrab") {
         // Fixed-FPS B-frame capture enables dup_frames so static desktops never starve the reorder buffer.
-        const ddaDupFrames = hasBFrames && !isDynamic ? 1 : 0;
+        const ddaDupFrames = hasBFrames ? 1 : 0;
         const ddaBase = `ddagrab=output_idx=${monitorIdx}:framerate=${ddagrabPollFps}:dup_frames=${ddaDupFrames}:output_fmt=bgra:allow_fallback=1`;
-        const baseFilter = vfrSelectFilter ? `${ddaBase},${vfrSelectFilter}` : ddaBase;
+        const baseFilter = `${ddaBase},${vfrSelectFilter}`;
         useVfrOutput = true;
         vfrDeclaredFps = ddagrabPollFps;
         if (!scaledTarget?.scaled && actualEncoder !== "libx264" && caps.directD3d11DdagrabEncoders.includes(encoder)) {
@@ -228,14 +204,16 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
             needYuv420pFlag = false;
         }
     } else if (captureBackend === "gfxcapture") {
-        // Windows Graphics Capture (FFmpeg 8.1+): capture VFR (only encoding changed frames)
-        // with fixed-function bilinear scaling (and optional GPU downscale) on 99%-GPU games.
+        // Windows Graphics Capture (FFmpeg 8.1+): captures D3D11/D3D12/Vulkan/OpenGL via DWM with
+        // fixed-function bilinear scaling (and optional GPU downscale). Enable dup_frames on B-frame
+        // captures so static windows keep feeding the reorder buffer cleanly.
         const targetOpt = sourceKind === "window" && windowHwnd ? `hwnd=${windowHwnd}` : `monitor_idx=${monitorIdx}`;
+        const gfxDupOpt = caps.hasGfxcaptureDupFrames ? `:dup_frames=${hasBFrames ? 1 : 0}` : "";
         const gfxSizeOpt = scaledTarget?.scaled
             ? `width=${scaledTarget.width}:height=${scaledTarget.height}`
             : "width=-2:height=-2";
-        const gfxBase = `gfxcapture=${targetOpt}:max_framerate=${gfxMaxFramerate}:${gfxSizeOpt}:resize_mode=scale_aspect:scale_mode=bilinear`;
-        const baseFilter = vfrSelectFilter ? `${gfxBase},${vfrSelectFilter}` : gfxBase;
+        const gfxBase = `gfxcapture=${targetOpt}:max_framerate=${gfxMaxFramerate}${gfxDupOpt}:${gfxSizeOpt}:resize_mode=scale_aspect:scale_mode=bilinear`;
+        const baseFilter = `${gfxBase},${vfrSelectFilter}`;
         useVfrOutput = true;
         vfrDeclaredFps = gfxMaxFramerate;
         if (actualEncoder !== "libx264" && caps.directD3d11Encoders.includes(encoder)) {
@@ -258,14 +236,14 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
         if (sourceKind === "window" && windowHwnd) {
             inputArgs = [
                 "-f", "gdigrab",
-                "-framerate", String(fixedRateFallbackFps),
+                "-framerate", String(safeFixedFps),
                 "-draw_mouse", "1",
                 "-i", `hwnd=${windowHwnd}`,
                 "-vf", `${cpuScaleExpr},format=yuv420p`,
             ];
         } else {
             const safeBounds = sanitizeCaptureBounds(monitorBounds);
-            inputArgs = ["-f", "gdigrab", "-framerate", String(fixedRateFallbackFps), "-draw_mouse", "1"];
+            inputArgs = ["-f", "gdigrab", "-framerate", String(safeFixedFps), "-draw_mouse", "1"];
             if (safeBounds) {
                 inputArgs.push(
                     "-offset_x", String(safeBounds.x),
@@ -282,7 +260,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
         if ((actualEncoder === "hevc_vaapi" || actualEncoder === "h264_vaapi") && caps.vaapiDevice) {
             x11Args.push("-vaapi_device", caps.vaapiDevice);
         }
-        x11Args.push("-f", "x11grab", "-framerate", String(fixedRateFallbackFps), "-draw_mouse", "1");
+        x11Args.push("-f", "x11grab", "-framerate", String(safeFixedFps), "-draw_mouse", "1");
         if (safeBounds) {
             x11Args.push(
                 "-video_size",
@@ -303,7 +281,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
     }
 
     const gopSec = 2;
-    const gop = (isDynamic ? (useVfrOutput ? vfrDeclaredFps : fixedRateFallbackFps) : safeFixedFps) * gopSec;
+    const gop = safeFixedFps * gopSec;
 
     const encoderArgs: string[] = [];
     if (needYuv420pFlag) {
@@ -326,15 +304,9 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
         "-color_trc", "bt709"
     );
 
-    // Hardware BRCs budget bits/frame using `avctx->framerate` (`vfrDeclaredFps` under `-fps_mode vfr`).
-    // Fixed FPS scales `maxrate` by `vfrDeclaredFps / safeFixedFps`; Dynamic FPS references ~2/3 of display
-    // ceiling (clamped 60..120) so 60 FPS isn't starved on 144-240 Hz displays while full-refresh bursts stay bounded.
-    const dynamicRefFps = Math.max(60, Math.min(120, Math.round(dynamicCeilingFps * 0.67)));
-    const hwVfrRateScale = !useVfrOutput
-        ? 1
-        : isDynamic
-          ? vfrDeclaredFps / dynamicRefFps
-          : vfrDeclaredFps / safeFixedFps;
+    // Hardware BRCs budget bits/frame using `avctx->framerate` (`vfrDeclaredFps` under `-fps_mode vfr`),
+    // so scale `maxrate` by `vfrDeclaredFps / safeFixedFps` to preserve the target bitrate cap.
+    const hwVfrRateScale = !useVfrOutput ? 1 : vfrDeclaredFps / safeFixedFps;
     const hwMaxrateKbps = Math.round(maxrateKbps * hwVfrRateScale);
 
     if (actualEncoder === "hevc_nvenc" || actualEncoder === "h264_nvenc") {

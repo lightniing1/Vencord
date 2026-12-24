@@ -9,7 +9,6 @@ import {
     type AcceptPayload,
     type ActiveStreamInfo,
     DEFAULT_STUN_ICE_SERVERS,
-    DYNAMIC_FPS,
     type IceServersResponse,
     isFreshTimestamp,
     isGlobalUnicastIpv6,
@@ -261,11 +260,9 @@ export function decryptPresenceRecords(
             meta.streamerName = cleanDisplayString(meta.streamerName, 64, "Unknown");
             meta.sourceName = cleanDisplayString(meta.sourceName, 128, "Screen");
             meta.fps =
-                meta.fps === DYNAMIC_FPS
-                    ? DYNAMIC_FPS
-                    : typeof meta.fps === "number" && Number.isFinite(meta.fps) && meta.fps >= 1 && meta.fps <= 480
-                      ? Math.round(meta.fps)
-                      : 60;
+                typeof meta.fps === "number" && Number.isFinite(meta.fps) && meta.fps >= 1 && meta.fps <= 480
+                    ? Math.round(meta.fps)
+                    : 60;
             meta.width =
                 typeof meta.width === "number" && Number.isFinite(meta.width) && meta.width > 0 && meta.width <= 16384
                     ? Math.round(meta.width)

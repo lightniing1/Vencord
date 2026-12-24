@@ -46,7 +46,6 @@ import {
 } from "./p2pStore";
 import {
     type AudioBitrateKbps,
-    DYNAMIC_FPS,
     FPS_OPTIONS,
     LATENCY_OPTIONS,
     QUALITY_OPTIONS,
@@ -135,6 +134,10 @@ if (savedP2pSettings) {
         savedP2pSettings.resDefaultMigratedV2 = true;
         migrated = true;
     }
+    if (savedP2pSettings.defaultFps === 0 || savedP2pSettings.defaultFps === "0") {
+        savedP2pSettings.defaultFps = 60;
+        migrated = true;
+    }
     if (migrated) {
         SettingsStore.markAsChanged();
     }
@@ -197,7 +200,7 @@ const settings = definePluginSettings({
     },
     defaultFps: {
         type: OptionType.SELECT,
-        description: "Default stream frame rate (Dynamic matches your game or app)",
+        description: "Default stream frame rate",
         options: FPS_OPTIONS.map(o => ({ ...o, ...(o.value === 60 ? { default: true } : {}) })),
     },
     defaultQuality: {
@@ -273,11 +276,7 @@ const getPluginSettings = () => {
               ? Number(storedFps)
               : NaN;
     const defaultFps =
-        rawFps === DYNAMIC_FPS
-            ? DYNAMIC_FPS
-            : Number.isFinite(rawFps) && rawFps > 0 && rawFps <= 240
-              ? rawFps
-              : 60;
+        Number.isFinite(rawFps) && rawFps > 0 && rawFps <= 240 ? rawFps : 60;
     return {
         shareMode: (settings.store.shareMode || "ask") as ShareMode,
         signalingUrl: settings.store.signalingUrl,

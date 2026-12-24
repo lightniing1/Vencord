@@ -23,7 +23,6 @@ import {
     type ActiveStreamInfo,
     DEFAULT_H264_CODEC,
     DEFAULT_HEVC_CODEC,
-    DYNAMIC_FPS,
     FRAME_FLAG_AUDIO,
     FRAME_FLAG_H264,
     FRAME_FLAG_KEYFRAME,
@@ -415,10 +414,10 @@ function StreamTile({
         let requestedH264 = false;
         let lastThumbAt = 0;
         const decodeQueueDropThreshold = hasBFrames
-            ? tile.meta.fps === DYNAMIC_FPS || tile.meta.fps > 60
+            ? tile.meta.fps > 60
                 ? 32
                 : 24
-            : tile.meta.fps === DYNAMIC_FPS || tile.meta.fps > 60
+            : tile.meta.fps > 60
               ? 20
               : DECODE_QUEUE_DROP_THRESHOLD;
         let decoder: VideoDecoder | null = null;
@@ -670,7 +669,7 @@ function StreamTile({
                 const elapsed = rafNow - lastFpsTick;
                 if (elapsed >= 1000) {
                     const measured = Math.round((framesThisSec * 1000) / elapsed);
-                    const cap = tile.meta.fps === DYNAMIC_FPS ? 500 : Math.max(tile.meta.fps || 60, 60) + 2;
+                    const cap = Math.max(tile.meta.fps || 60, 60) + 2;
                     lastFpsVal = Math.min(measured, cap);
                     setFps(lastFpsVal);
                     framesThisSec = 0;
@@ -1040,7 +1039,7 @@ function StreamTile({
     const effectiveTier = rtcMeta?.tier ?? tile.tier;
     const tierBadge = formatTierLabel(effectiveTier, rtcMeta?.state);
     const tierBadgeClass = tierClassName(effectiveTier);
-    const initialFpsLabel = tile.meta.fps === DYNAMIC_FPS ? "VFR" : `${tile.meta.fps}FPS`;
+    const initialFpsLabel = `${tile.meta.fps || 60}FPS`;
     const qualityText = isWindowMinimized
         ? heightP > 0
             ? `${heightP}P · PAUSED`
@@ -1120,9 +1119,7 @@ function StreamTile({
                             {activeStats.width > 0 && activeStats.height > 0
                                 ? `${activeStats.width}×${activeStats.height}`
                                 : "Connecting…"}
-                            {tile.meta.fps === DYNAMIC_FPS
-                                ? ` @ ${activeStats.fps} FPS (Dynamic)`
-                                : ` @ ${activeStats.fps} / ${tile.meta.fps || 60} FPS`}
+                            {` @ ${activeStats.fps} / ${tile.meta.fps || 60} FPS`}
                         </span>
                         <span className="vc-p2p-stats-label">Video Bitrate</span>
                         <span className="vc-p2p-stats-value">{statsBitrateText}</span>

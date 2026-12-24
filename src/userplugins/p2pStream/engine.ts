@@ -59,7 +59,6 @@ import {
     DEFAULT_HEVC_CODEC,
     DEFAULT_OPUS_CHANNELS,
     DEFAULT_OPUS_SAMPLE_RATE,
-    DYNAMIC_FPS,
     type EngineRole,
     type EngineStatus,
     formatEncoderHardwareLabel,
@@ -183,6 +182,8 @@ export class P2PStreamEngine {
     }
 
     private ffmpegCaps: FfmpegCapabilities | null = null;
+    private ffmpegDownloadPromise: Promise<FfmpegCapabilities> | null = null;
+    private lastFfmpegUpgradeFailedAt = 0;
     private downloadingFfmpeg = false;
     private downloadProgress = 0;
 
@@ -262,6 +263,10 @@ export class P2PStreamEngine {
             streamMeta: this.broadcastMeta ?? firstWatched?.streamMeta ?? null,
             watched: watchedList,
             ffmpegReady: this.ffmpegCaps !== null,
+            ffmpegNeedsUpgrade:
+                process.platform === "win32" &&
+                this.ffmpegCaps !== null &&
+                !this.ffmpegCaps.hasGfxcaptureDupFrames,
             downloadingFfmpeg: this.downloadingFfmpeg,
             downloadProgress: this.downloadProgress,
             lastError: this.lastError,
@@ -366,7 +371,9 @@ export class P2PStreamEngine {
                 recommendedEncoder: "libx265",
             };
         }
-        this.ffmpegCaps = caps;
+        if (!this.ffmpegCaps || caps.hasGfxcaptureDupFrames || !this.ffmpegCaps.hasGfxcaptureDupFrames) {
+            this.ffmpegCaps = caps;
+        }
         return {
             ffmpegReady: true,
             audioHelperReady,
@@ -405,25 +412,54 @@ export class P2PStreamEngine {
         throw new Error("Could not allocate an unreserved UDP port.");
     }
 
-    async ensureFfmpeg(customPath?: string): Promise<FfmpegCapabilities> {
-        const resolved = await resolveFfmpeg(customPath);
+    async ensureFfmpeg(
+        customPath?: string,
+        opts?: { requireGfxcaptureDupFrames?: boolean }
+    ): Promise<FfmpegCapabilities> {
+        const wantsDupFramesUpgrade =
+            process.platform === "win32" &&
+            !customPath?.trim() &&
+            opts?.requireGfxcaptureDupFrames !== false;
+        const resolved = await resolveFfmpeg(
+            customPath,
+            wantsDupFramesUpgrade ? { requireGfxcaptureDupFrames: true } : undefined
+        );
         if (resolved) {
             this.ffmpegCaps = resolved;
             return resolved;
         }
-        if (this.downloadingFfmpeg) {
-            throw new Error("FFmpeg download is already in progress.");
+        const legacy = wantsDupFramesUpgrade ? await resolveFfmpeg(undefined) : null;
+        if (
+            legacy &&
+            !this.ffmpegDownloadPromise &&
+            this.lastFfmpegUpgradeFailedAt > 0 &&
+            Date.now() - this.lastFfmpegUpgradeFailedAt < 20 * 60_000
+        ) {
+            this.ffmpegCaps = legacy;
+            return legacy;
         }
-        this.downloadingFfmpeg = true;
-        this.downloadProgress = 0;
-        try {
-            const downloaded = await downloadManagedFfmpeg(pct => {
+        if (!this.ffmpegDownloadPromise) {
+            this.downloadingFfmpeg = true;
+            this.downloadProgress = 0;
+            this.ffmpegDownloadPromise = downloadManagedFfmpeg(pct => {
                 this.downloadProgress = pct;
+            }).finally(() => {
+                this.downloadingFfmpeg = false;
+                this.ffmpegDownloadPromise = null;
             });
+        }
+        try {
+            const downloaded = await this.ffmpegDownloadPromise;
+            this.lastFfmpegUpgradeFailedAt = 0;
             this.ffmpegCaps = downloaded;
             return downloaded;
-        } finally {
-            this.downloadingFfmpeg = false;
+        } catch (err) {
+            if (legacy) {
+                this.lastFfmpegUpgradeFailedAt = Date.now();
+                this.ffmpegCaps = legacy;
+                return legacy;
+            }
+            throw err;
         }
     }
 
@@ -516,14 +552,9 @@ export class P2PStreamEngine {
                 throw new Error("Invalid window handle selected for capture.");
             }
             const fps =
-                opts.fps === DYNAMIC_FPS
-                    ? DYNAMIC_FPS
-                    : Number.isFinite(opts.fps)
-                      ? Math.max(15, Math.min(240, Math.trunc(opts.fps)))
-                      : 60;
-            const monitorRefreshRate = Number.isFinite(opts.monitorRefreshRate)
-                ? Math.max(30, Math.min(480, Math.round(opts.monitorRefreshRate!)))
-                : undefined;
+                Number.isFinite(opts.fps) && opts.fps > 0
+                    ? Math.max(15, Math.min(240, Math.trunc(opts.fps)))
+                    : 60;
             const sourceName = (opts.sourceName || (sourceKind === "window" ? "Window" : `Screen ${monitorIdx + 1}`)).slice(0, 96);
 
             const caps = await this.ensureFfmpeg(opts.ffmpegPath);
@@ -730,7 +761,6 @@ export class P2PStreamEngine {
                     resolution: resolutionPreset,
                     sourceWidth: currentSourceWidth,
                     sourceHeight: currentSourceHeight,
-                    monitorRefreshRate,
                 });
                 currentAudioLeadOffsetMs = estimateAudioLeadOffsetMs(encoder, effectiveCodec, fps, hasBFrames, caps);
                 injector?.setAudioLeadOffsetMs(currentAudioLeadOffsetMs);
@@ -885,7 +915,12 @@ export class P2PStreamEngine {
                     }
 
                     const stderrTail = spawned.getStderrTail();
-                    if (isWgcWindowGone(backend, stderrTail)) {
+                    const isCleanWindowEof =
+                        backend === "gfxcapture" &&
+                        sourceKind === "window" &&
+                        hadAnyVideoData &&
+                        (code === 0 || code === 3221225477 || stderrTail.trim() === "");
+                    if (isWgcWindowGone(backend, stderrTail) || isCleanWindowEof) {
                         pendingRecoveryReason = null;
                         if (this.windowWatcher) {
                             this.captureProc = null;
@@ -895,11 +930,19 @@ export class P2PStreamEngine {
                                 if (gen !== this.broadcastGen || !this.broadcastActive || this.broadcastWindowMinimized) {
                                     return;
                                 }
-                                if (hadAnyVideoData) {
+                                if (!isWgcWindowGone(backend, stderrTail) && gotVideoData && gfxRecoveryCount < 1) {
+                                    gfxRecoveryCount++;
+                                    pendingRecoveryReason = "gfxcapture_recovered";
+                                    activeCapture = launchCapture("gfxcapture");
+                                    return;
+                                }
+                                if (hadAnyVideoData && (isWgcWindowGone(backend, stderrTail) || code === 0)) {
                                     this.setLastError(null);
                                 } else {
                                     this.setLastError(
-                                        "Could not capture the selected window (it may be minimized, protected, or closed). Try sharing the screen instead.",
+                                        isWgcWindowGone(backend, stderrTail)
+                                            ? "Could not capture the selected window (it may be minimized, protected, or closed). Try sharing the screen instead."
+                                            : `Capture encoder exited unexpectedly (code ${code}): ${stderrTail}`,
                                         "streamer"
                                     );
                                 }
@@ -908,17 +951,19 @@ export class P2PStreamEngine {
                             this.captureRecoveryTimer.unref?.();
                             return;
                         }
-                        if (hadAnyVideoData) {
-                            // Captured window closed during an active broadcast — stop cleanly without a critical crash error.
-                            this.setLastError(null);
-                        } else {
-                            this.setLastError(
-                                "Could not capture the selected window (it may be minimized, protected, or closed). Try sharing the screen instead.",
-                                "streamer"
-                            );
+                        if (isWgcWindowGone(backend, stderrTail)) {
+                            if (hadAnyVideoData) {
+                                // Captured window closed during an active broadcast — stop cleanly without a critical crash error.
+                                this.setLastError(null);
+                            } else {
+                                this.setLastError(
+                                    "Could not capture the selected window (it may be minimized, protected, or closed). Try sharing the screen instead.",
+                                    "streamer"
+                                );
+                            }
+                            void this.stopStreaming();
+                            return;
                         }
-                        void this.stopStreaming();
-                        return;
                     }
 
                     if (backend === "ddagrab") {
@@ -969,6 +1014,10 @@ export class P2PStreamEngine {
                 return spawned;
             };
 
+            if (this.broadcastWindowMinimized) {
+                this.broadcastCaptureBackend = initialBackend;
+                this.broadcastHasBFrames = canUseBFrames(encoder, currentVideoCodec, latencyMode, caps, initialBackend);
+            }
             let activeCapture: { proc: ChildProcess; getStderrTail: () => string } | null =
                 this.broadcastWindowMinimized ? null : launchCapture(initialBackend);
 
@@ -1285,7 +1334,8 @@ export class P2PStreamEngine {
                 this.previewBridge?.clearStaticKeyframe();
                 if (this.broadcastWindowMinimized) {
                     const effectiveBackend = this.broadcastCaptureBackend ?? initialBackend;
-                    this.broadcastHasBFrames = canUseBFrames(encoder, nextCodec, latencyMode, caps, effectiveBackend, fps);
+                    this.broadcastHasBFrames = canUseBFrames(encoder, nextCodec, latencyMode, caps, effectiveBackend);
+                    this.previewBridge?.setHasBFrames(this.broadcastHasBFrames);
                     killCaptureIfRunning();
                 } else {
                     activeCapture = launchCapture(this.broadcastCaptureBackend ?? initialBackend, currentQuality, nextCodec);
@@ -1694,8 +1744,7 @@ export class P2PStreamEngine {
         videoCodec: VideoCodecKind = "hevc",
         resolution: StreamResolutionPreset = "native",
         sourceWidth?: number,
-        sourceHeight?: number,
-        monitorRefreshRate?: number
+        sourceHeight?: number
     ): { args: string[]; zeroCopy: boolean } {
         return buildCaptureArgsFromOpts({
             sourceKind,
@@ -1713,7 +1762,6 @@ export class P2PStreamEngine {
             resolution,
             sourceWidth,
             sourceHeight,
-            monitorRefreshRate,
         });
     }
 
@@ -1994,7 +2042,7 @@ export class P2PStreamEngine {
         const allowLoopback = Boolean(this.callbacks.forceLoopbackIpv6);
 
         try {
-            const caps = await this.ensureFfmpeg(opts.ffmpegPath);
+            const caps = await this.ensureFfmpeg(opts.ffmpegPath, { requireGfxcaptureDupFrames: false });
             if (!caps.hasLibsrt) {
                 throw new Error("Local FFmpeg lacks libsrt support; using WebRTC.");
             }

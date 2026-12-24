@@ -37,7 +37,7 @@ const RESOLUTION_TOOLTIP =
     "Maximum resolution for your stream. Native matches your screen or window with no downscaling; lower caps like 1080p help viewers on slower connections or older PCs. Smaller windows are never upscaled.";
 
 const FPS_TOOLTIP =
-    "30 / 60 / 120 FPS: Caps the stream at a fixed maximum frame rate.\nDynamic: Follows your game or app's actual frame rate up to your monitor's refresh rate.";
+    "Maximum frame rate for your stream (30, 60, or 120 FPS).";
 
 const QUALITY_TOOLTIP =
     "Bitrate is how much video data is sent per second — a higher cap gives a clearer image and does not add latency. Your stream won't always use the full cap: calm or still scenes use much less, while fast or complex scenes use more. The cap automatically lowers if a connection struggles and recovers back to your chosen cap when stable.";
@@ -227,7 +227,7 @@ export function ShareModal({
         if (!caps.ffmpegReady) {
             const isWin = typeof navigator === "undefined" || /Win/i.test(navigator.userAgent);
             const missingHint = isWin
-                ? "FFmpeg 9.1 will auto-download on first stream."
+                ? "FFmpeg will auto-download on first stream."
                 : "Install ffmpeg via your Linux package manager to stream (watching works without FFmpeg).";
             return `${missingHint}\nDecoder: ${decoderStatus}`;
         }

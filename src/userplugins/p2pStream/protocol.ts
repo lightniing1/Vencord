@@ -24,9 +24,7 @@ export const DEFAULT_AUDIO_BITRATE_KBPS = 192;
 
 export type AudioBitrateKbps = 128 | 192 | 256 | 320;
 
-export const DYNAMIC_FPS = 0;
-
-export type StreamFpsOption = 0 | 30 | 60 | 120;
+export type StreamFpsOption = 30 | 60 | 120;
 
 export type EngineRole = "idle" | "streaming" | "watching";
 
@@ -216,7 +214,6 @@ export const FPS_OPTIONS: Array<{ label: string; value: StreamFpsOption }> = [
     { label: "30 FPS", value: 30 },
     { label: "60 FPS", value: 60 },
     { label: "120 FPS", value: 120 },
-    { label: "Dynamic (Uncapped)", value: DYNAMIC_FPS },
 ];
 
 export const RESOLUTION_OPTIONS: Array<{ label: string; value: StreamResolutionPreset }> = [
@@ -484,7 +481,6 @@ export interface CaptureSource {
     windowHwnd?: string;
     width?: number;
     height?: number;
-    refreshRate?: number;
     bounds?: CaptureBounds;
     primary?: boolean;
     minimized?: boolean;
@@ -583,6 +579,7 @@ export interface EngineStatus {
     streamMeta: StreamMeta | null;
     watched: WatchedStreamStatus[];
     ffmpegReady: boolean;
+    ffmpegNeedsUpgrade?: boolean;
     downloadingFfmpeg: boolean;
     downloadProgress: number;
     lastError: string | null;
@@ -621,7 +618,6 @@ export interface StartStreamOptions {
     resolution?: StreamResolutionPreset;
     sourceWidth?: number;
     sourceHeight?: number;
-    monitorRefreshRate?: number;
     latencyMode?: StreamLatencyMode;
     enableAudio?: boolean;
     audioBitrateKbps?: AudioBitrateKbps;
