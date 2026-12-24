@@ -521,6 +521,7 @@ export interface EngineStatus {
     downloadingFfmpeg: boolean;
     downloadProgress: number;
     lastError: string | null;
+    lastErrorRole?: "streamer" | "viewer" | null;
     resolvedEncoder?: ConcreteEncoderKind | null;
     captureBackend?: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override" | null;
     zeroCopy?: boolean;

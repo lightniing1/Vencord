@@ -1804,7 +1804,7 @@ function handleVoiceChannelChange() {
                 p2pTelemetry.emit(
                     {
                         event: "engine_error",
-                        role: s.streaming ? "streamer" : "viewer",
+                        role: s.lastErrorRole ?? (s.streaming ? "streamer" : "viewer"),
                         error: s.lastError,
                         ok: false,
                     },

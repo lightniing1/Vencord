@@ -176,6 +176,7 @@ function StreamTile({
     const [heightP, setHeightP] = useState<number>(0);
     const [fps, setFps] = useState<number>(0);
     const [connected, setConnected] = useState<boolean>(false);
+    const [slowFirstFrame, setSlowFirstFrame] = useState<boolean>(false);
     const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
     const [scaleMode, setScaleMode] = useState<VideoScaleMode>("fit");
     const scaleModeRef = useRef<VideoScaleMode>(scaleMode);
@@ -222,6 +223,16 @@ function StreamTile({
             : isValidVideoCodec(tile.meta.codec)
               ? tile.meta.codec
               : DEFAULT_HEVC_CODEC;
+    const waitingForVideoFrames = !connected && !error && Boolean(tile.webrtcViewer && rtcMeta?.state === "connected");
+
+    useEffect(() => {
+        if (!waitingForVideoFrames) {
+            setSlowFirstFrame(false);
+            return;
+        }
+        const timer = setTimeout(() => setSlowFirstFrame(true), 5_000);
+        return () => clearTimeout(timer);
+    }, [waitingForVideoFrames]);
     const codecEffectKey = tile.webrtcViewer ? effectiveCodec : "http-auto";
 
     useEffect(() => {
@@ -1007,8 +1018,17 @@ function StreamTile({
                 <div className="vc-p2p-tile-center">
                     <div className="vc-p2p-spinner" />
                     <Text size="sm" weight="medium">
-                        Connecting to {tile.meta.streamerName} ({tierBadge})...
+                        {waitingForVideoFrames
+                            ? `Connected to ${tile.meta.streamerName} (${tierBadge}) — waiting for video frames...`
+                            : `Connecting to ${tile.meta.streamerName} (${tierBadge})...`}
                     </Text>
+                    {waitingForVideoFrames && slowFirstFrame && (
+                        <Text size="xs" style={{ opacity: 0.75 }}>
+                            {tile.meta.sourceKind === "window"
+                                ? "The host's captured window may be minimized or static."
+                                : "The host's display may be static or capture may have stalled."}
+                        </Text>
+                    )}
                 </div>
             )}
 

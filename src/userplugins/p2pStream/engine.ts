@@ -111,6 +111,7 @@ const PIPE_BACKPRESSURE_LIMIT_BYTES = 2 * 1024 * 1024;
 const MPEGTS_PACKET_BYTES = 188;
 const MPEGTS_SYNC_BYTE = 0x47;
 const HEARTBEAT_MS = 8_000;
+const HEARTBEAT_RETRY_MS = 2_000;
 const JOIN_POLL_MS = 600;
 
 interface ViewerRelay {
@@ -158,6 +159,12 @@ export class P2PStreamEngine {
     private captureRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
     private ipv6: string | null = null;
     private lastError: string | null = null;
+    private lastErrorRole: "streamer" | "viewer" | null = null;
+
+    private setLastError(msg: string | null, role: "streamer" | "viewer" | null = null): void {
+        this.lastError = msg;
+        this.lastErrorRole = msg ? role : null;
+    }
 
     private ffmpegCaps: FfmpegCapabilities | null = null;
     private downloadingFfmpeg = false;
@@ -229,6 +236,7 @@ export class P2PStreamEngine {
             downloadingFfmpeg: this.downloadingFfmpeg,
             downloadProgress: this.downloadProgress,
             lastError: this.lastError,
+            lastErrorRole: this.lastErrorRole,
             resolvedEncoder: this.broadcastEncoder,
             captureBackend: this.broadcastCaptureBackend,
             zeroCopy: this.broadcastZeroCopy,
@@ -444,7 +452,7 @@ export class P2PStreamEngine {
         const gen = ++this.broadcastGen;
         const abort = new AbortController();
         this.broadcastAbort = abort;
-        this.lastError = null;
+        this.setLastError(null);
 
         try {
             if (!isValidId(opts.streamerId)) throw new Error("Invalid streamerId.");
@@ -546,6 +554,16 @@ export class P2PStreamEngine {
             this.audioError = null;
             let ddaRecoveryCount = 0;
             let gfxRecoveryCount = 0;
+            let hadAnyVideoData = false;
+            let pendingRecoveryReason: string | null = null;
+            let lastAnnounceError: string | null = null;
+            const WGC_WINDOW_GONE_RE = /(?:Failed to setup graphics capture|Failed to start WGC thread|cannot find window|invalid\s+hwnd)/i;
+            const isWgcWindowGone = (backend: CaptureBackendKind, stderr: string) =>
+                backend === "gfxcapture" && sourceKind === "window" && WGC_WINDOW_GONE_RE.test(stderr);
+            const formatStartupExitError = (backend: CaptureBackendKind | null, code: number | null, stderr: string) =>
+                backend && isWgcWindowGone(backend, stderr)
+                    ? "Could not capture the selected window (it may be minimized, protected, or closed). Try sharing the screen instead."
+                    : `Capture encoder failed during startup (code ${code ?? "null"}): ${stderr}`;
 
             const launchCapture = (
                 backend: CaptureBackendKind,
@@ -590,7 +608,7 @@ export class P2PStreamEngine {
                     { pipeStdin: false, captureStdout: true },
                     err => {
                         if (gen === this.broadcastGen) {
-                            this.lastError = `Failed to spawn capture FFmpeg: ${err.message}`;
+                            this.setLastError(`Failed to spawn capture FFmpeg: ${err.message}`, "streamer");
                             void this.stopStreaming();
                         }
                     }
@@ -650,6 +668,11 @@ export class P2PStreamEngine {
                     const toSend = buf.subarray(0, alignedLen);
                     tsResidual = alignedLen < buf.length ? Buffer.from(buf.subarray(alignedLen)) : Buffer.alloc(0);
                     gotVideoData = true;
+                    hadAnyVideoData = true;
+                    if (pendingRecoveryReason) {
+                        this.captureFallbackReason = pendingRecoveryReason;
+                        pendingRecoveryReason = null;
+                    }
                     if (captureTimelineStartNs === null) {
                         captureTimelineStartNs = process.hrtime.bigint();
                     }
@@ -672,10 +695,26 @@ export class P2PStreamEngine {
                     if (this.captureProc !== proc || gen !== this.broadcastGen) return;
                     if (!this.broadcastActive) return;
 
+                    const stderrTail = spawned.getStderrTail();
+                    if (isWgcWindowGone(backend, stderrTail)) {
+                        pendingRecoveryReason = null;
+                        if (hadAnyVideoData) {
+                            // Captured window closed during an active broadcast — stop cleanly without a critical crash error.
+                            this.setLastError(null);
+                        } else {
+                            this.setLastError(
+                                "Could not capture the selected window (it may be minimized, protected, or closed). Try sharing the screen instead.",
+                                "streamer"
+                            );
+                        }
+                        void this.stopStreaming();
+                        return;
+                    }
+
                     if (backend === "ddagrab") {
                         if (gotVideoData && ddaRecoveryCount < 1) {
                             ddaRecoveryCount++;
-                            this.captureFallbackReason = "ddagrab_recovered";
+                            pendingRecoveryReason = "ddagrab_recovered";
                             this.captureRecoveryTimer = setTimeout(() => {
                                 this.captureRecoveryTimer = null;
                                 if (gen === this.broadcastGen && this.broadcastActive) {
@@ -686,6 +725,7 @@ export class P2PStreamEngine {
                             return;
                         }
                         if (caps.hasGfxcapture) {
+                            pendingRecoveryReason = null;
                             this.captureFallbackReason = "ddagrab_to_gfxcapture";
                             this.captureRecoveryTimer = setTimeout(() => {
                                 this.captureRecoveryTimer = null;
@@ -698,7 +738,7 @@ export class P2PStreamEngine {
                         }
                     } else if (backend === "gfxcapture" && gotVideoData && gfxRecoveryCount < 1) {
                         gfxRecoveryCount++;
-                        this.captureFallbackReason = "gfxcapture_recovered";
+                        pendingRecoveryReason = "gfxcapture_recovered";
                         this.captureRecoveryTimer = setTimeout(() => {
                             this.captureRecoveryTimer = null;
                             if (gen === this.broadcastGen && this.broadcastActive) {
@@ -709,8 +749,9 @@ export class P2PStreamEngine {
                         return;
                     }
 
+                    pendingRecoveryReason = null;
                     if (code !== 0 && code !== null) {
-                        this.lastError = `Capture encoder exited unexpectedly (code ${code}): ${spawned.getStderrTail()}`;
+                        this.setLastError(`Capture encoder exited unexpectedly (code ${code}): ${stderrTail}`, "streamer");
                     }
                     void this.stopStreaming();
                 });
@@ -944,7 +985,7 @@ export class P2PStreamEngine {
             } catch (announceErr) {
                 if (activeCapture.proc.exitCode !== null || activeCapture.proc.signalCode !== null) {
                     throw new Error(
-                        `Capture encoder failed during startup (code ${activeCapture.proc.exitCode ?? "null"}): ${activeCapture.getStderrTail()}`
+                        formatStartupExitError(this.broadcastCaptureBackend, activeCapture.proc.exitCode, activeCapture.getStderrTail())
                     );
                 }
                 throw announceErr;
@@ -962,7 +1003,7 @@ export class P2PStreamEngine {
             }
             if (activeCapture.proc.exitCode !== null || activeCapture.proc.signalCode !== null) {
                 throw new Error(
-                    `Capture encoder failed during startup (code ${activeCapture.proc.exitCode ?? "null"}): ${activeCapture.getStderrTail()}`
+                    formatStartupExitError(this.broadcastCaptureBackend, activeCapture.proc.exitCode, activeCapture.getStderrTail())
                 );
             }
 
@@ -973,6 +1014,7 @@ export class P2PStreamEngine {
             this.broadcastMeta = buildMeta();
             this.relaunchCaptureForQuality = (nextQuality: StreamQualityPreset) => {
                 if (gen !== this.broadcastGen || !this.broadcastActive) return;
+                pendingRecoveryReason = null;
                 currentQuality = nextQuality;
                 this.broadcastQuality = nextQuality;
                 if (this.broadcastMeta) {
@@ -983,6 +1025,7 @@ export class P2PStreamEngine {
             };
             this.relaunchCaptureForCodec = (nextCodec: VideoCodecKind) => {
                 if (gen !== this.broadcastGen || !this.broadcastActive) return;
+                pendingRecoveryReason = null;
                 currentVideoCodec = nextCodec;
                 this.broadcastVideoCodec = nextCodec;
                 this.previewBridge?.clearStaticKeyframe();
@@ -1001,19 +1044,33 @@ export class P2PStreamEngine {
                 void announce().catch(() => {});
             };
 
-            const scheduleHeartbeat = () => {
+            const scheduleHeartbeat = (delayMs = HEARTBEAT_MS) => {
                 if (gen !== this.broadcastGen || !this.broadcastActive) return;
                 this.heartbeatTimer = setTimeout(async () => {
+                    let nextDelayMs = HEARTBEAT_MS;
                     try {
                         await announce();
+                        if (
+                            gen === this.broadcastGen &&
+                            lastAnnounceError !== null &&
+                            this.lastErrorRole === "streamer" &&
+                            this.lastError === lastAnnounceError
+                        ) {
+                            this.setLastError(null);
+                        }
+                        lastAnnounceError = null;
                     } catch (err) {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        const isPermanentHttp = /\(HTTP (?:400|401|403|404|409|429)\)/.test(msg);
+                        nextDelayMs = isPermanentHttp ? HEARTBEAT_MS : HEARTBEAT_RETRY_MS;
                         if (gen === this.broadcastGen) {
-                            this.lastError = err instanceof Error ? err.message : String(err);
+                            lastAnnounceError = msg;
+                            this.setLastError(msg, "streamer");
                         }
                     } finally {
-                        scheduleHeartbeat();
+                        scheduleHeartbeat(nextDelayMs);
                     }
-                }, HEARTBEAT_MS);
+                }, delayMs);
                 this.heartbeatTimer.unref?.();
             };
 
@@ -1024,7 +1081,7 @@ export class P2PStreamEngine {
                         await this.pollAndAcceptJoins(caps.binaryPath, gen, abort.signal);
                     } catch (err) {
                         if (gen === this.broadcastGen) {
-                            this.lastError = err instanceof Error ? err.message : String(err);
+                            this.setLastError(err instanceof Error ? err.message : String(err), "streamer");
                         }
                     } finally {
                         scheduleJoinPoll();
@@ -1039,7 +1096,7 @@ export class P2PStreamEngine {
             return this.getStatus();
         } catch (err) {
             if (gen === this.broadcastGen) {
-                this.lastError = err instanceof Error ? err.message : String(err);
+                this.setLastError(err instanceof Error ? err.message : String(err), "streamer");
                 await this.stopStreaming();
             }
             throw err;
@@ -1076,13 +1133,13 @@ export class P2PStreamEngine {
                         this.previewUiActive = false;
                         this.webrtcHostRefCount = 0;
                         if (code !== 0 && code !== null) {
-                            this.lastError = `Broadcast frame bridge exited (code ${code}): ${stderr}`;
+                            this.setLastError(`Broadcast frame bridge exited (code ${code}): ${stderr}`, "streamer");
                         }
                     }
                 },
                 onDemuxerError: err => {
                     if (gen === this.broadcastGen) {
-                        this.lastError = `MPEG-TS demuxer error: ${err.message}`;
+                        this.setLastError(`MPEG-TS demuxer error: ${err.message}`, "streamer");
                     }
                 },
                 pipeStdin: true,
@@ -1309,7 +1366,7 @@ export class P2PStreamEngine {
                 await this.acceptSingleViewer(ffmpegPath, rec.viewerId, rec.ciphertext, gen, abortSignal);
             } catch (err) {
                 if (gen === this.broadcastGen) {
-                    this.lastError = `Failed accepting viewer: ${err instanceof Error ? err.message : String(err)}`;
+                    this.setLastError(`Failed accepting viewer: ${err instanceof Error ? err.message : String(err)}`, "streamer");
                 }
             }
         }
@@ -1450,7 +1507,7 @@ export class P2PStreamEngine {
                 ],
                 { pipeStdin: true },
                 err => {
-                    this.lastError = `Viewer relay spawn error: ${err.message}`;
+                    this.setLastError(`Viewer relay spawn error: ${err.message}`, "streamer");
                     if (relay && this.viewerRelays.get(viewerId) === relay) {
                         this.viewerRelays.delete(viewerId);
                         this.reservedPorts.delete(srtPort);
@@ -1537,7 +1594,7 @@ export class P2PStreamEngine {
         this.pendingWatchAborts.get(opts.streamId)?.abort();
         const abort = new AbortController();
         this.pendingWatchAborts.set(opts.streamId, abort);
-        this.lastError = null;
+        this.setLastError(null);
 
         const allowLoopback = Boolean(this.callbacks.forceLoopbackIpv6);
 
@@ -1622,14 +1679,14 @@ export class P2PStreamEngine {
                     if (active?.bridge === bridge) {
                         this.watchedStreams.delete(opts.streamId);
                         if (code !== 0 && code !== null && bridge.hasSentFrame) {
-                            this.lastError = `SRT receiver ended (code ${code}): ${stderr}`;
+                            this.setLastError(`SRT receiver ended (code ${code}): ${stderr}`, "viewer");
                         }
                         void bridge.close(false).catch(() => {});
                     }
                 },
                 onDemuxerError: err => {
                     if (!watchClosed) {
-                        this.lastError = `MPEG-TS demuxer error: ${err.message}`;
+                        this.setLastError(`MPEG-TS demuxer error: ${err.message}`, "viewer");
                     }
                 },
                 onClose: () => {
@@ -1653,7 +1710,7 @@ export class P2PStreamEngine {
             return this.getStatus();
         } catch (err) {
             if (!abort.signal.aborted) {
-                this.lastError = err instanceof Error ? err.message : String(err);
+                this.setLastError(err instanceof Error ? err.message : String(err), "viewer");
             }
             throw err;
         } finally {
