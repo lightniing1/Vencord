@@ -5,7 +5,7 @@
  */
 
 import type { NavContextMenuPatchCallback } from "@api/ContextMenu";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, PlainSettings, SettingsStore } from "@api/Settings";
 import { Button } from "@components/Button";
 import { Flex } from "@components/Flex";
 import { Heading } from "@components/Heading";
@@ -57,6 +57,7 @@ import {
     type VideoEncoderKind,
 } from "./protocol";
 import style from "./styles.css?managed";
+import type { VideoScalerMode } from "./videoRenderer";
 
 function GroupKeySetting({ value, onChange }: { value: string; onChange: (v: string) => void }) {
     const [revealed, setRevealed] = useState(false);
@@ -108,6 +109,16 @@ function GroupKeySetting({ value, onChange }: { value: string; onChange: (v: str
  * so friends get a 100% zero-config experience out of the box.
  */
 const DEFAULT_SIGNALING_URL = "https://vencord-p2p-signaling.darkbbr.workers.dev";
+
+// One-time migration: preserve users who previously disabled legacy FidelityFX sharpening.
+const savedP2pSettings = PlainSettings.plugins.P2PStream as Record<string, unknown> | undefined;
+if (savedP2pSettings && Object.hasOwn(savedP2pSettings, "fidelityFxSharpening")) {
+    if (!Object.hasOwn(savedP2pSettings, "videoScalerMode") && savedP2pSettings.fidelityFxSharpening === false) {
+        savedP2pSettings.videoScalerMode = "none";
+    }
+    delete savedP2pSettings.fidelityFxSharpening;
+    SettingsStore.markAsChanged();
+}
 
 const settings = definePluginSettings({
     shareMode: {
@@ -188,10 +199,15 @@ const settings = definePluginSettings({
             { label: "320 kbps (Studio)", value: 320 },
         ],
     },
-    fidelityFxSharpening: {
-        type: OptionType.BOOLEAN,
-        description: "Viewer-only GPU sharpening for streams you watch — improves clarity when a stream is scaled to fit your screen. Does not affect streams you host.",
-        default: true,
+    videoScalerMode: {
+        type: OptionType.SELECT,
+        description:
+            "Viewer-only GPU upscaling & sharpening for streams you watch (does not affect streams you host). FSR 1.0 uses edge-adaptive FSR + RCAS when upscaling to a larger window, Lanczos-3 + CAS when downscaling, and light CAS at 1:1. Lanczos-3 + CAS uses classic scaling + sharpening. Off disables sharpening.",
+        options: [
+            { label: "AMD FSR 1.0 (Recommended)", value: "fsr", default: true },
+            { label: "Lanczos-3 + FidelityFX CAS", value: "lanczos_cas" },
+            { label: "Off (Standard Scaling)", value: "none" },
+        ],
         onChange: () => notifyStageSettingsChanged(),
     },
     ffmpegPath: {
@@ -234,7 +250,10 @@ const getPluginSettings = () => {
         encoder: (settings.store.encoder || "auto") as VideoEncoderKind,
         defaultShareAudio: settings.store.defaultShareAudio === true,
         audioBitrateKbps,
-        fidelityFxSharpening: settings.store.fidelityFxSharpening !== false,
+        videoScalerMode:
+            settings.store.videoScalerMode === "lanczos_cas" || settings.store.videoScalerMode === "none"
+                ? (settings.store.videoScalerMode as VideoScalerMode)
+                : "fsr",
         ffmpegPath: settings.store.ffmpegPath,
     };
 };

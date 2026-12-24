@@ -20,6 +20,74 @@ export interface FitViewport {
 
 export type VideoScaleMode = "fit" | "native";
 
+export type VideoScalerMode = "fsr" | "lanczos_cas" | "none";
+
+export type ActiveScalerPass =
+    | "preview"
+    | "fsr"
+    | "lanczos_cas"
+    | "lanczos_cas_downscale"
+    | "lanczos"
+    | "native_cas"
+    | "native_raw"
+    | "fallback_2d";
+
+/**
+ * Resolves the concrete GPU scaling pass for the current source/viewport geometry.
+ * AMD FSR 1.0 EASU is strictly upscale-only (both axes > source); downscaling falls back
+ * to separable Lanczos-3 + CAS so thin strokes and text never alias.
+ */
+export function resolveActiveScalerPass(
+    mode: VideoScalerMode,
+    srcW: number,
+    srcH: number,
+    vpW: number,
+    vpH: number,
+    isPreview: boolean
+): ActiveScalerPass {
+    if (isPreview) return "preview";
+    if (
+        !Number.isFinite(srcW) ||
+        !Number.isFinite(srcH) ||
+        !Number.isFinite(vpW) ||
+        !Number.isFinite(vpH) ||
+        srcW <= 0 ||
+        srcH <= 0 ||
+        vpW <= 0 ||
+        vpH <= 0
+    ) {
+        return mode === "fsr" ? "fsr" : mode === "lanczos_cas" ? "lanczos_cas" : "lanczos";
+    }
+    if (isExactPixelMatch(srcW, srcH, vpW, vpH)) {
+        return mode === "none" ? "native_raw" : "native_cas";
+    }
+    if (vpW > srcW && vpH > srcH) {
+        return mode === "fsr" ? "fsr" : mode === "lanczos_cas" ? "lanczos_cas" : "lanczos";
+    }
+    return mode === "fsr" ? "lanczos_cas_downscale" : mode === "lanczos_cas" ? "lanczos_cas" : "lanczos";
+}
+
+export function formatActiveScalerPass(pass: ActiveScalerPass): string {
+    switch (pass) {
+        case "preview":
+            return "Off (Preview)";
+        case "fsr":
+            return "FSR 1.0 (EASU + RCAS)";
+        case "lanczos_cas":
+            return "Lanczos-3 + CAS";
+        case "lanczos_cas_downscale":
+            return "Lanczos-3 + CAS (Downscale)";
+        case "lanczos":
+            return "Lanczos-3 (No Sharpening)";
+        case "native_cas":
+            return "1:1 + CAS";
+        case "native_raw":
+            return "1:1 (Raw)";
+        case "fallback_2d":
+            return "Canvas 2D";
+    }
+}
+
 const DEFAULT_MAX_TEXTURE_SIZE = 16384;
 
 /**
@@ -151,6 +219,18 @@ void main() {
         ? texelFetch(uTex, ivec2(clamp(base, 0, maxCoord.x), fixedCoord), 0).rgb
         : texelFetch(uTex, ivec2(fixedCoord, clamp(base, 0, maxCoord.y)), 0).rgb;
     vec3 rgb = (abs(weightSum) > 1e-6) ? clamp(accum / weightSum, 0.0, 1.0) : fallback;
+    if (s >= 0.99) {
+        // Local 2-sample anti-ringing clamp when upscaling suppresses Lanczos halos around text/UI edges.
+        int c0 = clamp(base, 0, (uAxis.x == 1) ? maxCoord.x : maxCoord.y);
+        int c1 = clamp(base + 1, 0, (uAxis.x == 1) ? maxCoord.x : maxCoord.y);
+        vec3 s0 = (uAxis.x == 1)
+            ? texelFetch(uTex, ivec2(c0, fixedCoord), 0).rgb
+            : texelFetch(uTex, ivec2(fixedCoord, c0), 0).rgb;
+        vec3 s1 = (uAxis.x == 1)
+            ? texelFetch(uTex, ivec2(c1, fixedCoord), 0).rgb
+            : texelFetch(uTex, ivec2(fixedCoord, c1), 0).rgb;
+        rgb = clamp(rgb, min(s0, s1), max(s0, s1));
+    }
     fragColor = vec4(rgb, 1.0);
 }
 `;
@@ -183,6 +263,207 @@ void main() {
     float peak = -1.0 / mix(8.0, 5.0, clamp(uSharpness, 0.0, 1.0));
     vec3 w = amp * peak;
     vec3 outRgb = (c + (a + b + d + e) * w) / (1.0 + 4.0 * w);
+    fragColor = vec4(clamp(outRgb, 0.0, 1.0), 1.0);
+}
+`;
+
+// AMD FidelityFX Super Resolution 1.0 (EASU + RCAS) GLSL ES 3.00 port.
+// Derived from AMD GPUOpen `ffx_fsr1.h` (Copyright (c) 2021 Advanced Micro Devices, Inc., MIT License).
+const FSR_EASU_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uSrcSize;
+out vec4 fragColor;
+
+float fsrLuma(vec3 c) {
+    return c.b * 0.5 + (c.r * 0.5 + c.g);
+}
+
+void fsrEasuSet(
+    inout vec2 dir,
+    inout float len,
+    vec2 pp,
+    bool biS,
+    bool biT,
+    bool biU,
+    bool biV,
+    float lA,
+    float lB,
+    float lC,
+    float lD,
+    float lE
+) {
+    float w = 0.0;
+    if (biS) w = (1.0 - pp.x) * (1.0 - pp.y);
+    if (biT) w = pp.x * (1.0 - pp.y);
+    if (biU) w = (1.0 - pp.x) * pp.y;
+    if (biV) w = pp.x * pp.y;
+
+    float dc = lD - lC;
+    float cb = lC - lB;
+    float lenX = max(abs(dc), abs(cb));
+    lenX = (lenX > 0.0) ? (1.0 / lenX) : 0.0;
+    float dirX = lD - lB;
+    dir.x += dirX * w;
+    lenX = clamp(abs(dirX) * lenX, 0.0, 1.0);
+    lenX *= lenX;
+    len += lenX * w;
+
+    float ec = lE - lC;
+    float ca = lC - lA;
+    float lenY = max(abs(ec), abs(ca));
+    lenY = (lenY > 0.0) ? (1.0 / lenY) : 0.0;
+    float dirY = lE - lA;
+    dir.y += dirY * w;
+    lenY = clamp(abs(dirY) * lenY, 0.0, 1.0);
+    lenY *= lenY;
+    len += lenY * w;
+}
+
+void fsrEasuTap(
+    inout vec3 aC,
+    inout float aW,
+    vec2 off,
+    vec2 dir,
+    vec2 len2,
+    float lob,
+    float clp,
+    vec3 c
+) {
+    vec2 v = vec2(off.x * dir.x + off.y * dir.y, off.x * (-dir.y) + off.y * dir.x);
+    v *= len2;
+    float d2 = min(dot(v, v), clp);
+    float wB = 0.4 * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = 1.5625 * wB - 0.5625;
+    float w = wB * wA;
+    aC += c * w;
+    aW += w;
+}
+
+void main() {
+    ivec2 maxCoord = max(ivec2(0), ivec2(uSrcSize) - 1);
+    vec2 pp = vUv * uSrcSize - 0.5;
+    vec2 fp = floor(pp);
+    vec2 f = pp - fp;
+    ivec2 ip = ivec2(fp);
+
+    vec3 bC = texelFetch(uTex, clamp(ip + ivec2(0, -1), ivec2(0), maxCoord), 0).rgb;
+    vec3 cC = texelFetch(uTex, clamp(ip + ivec2(1, -1), ivec2(0), maxCoord), 0).rgb;
+    vec3 eC = texelFetch(uTex, clamp(ip + ivec2(-1, 0), ivec2(0), maxCoord), 0).rgb;
+    vec3 fC = texelFetch(uTex, clamp(ip + ivec2(0, 0), ivec2(0), maxCoord), 0).rgb;
+    vec3 gC = texelFetch(uTex, clamp(ip + ivec2(1, 0), ivec2(0), maxCoord), 0).rgb;
+    vec3 hC = texelFetch(uTex, clamp(ip + ivec2(2, 0), ivec2(0), maxCoord), 0).rgb;
+    vec3 iC = texelFetch(uTex, clamp(ip + ivec2(-1, 1), ivec2(0), maxCoord), 0).rgb;
+    vec3 jC = texelFetch(uTex, clamp(ip + ivec2(0, 1), ivec2(0), maxCoord), 0).rgb;
+    vec3 kC = texelFetch(uTex, clamp(ip + ivec2(1, 1), ivec2(0), maxCoord), 0).rgb;
+    vec3 lC = texelFetch(uTex, clamp(ip + ivec2(2, 1), ivec2(0), maxCoord), 0).rgb;
+    vec3 nC = texelFetch(uTex, clamp(ip + ivec2(0, 2), ivec2(0), maxCoord), 0).rgb;
+    vec3 oC = texelFetch(uTex, clamp(ip + ivec2(1, 2), ivec2(0), maxCoord), 0).rgb;
+
+    float bL = fsrLuma(bC);
+    float cL = fsrLuma(cC);
+    float eL = fsrLuma(eC);
+    float fL = fsrLuma(fC);
+    float gL = fsrLuma(gC);
+    float hL = fsrLuma(hC);
+    float iL = fsrLuma(iC);
+    float jL = fsrLuma(jC);
+    float kL = fsrLuma(kC);
+    float lL = fsrLuma(lC);
+    float nL = fsrLuma(nC);
+    float oL = fsrLuma(oC);
+
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    fsrEasuSet(dir, len, f, true, false, false, false, bL, eL, fL, gL, jL);
+    fsrEasuSet(dir, len, f, false, true, false, false, cL, fL, gL, hL, kL);
+    fsrEasuSet(dir, len, f, false, false, true, false, fL, iL, jL, kL, nL);
+    fsrEasuSet(dir, len, f, false, false, false, true, gL, jL, kL, lL, oL);
+
+    float dirR = dot(dir, dir);
+    bool zro = dirR < (1.0 / 32768.0);
+    dirR = inversesqrt(max(dirR, 1.0 / 32768.0));
+    if (zro) {
+        dir = vec2(1.0, 0.0);
+        dirR = 1.0;
+    }
+    dir *= dirR;
+
+    len = len * 0.5;
+    len *= len;
+
+    float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = 0.5 + (0.25 - 0.04 - 0.5) * len;
+    float clp = 1.0 / lob;
+
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    fsrEasuTap(aC, aW, vec2(0.0, -1.0) - f, dir, len2, lob, clp, bC);
+    fsrEasuTap(aC, aW, vec2(1.0, -1.0) - f, dir, len2, lob, clp, cC);
+    fsrEasuTap(aC, aW, vec2(-1.0, 0.0) - f, dir, len2, lob, clp, eC);
+    fsrEasuTap(aC, aW, vec2(0.0, 0.0) - f, dir, len2, lob, clp, fC);
+    fsrEasuTap(aC, aW, vec2(1.0, 0.0) - f, dir, len2, lob, clp, gC);
+    fsrEasuTap(aC, aW, vec2(2.0, 0.0) - f, dir, len2, lob, clp, hC);
+    fsrEasuTap(aC, aW, vec2(-1.0, 1.0) - f, dir, len2, lob, clp, iC);
+    fsrEasuTap(aC, aW, vec2(0.0, 1.0) - f, dir, len2, lob, clp, jC);
+    fsrEasuTap(aC, aW, vec2(1.0, 1.0) - f, dir, len2, lob, clp, kC);
+    fsrEasuTap(aC, aW, vec2(2.0, 1.0) - f, dir, len2, lob, clp, lC);
+    fsrEasuTap(aC, aW, vec2(0.0, 2.0) - f, dir, len2, lob, clp, nC);
+    fsrEasuTap(aC, aW, vec2(1.0, 2.0) - f, dir, len2, lob, clp, oC);
+
+    vec3 min4 = min(min(fC, gC), min(jC, kC));
+    vec3 max4 = max(max(fC, gC), max(jC, kC));
+    vec3 rgb = (abs(aW) > 1e-6) ? clamp(aC / aW, min4, max4) : fC;
+    fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}
+`;
+
+const FSR_RCAS_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uTexSize;
+uniform float uSharpness;
+out vec4 fragColor;
+
+void main() {
+    ivec2 maxCoord = max(ivec2(0), ivec2(uTexSize) - 1);
+    ivec2 p = clamp(ivec2(floor(vUv * uTexSize)), ivec2(0), maxCoord);
+
+    vec3 e = texelFetch(uTex, p, 0).rgb;
+    if (uSharpness <= 0.0) {
+        fragColor = vec4(e, 1.0);
+        return;
+    }
+    vec3 b = texelFetch(uTex, clamp(p + ivec2(0, -1), ivec2(0), maxCoord), 0).rgb;
+    vec3 d = texelFetch(uTex, clamp(p + ivec2(-1, 0), ivec2(0), maxCoord), 0).rgb;
+    vec3 f = texelFetch(uTex, clamp(p + ivec2(1, 0), ivec2(0), maxCoord), 0).rgb;
+    vec3 h = texelFetch(uTex, clamp(p + ivec2(0, 1), ivec2(0), maxCoord), 0).rgb;
+
+    float bL = b.b * 0.5 + (b.r * 0.5 + b.g);
+    float dL = d.b * 0.5 + (d.r * 0.5 + d.g);
+    float eL = e.b * 0.5 + (e.r * 0.5 + e.g);
+    float fL = f.b * 0.5 + (f.r * 0.5 + f.g);
+    float hL = h.b * 0.5 + (h.r * 0.5 + h.g);
+
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    float rangeL = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);
+    nz = clamp(abs(nz) / max(rangeL, 1e-5), 0.0, 1.0);
+    nz = -0.5 * nz + 1.0;
+
+    vec3 mn4 = min(min(b, d), min(f, h));
+    vec3 mx4 = max(max(b, d), max(f, h));
+    vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-5));
+    vec3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1e-5));
+    vec3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * clamp(uSharpness, 0.0, 1.0) * nz;
+
+    vec3 outRgb = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
     fragColor = vec4(clamp(outRgb, 0.0, 1.0), 1.0);
 }
 `;
@@ -316,10 +597,10 @@ function canInitializeWebGl2(): boolean {
 }
 
 export interface SharpVideoRendererOptions {
-    /** Skips multi-pass WebGL2 Lanczos-3 + CAS shaders (used for the host's own preview so it doesn't compete with 99%-GPU games). */
+    /** Skips multi-pass WebGL2 shaders (used for the host's own preview so it doesn't compete with 99%-GPU games). */
     lightweight?: boolean;
-    /** Enables FidelityFX CAS GPU sharpening (default true). */
-    enableFidelityFx?: boolean;
+    /** Viewer-only GPU scaling mode (default `"fsr"`). */
+    scalerMode?: VideoScalerMode;
 }
 
 interface RenderTarget {
@@ -341,6 +622,8 @@ export class SharpVideoRenderer {
 
     private lanczosProg: WebGLProgram | null = null;
     private casProg: WebGLProgram | null = null;
+    private fsrEasuProg: WebGLProgram | null = null;
+    private fsrRcasProg: WebGLProgram | null = null;
     private vao: WebGLVertexArrayObject | null = null;
     private tex: WebGLTexture | null = null;
 
@@ -355,6 +638,15 @@ export class SharpVideoRenderer {
     private casTexSizeLoc: WebGLUniformLocation | null = null;
     private casSharpnessLoc: WebGLUniformLocation | null = null;
 
+    private fsrEasuFlipYLoc: WebGLUniformLocation | null = null;
+    private fsrEasuTexLoc: WebGLUniformLocation | null = null;
+    private fsrEasuSrcSizeLoc: WebGLUniformLocation | null = null;
+
+    private fsrRcasFlipYLoc: WebGLUniformLocation | null = null;
+    private fsrRcasTexLoc: WebGLUniformLocation | null = null;
+    private fsrRcasTexSizeLoc: WebGLUniformLocation | null = null;
+    private fsrRcasSharpnessLoc: WebGLUniformLocation | null = null;
+
     private targetH: RenderTarget | null = null;
     private targetV: RenderTarget | null = null;
 
@@ -364,7 +656,9 @@ export class SharpVideoRenderer {
     private contextLost = false;
     private glFailed = false;
     private disposed = false;
-    private fidelityFxEnabled: boolean;
+    private readonly isLightweight: boolean;
+    private scalerMode: VideoScalerMode;
+    private lastActivePass: ActiveScalerPass;
 
     private cssW = 0;
     private cssH = 0;
@@ -384,7 +678,9 @@ export class SharpVideoRenderer {
 
     constructor(canvas: HTMLCanvasElement, options?: SharpVideoRendererOptions) {
         this.canvas = canvas;
-        this.fidelityFxEnabled = options?.enableFidelityFx !== false;
+        this.isLightweight = Boolean(options?.lightweight);
+        this.scalerMode = options?.scalerMode ?? "fsr";
+        this.lastActivePass = this.isLightweight ? "preview" : this.scalerMode === "none" ? "lanczos" : this.scalerMode;
         this.measureCssSize();
 
         if (typeof ResizeObserver !== "undefined") {
@@ -450,6 +746,7 @@ export class SharpVideoRenderer {
             ctx.imageSmoothingQuality = lightweight ? "medium" : "high";
             this.ctx2d = ctx;
         }
+        this.lastActivePass = lightweight ? "preview" : "fallback_2d";
     }
 
     private deleteTarget(target: RenderTarget | null): void {
@@ -522,6 +819,14 @@ export class SharpVideoRenderer {
             gl.deleteProgram(this.casProg);
             this.casProg = null;
         }
+        if (this.fsrEasuProg) {
+            gl.deleteProgram(this.fsrEasuProg);
+            this.fsrEasuProg = null;
+        }
+        if (this.fsrRcasProg) {
+            gl.deleteProgram(this.fsrRcasProg);
+            this.fsrRcasProg = null;
+        }
         this.lanczosFlipYLoc = null;
         this.lanczosTexLoc = null;
         this.lanczosSrcSizeLoc = null;
@@ -531,6 +836,13 @@ export class SharpVideoRenderer {
         this.casTexLoc = null;
         this.casTexSizeLoc = null;
         this.casSharpnessLoc = null;
+        this.fsrEasuFlipYLoc = null;
+        this.fsrEasuTexLoc = null;
+        this.fsrEasuSrcSizeLoc = null;
+        this.fsrRcasFlipYLoc = null;
+        this.fsrRcasTexLoc = null;
+        this.fsrRcasTexSizeLoc = null;
+        this.fsrRcasSharpnessLoc = null;
         this.lastSrcW = 0;
         this.lastSrcH = 0;
     }
@@ -555,6 +867,27 @@ export class SharpVideoRenderer {
             if (tex) gl.deleteTexture(tex);
             this.glFailed = true;
             return;
+        }
+
+        // FSR 1.0 shaders are optional: if an exotic driver fails to compile them, keep WebGL2 Lanczos+CAS alive.
+        const fsrEasuProg = linkProgram(gl, VERTEX_SHADER_SRC, FSR_EASU_FRAG_SRC);
+        const fsrRcasProg = linkProgram(gl, VERTEX_SHADER_SRC, FSR_RCAS_FRAG_SRC);
+        if (fsrEasuProg && fsrRcasProg) {
+            this.fsrEasuProg = fsrEasuProg;
+            this.fsrRcasProg = fsrRcasProg;
+            this.fsrEasuFlipYLoc = gl.getUniformLocation(fsrEasuProg, "uFlipY");
+            this.fsrEasuTexLoc = gl.getUniformLocation(fsrEasuProg, "uTex");
+            this.fsrEasuSrcSizeLoc = gl.getUniformLocation(fsrEasuProg, "uSrcSize");
+            this.fsrRcasFlipYLoc = gl.getUniformLocation(fsrRcasProg, "uFlipY");
+            this.fsrRcasTexLoc = gl.getUniformLocation(fsrRcasProg, "uTex");
+            this.fsrRcasTexSizeLoc = gl.getUniformLocation(fsrRcasProg, "uTexSize");
+            this.fsrRcasSharpnessLoc = gl.getUniformLocation(fsrRcasProg, "uSharpness");
+        } else {
+            if (fsrEasuProg) gl.deleteProgram(fsrEasuProg);
+            if (fsrRcasProg) gl.deleteProgram(fsrRcasProg);
+            if (this.lastActivePass === "fsr") {
+                this.lastActivePass = "lanczos_cas";
+            }
         }
 
         gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -627,25 +960,84 @@ export class SharpVideoRenderer {
         gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
 
-    setFidelityFxEnabled(enabled: boolean): void {
-        this.fidelityFxEnabled = enabled;
+    setScalerMode(mode: VideoScalerMode): void {
+        this.scalerMode = mode;
+        if (!this.isLightweight && this.gl && !this.glFailed && this.lastSrcW <= 0) {
+            const hasFsr = Boolean(this.fsrEasuProg && this.fsrRcasProg);
+            this.lastActivePass =
+                mode === "none" ? "lanczos" : mode === "fsr" && !hasFsr ? "lanczos_cas" : mode;
+        }
     }
 
-    get isFidelityFxEnabled(): boolean {
-        return this.fidelityFxEnabled;
+    get currentScalerMode(): VideoScalerMode {
+        return this.scalerMode;
+    }
+
+    get activePass(): ActiveScalerPass {
+        return this.lastActivePass;
     }
 
     private renderGlPasses(srcW: number, srcH: number, vp: FitViewport, fullW: number, fullH: number): void {
         const gl = this.gl!;
-        if (isExactPixelMatch(srcW, srcH, vp.width, vp.height)) {
-            this.drawCasPass(this.tex!, srcW, srcH, vp, fullW, fullH, this.fidelityFxEnabled ? 0.2 : 0.0);
+        const pass = resolveActiveScalerPass(this.scalerMode, srcW, srcH, vp.width, vp.height, false);
+        if (pass === "native_cas" || pass === "native_raw") {
+            this.drawCasPass(this.tex!, srcW, srcH, vp, fullW, fullH, pass === "native_cas" ? 0.2 : 0.0);
+            this.lastActivePass = pass;
             return;
         }
 
+        if (pass === "fsr" && this.fsrEasuProg && this.fsrRcasProg) {
+            // Free intermediate horizontal FBO used only by separable Lanczos-3.
+            if (this.targetH) {
+                this.deleteTarget(this.targetH);
+                this.targetH = null;
+            }
+            this.targetV = this.ensureTarget(this.targetV, vp.width, vp.height);
+            if (!this.targetV) {
+                this.drawCasPass(this.tex!, srcW, srcH, vp, fullW, fullH, 0.4);
+                this.lastActivePass = "native_cas";
+                return;
+            }
+
+            // Pass 1: AMD FSR 1.0 EASU (srcW x srcH -> vp.width x vp.height)
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.targetV.fbo);
+            gl.viewport(0, 0, vp.width, vp.height);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.tex);
+            gl.useProgram(this.fsrEasuProg);
+            gl.bindVertexArray(this.vao);
+            gl.uniform1i(this.fsrEasuFlipYLoc, 0);
+            gl.uniform1i(this.fsrEasuTexLoc, 0);
+            gl.uniform2f(this.fsrEasuSrcSizeLoc, srcW, srcH);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+            // Pass 2: AMD FSR 1.0 RCAS directly onto the physical canvas viewport (sharpness exp2(-0.5) ≈ 0.707)
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            if (vp.x > 0 || vp.y > 0 || vp.width < fullW || vp.height < fullH) {
+                gl.viewport(0, 0, fullW, fullH);
+                gl.clearColor(0, 0, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+            }
+            gl.viewport(vp.x, vp.y, vp.width, vp.height);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.targetV.tex);
+            gl.useProgram(this.fsrRcasProg);
+            gl.bindVertexArray(this.vao);
+            gl.uniform1i(this.fsrRcasFlipYLoc, 1);
+            gl.uniform1i(this.fsrRcasTexLoc, 0);
+            gl.uniform2f(this.fsrRcasTexSizeLoc, vp.width, vp.height);
+            gl.uniform1f(this.fsrRcasSharpnessLoc, 0.707);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            this.lastActivePass = "fsr";
+            return;
+        }
+
+        const effectivePass: ActiveScalerPass = pass === "fsr" ? "lanczos_cas" : pass;
         this.targetH = this.ensureTarget(this.targetH, vp.width, srcH);
         this.targetV = this.ensureTarget(this.targetV, vp.width, vp.height);
         if (!this.targetH || !this.targetV) {
-            this.drawCasPass(this.tex!, srcW, srcH, vp, fullW, fullH, this.fidelityFxEnabled ? 0.4 : 0.0);
+            this.drawCasPass(this.tex!, srcW, srcH, vp, fullW, fullH, effectivePass === "lanczos" ? 0.0 : 0.4);
+            this.lastActivePass = effectivePass;
             return;
         }
 
@@ -675,7 +1067,8 @@ export class SharpVideoRenderer {
         gl.drawArrays(gl.TRIANGLES, 0, 3);
 
         // Pass 2: FidelityFX CAS directly onto the physical canvas viewport (pass-through when disabled)
-        this.drawCasPass(this.targetV.tex, vp.width, vp.height, vp, fullW, fullH, this.fidelityFxEnabled ? 0.6 : 0.0);
+        this.drawCasPass(this.targetV.tex, vp.width, vp.height, vp, fullW, fullH, effectivePass === "lanczos" ? 0.0 : 0.6);
+        this.lastActivePass = effectivePass;
     }
 
     draw(frame: VideoFrame, mode: VideoScaleMode = "fit"): void {
@@ -704,6 +1097,7 @@ export class SharpVideoRenderer {
                 ctx.fillRect(0, 0, target.width, target.height);
             }
             ctx.drawImage(frame, vp.x, vp.y, vp.width, vp.height);
+            this.lastActivePass = this.isLightweight ? "preview" : "fallback_2d";
         }
     }
 

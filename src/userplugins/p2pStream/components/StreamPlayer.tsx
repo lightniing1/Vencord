@@ -35,7 +35,14 @@ import {
     type TransportTier,
 } from "../protocol";
 import { p2pTelemetry } from "../telemetry";
-import { detectLocalGpuName, SharpVideoRenderer, type VideoScaleMode } from "../videoRenderer";
+import {
+    type ActiveScalerPass,
+    detectLocalGpuName,
+    formatActiveScalerPass,
+    SharpVideoRenderer,
+    type VideoScaleMode,
+    type VideoScalerMode,
+} from "../videoRenderer";
 import type { WebRtcMetaSnapshot, WebRtcStreamViewer } from "../webrtcTransport";
 
 const logger = new Logger("P2PStream:Stage");
@@ -58,7 +65,7 @@ export interface P2PStageSnapshot {
     tiles: StageTileDescriptor[];
     unwatchedRemotes: ActiveStreamInfo[];
     guildId?: string | null;
-    fidelityFxEnabled?: boolean;
+    videoScalerMode?: VideoScalerMode;
 }
 
 export interface P2PStageGridProps {
@@ -95,6 +102,7 @@ interface LiveStreamStats {
     decodeDrops: number;
     decodeQueueSize: number;
     recoveries: number;
+    scalerPass: ActiveScalerPass;
 }
 
 function formatBitrateKbps(kbps: number): string {
@@ -195,7 +203,7 @@ interface StreamTileProps {
     tile: StageTileDescriptor;
     focused: boolean;
     canToggleFocus: boolean;
-    fidelityFxEnabled: boolean;
+    videoScalerMode: VideoScalerMode;
     onToggleFocus: () => void;
     onChangeSource?: () => void;
     onClose: () => void;
@@ -206,7 +214,7 @@ function StreamTile({
     tile,
     focused,
     canToggleFocus,
-    fidelityFxEnabled,
+    videoScalerMode,
     onToggleFocus,
     onChangeSource,
     onClose,
@@ -218,8 +226,8 @@ function StreamTile({
     onThumbRef.current = onThumbnail;
     const onTimeoutRef = useRef(tile.onFirstFrameTimeout);
     onTimeoutRef.current = tile.onFirstFrameTimeout;
-    const fidelityFxRef = useRef(fidelityFxEnabled);
-    fidelityFxRef.current = fidelityFxEnabled;
+    const scalerModeRef = useRef<VideoScalerMode>(videoScalerMode);
+    scalerModeRef.current = videoScalerMode;
     const renderedBridgeKeyRef = useRef<string | null>(null);
 
     const [heightP, setHeightP] = useState<number>(0);
@@ -254,9 +262,19 @@ function StreamTile({
     );
 
     useEffect(() => {
-        rendererRef.current?.setFidelityFxEnabled(!tile.isPreview && fidelityFxEnabled);
-        rendererRef.current?.redraw(scaleModeRef.current);
-    }, [fidelityFxEnabled, tile.isPreview]);
+        rendererRef.current?.setScalerMode(videoScalerMode);
+        rendererRef.current?.redraw(scaleMode);
+        const nextPass: ActiveScalerPass =
+            rendererRef.current?.activePass ??
+            (tile.isPreview ? "preview" : videoScalerMode === "none" ? "lanczos" : videoScalerMode);
+        if (latestStatsRef.current && latestStatsRef.current.scalerPass !== nextPass) {
+            const updated = { ...latestStatsRef.current, scalerPass: nextPass };
+            latestStatsRef.current = updated;
+            if (showInfoRef.current) {
+                setStreamStats(updated);
+            }
+        }
+    }, [videoScalerMode, scaleMode, tile.isPreview]);
 
     useEffect(() => {
         const onFsChange = () => {
@@ -400,6 +418,9 @@ function StreamTile({
                 decodeDrops: totalDecodeQueueDrops,
                 decodeQueueSize: lastQueueSize,
                 recoveries: totalRecoveries,
+                scalerPass:
+                    renderer?.activePass ??
+                    (tile.isPreview ? "preview" : scalerModeRef.current === "none" ? "lanczos" : scalerModeRef.current),
             };
             latestStatsRef.current = snap;
             if (showInfoRef.current) {
@@ -546,7 +567,7 @@ function StreamTile({
                         renderer?.dispose();
                         renderer = new SharpVideoRenderer(canvas, {
                             lightweight: tile.isPreview,
-                            enableFidelityFx: !tile.isPreview && fidelityFxRef.current,
+                            scalerMode: scalerModeRef.current,
                         });
                         rendererRef.current = renderer;
                         rendererCanvas = canvas;
@@ -1097,9 +1118,9 @@ function StreamTile({
                                 </span>
                             </>
                         )}
-                        <span className="vc-p2p-stats-label">FidelityFX</span>
+                        <span className="vc-p2p-stats-label">Scaling</span>
                         <span className="vc-p2p-stats-value">
-                            {tile.isPreview ? "Off (Preview)" : fidelityFxEnabled ? "On" : "Off"}
+                            {formatActiveScalerPass(rendererRef.current?.activePass ?? activeStats.scalerPass)}
                         </span>
                         <span className="vc-p2p-stats-label">Drops / Queue</span>
                         <span className="vc-p2p-stats-value">
@@ -1317,11 +1338,7 @@ function StreamTile({
                     variant={scaleMode === "native" ? "primary" : "secondary"}
                     onClick={e => {
                         e.stopPropagation();
-                        setScaleMode(cur => {
-                            const next: VideoScaleMode = cur === "native" ? "fit" : "native";
-                            rendererRef.current?.redraw(next);
-                            return next;
-                        });
+                        setScaleMode(cur => (cur === "native" ? "fit" : "native"));
                     }}
                 >
                     {scaleMode === "native" ? "1:1 Pixels" : "Fit"}
@@ -1463,7 +1480,7 @@ function P2PStageGridInner({
                         tile={tile}
                         focused={tile.id === effectiveFocusId}
                         canToggleFocus={tiles.length > 1}
-                        fidelityFxEnabled={snapshot.fidelityFxEnabled !== false}
+                        videoScalerMode={snapshot.videoScalerMode ?? "fsr"}
                         onToggleFocus={() =>
                             setFocusedId(cur => (cur === tile.id ? null : tile.id))
                         }

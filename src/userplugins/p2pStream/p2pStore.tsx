@@ -62,7 +62,7 @@ import {
     type WebRtcWatchOptions,
 } from "./protocol";
 import { p2pTelemetry } from "./telemetry";
-import { detectLocalGpuName } from "./videoRenderer";
+import { detectLocalGpuName, type VideoScalerMode } from "./videoRenderer";
 import { WebRtcStreamHost, WebRtcStreamViewer } from "./webrtcTransport";
 
 const logger = new Logger("P2PStream");
@@ -137,7 +137,7 @@ export interface P2PSettingsSnapshot {
     encoder: VideoEncoderKind;
     defaultShareAudio: boolean;
     audioBitrateKbps: AudioBitrateKbps;
-    fidelityFxSharpening: boolean;
+    videoScalerMode: VideoScalerMode;
     ffmpegPath: string;
 }
 
@@ -731,8 +731,8 @@ function buildStageSnapshot(channelId: string | null | undefined): P2PStageSnaps
         s => s.streamerId !== currentUser?.id && !watchedIds.has(s.streamId),
     );
 
-    const fidelityFxEnabled = settingsGetter?.().fidelityFxSharpening !== false;
-    return { tiles, unwatchedRemotes, guildId, fidelityFxEnabled };
+    const videoScalerMode: VideoScalerMode = settingsGetter?.().videoScalerMode ?? "fsr";
+    return { tiles, unwatchedRemotes, guildId, videoScalerMode };
 }
 
 function computeStageFingerprint(channelId: string | null): string {
@@ -740,7 +740,7 @@ function computeStageFingerprint(channelId: string | null): string {
     if (snap.tiles.length === 0 && snap.unwatchedRemotes.length === 0) return "";
     return JSON.stringify({
         c: channelId,
-        fx: snap.fidelityFxEnabled,
+        sc: snap.videoScalerMode,
         t: snap.tiles.map(t => [
             t.id,
             t.playerUrl ?? "rtc",
