@@ -31,8 +31,14 @@ export interface ResolvedQualityAdaptConfig {
     probeMinBytesPerTick: number;
     probeOverheadKbps: number;
     probePreMaxBufferedBytes: number;
-    probeAbortBufferedBytes: number;
-    probeDrainMaxBufferedBytes: number;
+    probeAbortQueueMs: number;
+    probeDrainQueueMs: number;
+    probeAbortMinBytes: number;
+    probeAbortMaxBytes: number;
+    probeDrainMinBytes: number;
+    probeDrainMaxBytes: number;
+    probeAbortBufferedBytes?: number;
+    probeDrainMaxBufferedBytes?: number;
     probeRttRelTolerance: number;
     probeRttAbsToleranceMs: number;
 }
@@ -56,11 +62,30 @@ export const DEFAULT_QUALITY_ADAPT_CONFIG: ResolvedQualityAdaptConfig = {
     probeMinBytesPerTick: 2_500,
     probeOverheadKbps: 250,
     probePreMaxBufferedBytes: 131_072,
-    probeAbortBufferedBytes: 393_216,
-    probeDrainMaxBufferedBytes: 131_072,
+    probeAbortQueueMs: 160,
+    probeDrainQueueMs: 65,
+    probeAbortMinBytes: 140_000,
+    probeAbortMaxBytes: 655_360,
+    probeDrainMinBytes: 65_536,
+    probeDrainMaxBytes: 262_144,
     probeRttRelTolerance: 1.5,
     probeRttAbsToleranceMs: 40,
 };
+
+/** Computes bitrate-scaled DataChannel abort and drain thresholds for a target quality tier. */
+export function computeProbeBufferLimits(
+    targetQuality: StreamQualityPreset,
+    config: ResolvedQualityAdaptConfig = DEFAULT_QUALITY_ADAPT_CONFIG
+): { abortBytes: number; drainBytes: number } {
+    const bytesPerMs = QUALITY_MAXRATE_KBPS[targetQuality] / 8;
+    const abortBytes =
+        config.probeAbortBufferedBytes ??
+        Math.max(config.probeAbortMinBytes, Math.min(config.probeAbortMaxBytes, Math.round(bytesPerMs * config.probeAbortQueueMs)));
+    const drainBytes =
+        config.probeDrainMaxBufferedBytes ??
+        Math.max(config.probeDrainMinBytes, Math.min(config.probeDrainMaxBytes, Math.round(bytesPerMs * config.probeDrainQueueMs)));
+    return { abortBytes, drainBytes };
+}
 
 export interface ProbePeerHandle {
     viewerId: string;
@@ -373,8 +398,10 @@ export class QualityUpgradeController {
         try {
             if (this.lastStepUpAt > 0 && this.nowFn() - this.lastStepUpAt >= this.config.regressionWindowMs) {
                 this.upgradeFailCount = 0;
+                this.lastStepUpAt = 0;
             }
             this.fastRecoveryPending = false;
+            const { abortBytes, drainBytes } = computeProbeBufferLimits(targetQuality, this.config);
 
             const startDrops = new Map<string, number>();
             for (const peer of peers) {
@@ -441,7 +468,15 @@ export class QualityUpgradeController {
             const remPacket = remainder > 0 ? buildProbeChunk(Math.max(4, remainder)) : null;
 
             const ticks = Math.max(1, Math.round(this.config.probeDurationMs / this.config.probeTickMs));
+            const probeStart = this.nowFn();
+            let sentTicks = 0;
             for (let tick = 0; tick < ticks; tick++) {
+                if (tick > 0 && this.nowFn() - probeStart >= this.config.probeDurationMs + this.config.probeTickMs * 2) {
+                    if (sentTicks < Math.ceil(ticks * 0.75)) {
+                        return cancelledResult("probe_stalled");
+                    }
+                    break;
+                }
                 if (isCancelled()) {
                     return cancelledResult("cancelled");
                 }
@@ -456,7 +491,7 @@ export class QualityUpgradeController {
                     }
                     const buffered = peer.getBufferedAmount();
                     if (buffered > maxBuffered) maxBuffered = buffered;
-                    if (buffered > this.config.probeAbortBufferedBytes) {
+                    if (buffered > abortBytes) {
                         return this.recordProbeFailure("buffer_backpressure", targetQuality, maxBuffered, maxRttMs);
                     }
                 }
@@ -473,9 +508,14 @@ export class QualityUpgradeController {
                         return this.recordProbeFailure("send_error", targetQuality, maxBuffered, maxRttMs);
                     }
                 }
+                sentTicks++;
 
                 if (tick < ticks - 1) {
-                    await this.sleepFn(this.config.probeTickMs);
+                    const nextTickAt = probeStart + (tick + 1) * this.config.probeTickMs;
+                    const waitMs = nextTickAt - this.nowFn();
+                    if (waitMs > 0) {
+                        await this.sleepFn(waitMs);
+                    }
                 }
             }
 
@@ -498,7 +538,7 @@ export class QualityUpgradeController {
                 }
                 const buffered = peer.getBufferedAmount();
                 if (buffered > maxBuffered) maxBuffered = buffered;
-                if (buffered > this.config.probeDrainMaxBufferedBytes) {
+                if (buffered > drainBytes) {
                     return this.recordProbeFailure("buffer_did_not_drain", targetQuality, maxBuffered, maxRttMs);
                 }
 

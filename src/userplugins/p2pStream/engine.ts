@@ -1545,6 +1545,9 @@ export class P2PStreamEngine {
                 if (relay && this.viewerRelays.get(viewerId) === relay) {
                     this.viewerRelays.delete(viewerId);
                     this.reservedPorts.delete(srtPort);
+                    if (this.broadcastActive && this.viewerRelays.size === 0 && this.webrtcHostRefCount <= 0) {
+                        this.resetBroadcastQualityIfIdle();
+                    }
                 }
             });
         } catch (err) {

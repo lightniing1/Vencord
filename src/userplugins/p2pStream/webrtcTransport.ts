@@ -236,6 +236,7 @@ interface HostPeerEntry {
     needsKeyframe: boolean;
     frameSeq: number;
     connectedAt: number;
+    dcOpenedAt: number | null;
     statsLogged: boolean;
     backpressureDrops: number;
     recentDropTimes: number[];
@@ -272,7 +273,7 @@ export class WebRtcStreamHost {
     private adaptingQuality = false;
     private lastQualityAdaptAt = 0;
     private idleQualityResetTimer: ReturnType<typeof setTimeout> | null = null;
-    private idleResetGen = 0;
+    private qualityChangeGen = 0;
     private activeCodec: VideoCodecKind = "hevc";
     private switchingToH264 = false;
 
@@ -339,11 +340,11 @@ export class WebRtcStreamHost {
         this.idleQualityResetTimer = setTimeout(() => {
             this.idleQualityResetTimer = null;
             if (!this.closed && this.peers.size === 0) {
-                const myGen = ++this.idleResetGen;
+                const myChangeGen = this.qualityChangeGen;
                 void this.deps
                     .onResetQualityIfIdle?.()
                     .then(res => {
-                        if (this.closed || myGen !== this.idleResetGen || this.peers.size > 0) return;
+                        if (this.closed || myChangeGen !== this.qualityChangeGen) return;
                         if (res?.changed && res.toQuality) {
                             this.qualityController.onIdleReset(res.toQuality);
                             for (const peer of this.peers.values()) {
@@ -359,7 +360,6 @@ export class WebRtcStreamHost {
 
     async handleJoin(join: PendingWebRtcJoin): Promise<void> {
         if (this.closed) return;
-        this.idleResetGen++;
         if (this.idleQualityResetTimer) {
             clearTimeout(this.idleQualityResetTimer);
             this.idleQualityResetTimer = null;
@@ -411,6 +411,7 @@ export class WebRtcStreamHost {
             needsKeyframe: true,
             frameSeq: 0,
             connectedAt: startedAt,
+            dcOpenedAt: null,
             statsLogged: false,
             backpressureDrops: 0,
             recentDropTimes: [],
@@ -479,6 +480,7 @@ export class WebRtcStreamHost {
             const handleOpen = () => {
                 if (opened || this.closed || this.peers.get(join.viewerId) !== entry) return;
                 opened = true;
+                entry.dcOpenedAt = performance.now();
                 if (entry.handshakeTimer) {
                     clearTimeout(entry.handshakeTimer);
                     entry.handshakeTimer = null;
@@ -685,14 +687,19 @@ export class WebRtcStreamHost {
                 this.scheduleIdleQualityReset();
             }
         } else if (!this.closed && existing.causedDowngrade) {
+            const now = performance.now();
+            const cutoff = now - ADAPT_WINDOW_MS;
             let remainingHasBottleneck = false;
             for (const peer of this.peers.values()) {
+                while (peer.recentDropTimes.length > 0 && peer.recentDropTimes[0] < cutoff) {
+                    peer.recentDropTimes.shift();
+                }
                 if (peer.causedDowngrade || peer.recentDropTimes.length > 0) {
                     remainingHasBottleneck = true;
                     break;
                 }
             }
-            this.qualityController.onBottleneckPeerLeft(remainingHasBottleneck, performance.now());
+            this.qualityController.onBottleneckPeerLeft(remainingHasBottleneck, now);
         }
     }
 
@@ -780,7 +787,7 @@ export class WebRtcStreamHost {
     private makeProbePeerHandle(entry: HostPeerEntry): ProbePeerHandle {
         return {
             viewerId: entry.viewerId,
-            connectedAt: entry.connectedAt,
+            connectedAt: entry.dcOpenedAt ?? Number.POSITIVE_INFINITY,
             isHealthy: () => this.isPeerHealthyForCongestion(entry),
             isConnecting: () => !entry.dc || entry.dc.readyState === "connecting",
             getBufferedAmount: () => entry.dc?.bufferedAmount ?? 0,
@@ -861,6 +868,7 @@ export class WebRtcStreamHost {
             return;
         }
 
+        this.qualityChangeGen++;
         this.adaptingQuality = true;
         try {
             const res = await this.deps.onRequestQualityStepUp();
@@ -937,6 +945,13 @@ export class WebRtcStreamHost {
             this.retryTimer = null;
         }
         this.startHostHealthTimer();
+        const qState = this.deps.getQualityState?.();
+        if (qState) {
+            this.qualityController.syncQuality(qState.current, qState.initial);
+        }
+        if (this.qualityController.isSteppedDown()) {
+            this.startUpgradeCheckTimer();
+        }
         this.frameLoopRunning = true;
         const abort = new AbortController();
         this.frameLoopAbort = abort;
@@ -1080,7 +1095,7 @@ export class WebRtcStreamHost {
             return;
         }
 
-        this.idleResetGen++;
+        this.qualityChangeGen++;
         this.qualityController.cancelProbe();
         const culpritIds = new Set<string>();
         for (const entry of this.peers.values()) {
@@ -1262,7 +1277,7 @@ export class WebRtcStreamHost {
     close(reason = "host_stopped"): void {
         if (this.closed) return;
         this.closed = true;
-        this.idleResetGen++;
+        this.qualityChangeGen++;
         this.qualityController.cancelProbe();
         this.stopUpgradeCheckTimer();
         if (this.idleQualityResetTimer) {

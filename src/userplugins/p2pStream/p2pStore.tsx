@@ -427,6 +427,23 @@ function dispatchPreviewThumbnail(streamKey: string, thumbnailDataUrl: string | 
     });
 }
 
+function applyLocalStatusFromEngine(s: EngineStatus): void {
+    for (const w of s.watched) {
+        const knownQuality = lastKnownWatchedQuality.get(w.streamId);
+        const knownEncoder = lastKnownWatchedEncoder.get(w.streamId);
+        const knownCodec = lastKnownWatchedCodec.get(w.streamId);
+        if (knownQuality || knownEncoder || knownCodec) {
+            w.streamMeta = {
+                ...w.streamMeta,
+                ...(knownQuality ? { quality: knownQuality } : {}),
+                ...(knownEncoder ? { encoderLabel: knownEncoder } : {}),
+                ...(knownCodec ? { codec: knownCodec } : {}),
+            };
+        }
+    }
+    localStatus = s;
+}
+
 function ensureWebRtcHost(): WebRtcStreamHost | null {
     if (!nativeApi) return null;
     if (!webrtcHost) {
@@ -464,6 +481,7 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
             onRequestQualityStepDown: async () => {
                 if (!nativeApi) return { changed: false, fromQuality: null, toQuality: null };
                 const res = await nativeApi.stepDownQuality();
+                if (!nativeApi) return res;
                 if (res.changed && res.toQuality) {
                     showToast({
                         text: `Network congestion detected — stream quality lowered to ${QUALITY_LABELS[res.toQuality]}. It will recover automatically once the connection stabilizes.`,
@@ -475,7 +493,7 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
                         .getStatus()
                         .then(s => {
                             if (nativeApi) {
-                                localStatus = s;
+                                applyLocalStatusFromEngine(s);
                                 syncDiscordStores();
                             }
                         })
@@ -486,6 +504,7 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
             onRequestQualityStepUp: async () => {
                 if (!nativeApi) return { changed: false, fromQuality: null, toQuality: null };
                 const res = await nativeApi.stepUpQuality();
+                if (!nativeApi) return res;
                 if (res.changed && res.toQuality) {
                     showToast({
                         text: `Connection stabilized — stream quality restored to ${QUALITY_LABELS[res.toQuality]}.`,
@@ -497,7 +516,7 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
                         .getStatus()
                         .then(s => {
                             if (nativeApi) {
-                                localStatus = s;
+                                applyLocalStatusFromEngine(s);
                                 syncDiscordStores();
                             }
                         })
@@ -529,7 +548,7 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
                         .getStatus()
                         .then(s => {
                             if (nativeApi) {
-                                localStatus = s;
+                                applyLocalStatusFromEngine(s);
                                 syncDiscordStores();
                             }
                         })
@@ -541,6 +560,7 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
                 if (!nativeApi)
                     return { changed: false, codec: "hevc", codecString: DEFAULT_HEVC_CODEC };
                 const res = await nativeApi.switchToH264();
+                if (!nativeApi) return res;
                 if (res.codec === "h264") {
                     notifyHostCodecSwitchedToH264();
                 }
@@ -548,8 +568,10 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
                     void nativeApi
                         .getStatus()
                         .then(s => {
-                            localStatus = s;
-                            syncDiscordStores();
+                            if (nativeApi) {
+                                applyLocalStatusFromEngine(s);
+                                syncDiscordStores();
+                            }
                         })
                         .catch(() => {});
                 }
@@ -1848,20 +1870,7 @@ function handleVoiceChannelChange() {
             const actionGen = broadcastActionGen;
             const s = await nativeApi.getStatus();
             if (gen !== pollGen || actionGen !== broadcastActionGen) return;
-            for (const w of s.watched) {
-                const knownQuality = lastKnownWatchedQuality.get(w.streamId);
-                const knownEncoder = lastKnownWatchedEncoder.get(w.streamId);
-                const knownCodec = lastKnownWatchedCodec.get(w.streamId);
-                if (knownQuality || knownEncoder || knownCodec) {
-                    w.streamMeta = {
-                        ...w.streamMeta,
-                        ...(knownQuality ? { quality: knownQuality } : {}),
-                        ...(knownEncoder ? { encoderLabel: knownEncoder } : {}),
-                        ...(knownCodec ? { codec: knownCodec } : {}),
-                    };
-                }
-            }
-            localStatus = s;
+            applyLocalStatusFromEngine(s);
 
             if (s.lastError && s.lastError !== lastLoggedEngineError) {
                 lastLoggedEngineError = s.lastError;
