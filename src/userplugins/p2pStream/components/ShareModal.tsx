@@ -32,6 +32,18 @@ import {
     type VideoEncoderKind,
 } from "../protocol";
 
+const RESOLUTION_TOOLTIP =
+    "Maximum stream resolution. 1080p is best for most games (FidelityFX CAS sharpens upscaling on larger displays); use 1440p, 4K, or Native for sharp text and desktop sharing.";
+
+const FPS_TOOLTIP =
+    "30/60 FPS locks a steady cadence. Dynamic follows your game/window frame rate up to your monitor's refresh rate for smoother motion.";
+
+const QUALITY_TOOLTIP =
+    "Variable bitrate (VBR) ceiling — static scenes use much less. Automatically steps down on network congestion and recovers once connections stabilize.";
+
+const PRIORITY_TOOLTIP =
+    "Uses the same bitrate cap — trades a little latency for cleaner compression.\n• Low Latency: fastest response for competitive games, live voice chat reactions, and pair debugging.\n• Max Fidelity: +20–70 ms for cleaner detail in movies, dark/foliage-heavy scenes, or lower bitrates (plus a larger Direct P2P packet-recovery buffer).";
+
 export interface ShareModalProps extends RenderModalProps {
     isSwitching?: boolean;
     loadSources: () => Promise<CaptureSource[]>;
@@ -364,7 +376,16 @@ export function ShareModal({
 
                 <div className="vc-p2p-picker-options">
                     <div className="vc-p2p-picker-option">
-                        <Heading tag="h5">Resolution</Heading>
+                        <div className="vc-p2p-option-label-row">
+                            <Heading tag="h5">Resolution</Heading>
+                            <Tooltip text={RESOLUTION_TOOLTIP}>
+                                {tooltipProps => (
+                                    <span {...tooltipProps} className="vc-p2p-info-pill" aria-label="Resolution info">
+                                        ?
+                                    </span>
+                                )}
+                            </Tooltip>
+                        </div>
                         <Select
                             options={RESOLUTION_OPTIONS}
                             select={setResolution}
@@ -373,7 +394,16 @@ export function ShareModal({
                         />
                     </div>
                     <div className="vc-p2p-picker-option">
-                        <Heading tag="h5">Frame Rate</Heading>
+                        <div className="vc-p2p-option-label-row">
+                            <Heading tag="h5">Frame Rate</Heading>
+                            <Tooltip text={FPS_TOOLTIP}>
+                                {tooltipProps => (
+                                    <span {...tooltipProps} className="vc-p2p-info-pill" aria-label="Frame Rate info">
+                                        ?
+                                    </span>
+                                )}
+                            </Tooltip>
+                        </div>
                         <Select
                             options={FPS_OPTIONS}
                             select={setFps}
@@ -382,7 +412,16 @@ export function ShareModal({
                         />
                     </div>
                     <div className="vc-p2p-picker-option">
-                        <Heading tag="h5">Quality / Bitrate Cap</Heading>
+                        <div className="vc-p2p-option-label-row">
+                            <Heading tag="h5">Quality / Bitrate Cap</Heading>
+                            <Tooltip text={QUALITY_TOOLTIP}>
+                                {tooltipProps => (
+                                    <span {...tooltipProps} className="vc-p2p-info-pill" aria-label="Quality info">
+                                        ?
+                                    </span>
+                                )}
+                            </Tooltip>
+                        </div>
                         <Select
                             options={QUALITY_OPTIONS}
                             select={setQuality}
@@ -391,13 +430,27 @@ export function ShareModal({
                         />
                     </div>
                     <div className="vc-p2p-picker-option">
-                        <Heading tag="h5">Priority Mode</Heading>
+                        <div className="vc-p2p-option-label-row">
+                            <Heading tag="h5">Priority Mode</Heading>
+                            <Tooltip text={PRIORITY_TOOLTIP}>
+                                {tooltipProps => (
+                                    <span {...tooltipProps} className="vc-p2p-info-pill" aria-label="Priority Mode info">
+                                        ?
+                                    </span>
+                                )}
+                            </Tooltip>
+                        </div>
                         <Select
                             options={LATENCY_OPTIONS}
                             select={setLatencyMode}
                             isSelected={v => v === latencyMode}
                             serialize={String}
                         />
+                        <Text size="xs" className="vc-p2p-sublabel">
+                            {latencyMode === "max_fidelity"
+                                ? "Cleaner detail for movies, story games, or lower bitrates (+20–70 ms)."
+                                : "Fastest response for competitive games and live voice chat."}
+                        </Text>
                     </div>
                     <div className="vc-p2p-picker-option vc-p2p-picker-option-full">
                         <div className="vc-p2p-option-label-row">

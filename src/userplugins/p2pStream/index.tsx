@@ -157,7 +157,7 @@ const settings = definePluginSettings({
     },
     defaultLatencyMode: {
         type: OptionType.SELECT,
-        description: "Default latency vs visual fidelity priority",
+        description: "Default priority mode — Low Latency for competitive games & live chat; Max Fidelity (+20–70 ms) for movies, dark/detailed scenes, or lower bitrates",
         options: LATENCY_OPTIONS.map(o => ({ ...o, ...(o.value === "low_latency" ? { default: true } : {}) })),
     },
     encoder: {
