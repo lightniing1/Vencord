@@ -34,7 +34,7 @@ import {
 } from "../protocol";
 
 const RESOLUTION_TOOLTIP =
-    "Maximum resolution for your stream. Smaller windows or screens keep their original size and are never upscaled.";
+    "Maximum resolution for your stream. Native matches your screen or window with no downscaling; lower caps like 1080p help viewers on slower connections or older PCs. Smaller windows are never upscaled.";
 
 const FPS_TOOLTIP =
     "30 / 60 / 120 FPS: Caps the stream at a fixed maximum frame rate.\nDynamic: Follows your game or app's actual frame rate up to your monitor's refresh rate.";
@@ -293,6 +293,12 @@ export function ShareModal({
         }
     }, [availableResolutionOptions, resolution]);
 
+    const isHighResWarning =
+        resolution === "1440p" ||
+        resolution === "4k" ||
+        (resolution === "native" &&
+            Boolean(maxMonitorDims && (maxMonitorDims.width > 1920 || maxMonitorDims.height > 1080)));
+
     const submit = (src: CaptureSource | null) => {
         if (!src || loading) return;
         onConfirm(src, fps, encoder, quality, resolution, latencyMode, shareAudio);
@@ -529,6 +535,12 @@ export function ShareModal({
                         />
                     </div>
                 </div>
+
+                {isHighResWarning && (
+                    <div className="vc-p2p-res-hint">
+                        Streaming above 1080p: your PC encodes one shared stream for all viewers (no media server to re-encode per viewer). Try <strong>1080p</strong> if anyone has a slower connection or older PC.
+                    </div>
+                )}
 
                 <div className="vc-p2p-audio-switch-row">
                     <FormSwitch

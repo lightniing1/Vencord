@@ -97,6 +97,16 @@
     border: 1px solid var(--background-modifier-accent);
 }
 
+.vc-p2p-res-hint {
+    padding: 8px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--text-normal);
+    background: rgba(240, 178, 50, 0.1);
+    border: 1px solid rgba(240, 178, 50, 0.35);
+}
+
 .vc-p2p-source-grid {
     max-height: 360px;
     overflow-y: auto;

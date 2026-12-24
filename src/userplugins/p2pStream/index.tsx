@@ -128,6 +128,13 @@ if (savedP2pSettings) {
         savedP2pSettings.latencyDefaultMigratedV2 = true;
         migrated = true;
     }
+    if (!savedP2pSettings.resDefaultMigratedV2) {
+        if (savedP2pSettings.defaultResolution === "1080p") {
+            savedP2pSettings.defaultResolution = "native";
+        }
+        savedP2pSettings.resDefaultMigratedV2 = true;
+        migrated = true;
+    }
     if (migrated) {
         SettingsStore.markAsChanged();
     }
@@ -168,7 +175,7 @@ const settings = definePluginSettings({
     defaultResolution: {
         type: OptionType.SELECT,
         description: "Default maximum stream resolution (smaller sources are never upscaled)",
-        options: RESOLUTION_OPTIONS.map(o => ({ ...o, ...(o.value === "1080p" ? { default: true } : {}) })),
+        options: RESOLUTION_OPTIONS.map(o => ({ ...o, ...(o.value === "native" ? { default: true } : {}) })),
     },
     defaultFps: {
         type: OptionType.SELECT,
@@ -258,7 +265,7 @@ const getPluginSettings = () => {
         groupKey: settings.store.groupKey,
         defaultFps,
         defaultQuality: (settings.store.defaultQuality || "high") as StreamQualityPreset,
-        defaultResolution: (settings.store.defaultResolution || "1080p") as StreamResolutionPreset,
+        defaultResolution: (settings.store.defaultResolution || "native") as StreamResolutionPreset,
         defaultLatencyMode: (settings.store.defaultLatencyMode || "max_fidelity") as StreamLatencyMode,
         encoder: (settings.store.encoder || "auto") as VideoEncoderKind,
         defaultShareAudio: settings.store.defaultShareAudio === true,

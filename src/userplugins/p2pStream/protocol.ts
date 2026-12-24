@@ -221,10 +221,10 @@ export const FPS_OPTIONS: Array<{ label: string; value: StreamFpsOption }> = [
 
 export const RESOLUTION_OPTIONS: Array<{ label: string; value: StreamResolutionPreset }> = [
     { label: "720p", value: "720p" },
-    { label: "1080p (Recommended)", value: "1080p" },
+    { label: "1080p", value: "1080p" },
     { label: "1440p", value: "1440p" },
     { label: "4K", value: "4k" },
-    { label: "Native (Source)", value: "native" },
+    { label: "Native (Recommended)", value: "native" },
 ];
 
 export const QUALITY_OPTIONS: Array<{ label: string; value: StreamQualityPreset }> = [
