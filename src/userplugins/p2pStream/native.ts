@@ -484,6 +484,10 @@ export function stepDownQuality(_: IpcMainInvokeEvent): QualityStepDownResult {
     return engine.stepDownBroadcastQuality();
 }
 
+export function stepUpQuality(_: IpcMainInvokeEvent): QualityStepDownResult {
+    return engine.stepUpBroadcastQuality();
+}
+
 export function resetQualityIfIdle(_: IpcMainInvokeEvent): QualityStepDownResult {
     return engine.resetBroadcastQualityIfIdle();
 }

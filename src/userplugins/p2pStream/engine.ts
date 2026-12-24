@@ -71,12 +71,14 @@ import {
     type JoinPayload,
     type JoinTransportMode,
     type LocalPlayerEndpoint,
+    nextHigherQuality,
     nextLowerQuality,
     parseGpuRendererName,
     type PendingWebRtcJoin,
     type PollStreamOptions,
     type PresenceRoomOptions,
     type PresenceSessionInfo,
+    QUALITY_RANK,
     type QualityStepDownResult,
     type RawEncryptedStreamRecord,
     type StartStreamOptions,
@@ -243,17 +245,37 @@ export class P2PStreamEngine {
             captureFallbackReason: this.captureFallbackReason,
             audioError: this.audioError,
             quality: this.broadcastQuality ?? undefined,
+            initialQuality: this.initialBroadcastQuality ?? undefined,
             videoCodec: this.broadcastActive ? this.broadcastVideoCodec : undefined,
         };
     }
 
-    /** Steps down broadcast bitrate quality by one tier on sustained congestion (no automatic step-up). */
+    /** Steps down broadcast bitrate quality by one tier on sustained congestion. */
     stepDownBroadcastQuality(): QualityStepDownResult {
         if (!this.broadcastActive || !this.broadcastQuality || !this.relaunchCaptureForQuality) {
             return { changed: false, fromQuality: this.broadcastQuality, toQuality: null };
         }
         const next = nextLowerQuality(this.broadcastQuality);
         if (!next) {
+            return { changed: false, fromQuality: this.broadcastQuality, toQuality: null };
+        }
+        const prev = this.broadcastQuality;
+        this.relaunchCaptureForQuality(next);
+        return { changed: true, fromQuality: prev, toQuality: next };
+    }
+
+    /** Steps up broadcast bitrate quality by one tier after stabilization, capped at initialBroadcastQuality. */
+    stepUpBroadcastQuality(): QualityStepDownResult {
+        if (
+            !this.broadcastActive ||
+            !this.broadcastQuality ||
+            !this.initialBroadcastQuality ||
+            !this.relaunchCaptureForQuality
+        ) {
+            return { changed: false, fromQuality: this.broadcastQuality, toQuality: null };
+        }
+        const next = nextHigherQuality(this.broadcastQuality);
+        if (!next || QUALITY_RANK[next] > QUALITY_RANK[this.initialBroadcastQuality]) {
             return { changed: false, fromQuality: this.broadcastQuality, toQuality: null };
         }
         const prev = this.broadcastQuality;

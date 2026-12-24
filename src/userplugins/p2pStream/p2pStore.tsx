@@ -113,6 +113,7 @@ export interface P2PNativeApi {
     negotiateWebRtcWatch(opts: WebRtcWatchOptions): Promise<{ sdpAnswer: string }>;
     cancelWebRtcWatch(streamId: string): Promise<void>;
     stepDownQuality(): Promise<QualityStepDownResult>;
+    stepUpQuality(): Promise<QualityStepDownResult>;
     resetQualityIfIdle(): Promise<QualityStepDownResult>;
     switchToH264(): Promise<CodecSwitchResult>;
     getPresenceSession(opts: PresenceRoomOptions): Promise<PresenceSessionInfo>;
@@ -237,6 +238,7 @@ const srtBlockedStreamers = new Map<string, number>();
 const watchGenerations = new Map<string, number>();
 const missingStreamTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const lastKnownWatchedQuality = new Map<string, StreamQualityPreset>();
+const lastDcQualityNoticeAt = new Map<string, number>();
 const lastKnownWatchedEncoder = new Map<string, string>();
 const lastKnownWatchedCodec = new Map<string, string>();
 const notifiedCodecFallback = new Set<string>();
@@ -288,6 +290,21 @@ function notifyViewerQualityDowngraded(
     });
 }
 
+function notifyViewerQualityUpgraded(
+    streamId: string,
+    streamerName: string,
+    toQuality: StreamQualityPreset,
+): void {
+    if (lastKnownWatchedQuality.get(streamId) === toQuality) return;
+    lastKnownWatchedQuality.set(streamId, toQuality);
+    showToast({
+        text: `${streamerName}'s stream quality was restored to ${QUALITY_LABELS[toQuality]}.`,
+        variant: "default",
+        position: "bottom",
+        duration: 4500,
+    });
+}
+
 function notifyHostCodecSwitchedToH264(): void {
     if (lastNotifiedHostCodec === "h264") return;
     lastNotifiedHostCodec = "h264";
@@ -313,6 +330,7 @@ function clearWatchedTracking(streamId?: string): void {
             missingStreamTimers.delete(streamId);
         }
         lastKnownWatchedQuality.delete(streamId);
+        lastDcQualityNoticeAt.delete(streamId);
         lastKnownWatchedEncoder.delete(streamId);
         lastKnownWatchedCodec.delete(streamId);
         notifiedCodecFallback.delete(streamId);
@@ -323,6 +341,7 @@ function clearWatchedTracking(streamId?: string): void {
     }
     missingStreamTimers.clear();
     lastKnownWatchedQuality.clear();
+    lastDcQualityNoticeAt.clear();
     lastKnownWatchedEncoder.clear();
     lastKnownWatchedCodec.clear();
     notifiedCodecFallback.clear();
@@ -438,12 +457,16 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
                 }
                 return nativeApi?.releaseWebRtcFrameBridge() ?? Promise.resolve();
             },
+            getQualityState: () => ({
+                current: localStatus?.quality ?? null,
+                initial: localStatus?.initialQuality ?? null,
+            }),
             onRequestQualityStepDown: async () => {
                 if (!nativeApi) return { changed: false, fromQuality: null, toQuality: null };
                 const res = await nativeApi.stepDownQuality();
                 if (res.changed && res.toQuality) {
                     showToast({
-                        text: `Network congestion detected — stream quality lowered to ${QUALITY_LABELS[res.toQuality]}. Restart stream to restore higher quality.`,
+                        text: `Network congestion detected — stream quality lowered to ${QUALITY_LABELS[res.toQuality]}. It will recover automatically once the connection stabilizes.`,
                         variant: "default",
                         position: "bottom",
                         duration: 5500,
@@ -451,8 +474,32 @@ function ensureWebRtcHost(): WebRtcStreamHost | null {
                     void nativeApi
                         .getStatus()
                         .then(s => {
-                            localStatus = s;
-                            syncDiscordStores();
+                            if (nativeApi) {
+                                localStatus = s;
+                                syncDiscordStores();
+                            }
+                        })
+                        .catch(() => {});
+                }
+                return res;
+            },
+            onRequestQualityStepUp: async () => {
+                if (!nativeApi) return { changed: false, fromQuality: null, toQuality: null };
+                const res = await nativeApi.stepUpQuality();
+                if (res.changed && res.toQuality) {
+                    showToast({
+                        text: `Connection stabilized — stream quality restored to ${QUALITY_LABELS[res.toQuality]}.`,
+                        variant: "default",
+                        position: "bottom",
+                        duration: 4500,
+                    });
+                    void nativeApi
+                        .getStatus()
+                        .then(s => {
+                            if (nativeApi) {
+                                localStatus = s;
+                                syncDiscordStores();
+                            }
                         })
                         .catch(() => {});
                 }
@@ -1079,11 +1126,23 @@ function startWebRtcViewerTile(
         cancelWatch: sid => void nativeApi?.cancelWebRtcWatch(sid).catch(() => {}),
         onQualityDowngraded: toQuality => {
             const cur = webrtcViewers.get(target.streamId);
-            if (cur?.viewer === viewer && cur.streamMeta.quality !== toQuality) {
+            if (cur?.viewer !== viewer) return;
+            lastDcQualityNoticeAt.set(target.streamId, Date.now());
+            if (cur.streamMeta.quality !== toQuality) {
                 cur.streamMeta = { ...cur.streamMeta, quality: toQuality };
                 syncDiscordStores();
             }
             notifyViewerQualityDowngraded(target.streamId, target.meta.streamerName, toQuality);
+        },
+        onQualityUpgraded: toQuality => {
+            const cur = webrtcViewers.get(target.streamId);
+            if (cur?.viewer !== viewer) return;
+            lastDcQualityNoticeAt.set(target.streamId, Date.now());
+            if (cur.streamMeta.quality !== toQuality) {
+                cur.streamMeta = { ...cur.streamMeta, quality: toQuality };
+                syncDiscordStores();
+            }
+            notifyViewerQualityUpgraded(target.streamId, target.meta.streamerName, toQuality);
         },
         onCodecSwitched: codecString => {
             const cur = webrtcViewers.get(target.streamId);
@@ -1546,25 +1605,38 @@ function handleChannelRemoteStreams(found: ActiveStreamInfo[], channelId: string
             Boolean(localStatus?.watched.some(w => w.streamId === remote.streamId));
         if (!isWatching) continue;
         if (remote.meta.quality) {
-            const rtcWatched = webrtcViewers.get(remote.streamId);
-            if (rtcWatched && rtcWatched.streamMeta.quality !== remote.meta.quality) {
-                rtcWatched.streamMeta = { ...rtcWatched.streamMeta, quality: remote.meta.quality };
-            }
-            const srtWatched = localStatus?.watched.find(w => w.streamId === remote.streamId);
-            if (srtWatched && srtWatched.streamMeta.quality !== remote.meta.quality) {
-                srtWatched.streamMeta = { ...srtWatched.streamMeta, quality: remote.meta.quality };
-            }
             const prev = lastKnownWatchedQuality.get(remote.streamId);
-            if (!prev) {
-                lastKnownWatchedQuality.set(remote.streamId, remote.meta.quality);
-            } else if (QUALITY_RANK[remote.meta.quality] < QUALITY_RANK[prev]) {
-                notifyViewerQualityDowngraded(
-                    remote.streamId,
-                    remote.meta.streamerName,
-                    remote.meta.quality,
-                );
+            const recentDcNotice =
+                prev !== undefined &&
+                Date.now() - (lastDcQualityNoticeAt.get(remote.streamId) ?? 0) < 10_000;
+            if (recentDcNotice && remote.meta.quality !== prev) {
+                // Ignore stale presence poll snapshot racing with a newer DataChannel quality notice
             } else {
-                lastKnownWatchedQuality.set(remote.streamId, remote.meta.quality);
+                const rtcWatched = webrtcViewers.get(remote.streamId);
+                if (rtcWatched && rtcWatched.streamMeta.quality !== remote.meta.quality) {
+                    rtcWatched.streamMeta = { ...rtcWatched.streamMeta, quality: remote.meta.quality };
+                }
+                const srtWatched = localStatus?.watched.find(w => w.streamId === remote.streamId);
+                if (srtWatched && srtWatched.streamMeta.quality !== remote.meta.quality) {
+                    srtWatched.streamMeta = { ...srtWatched.streamMeta, quality: remote.meta.quality };
+                }
+                if (!prev) {
+                    lastKnownWatchedQuality.set(remote.streamId, remote.meta.quality);
+                } else if (QUALITY_RANK[remote.meta.quality] < QUALITY_RANK[prev]) {
+                    notifyViewerQualityDowngraded(
+                        remote.streamId,
+                        remote.meta.streamerName,
+                        remote.meta.quality,
+                    );
+                } else if (QUALITY_RANK[remote.meta.quality] > QUALITY_RANK[prev]) {
+                    notifyViewerQualityUpgraded(
+                        remote.streamId,
+                        remote.meta.streamerName,
+                        remote.meta.quality,
+                    );
+                } else {
+                    lastKnownWatchedQuality.set(remote.streamId, remote.meta.quality);
+                }
             }
         }
         if (remote.meta.encoderLabel) {

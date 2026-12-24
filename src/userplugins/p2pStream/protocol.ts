@@ -321,6 +321,21 @@ export function nextLowerQuality(q: StreamQualityPreset): StreamQualityPreset | 
     }
 }
 
+export function nextHigherQuality(q: StreamQualityPreset): StreamQualityPreset | null {
+    switch (q) {
+        case "very_low":
+            return "low";
+        case "low":
+            return "balanced";
+        case "balanced":
+            return "high";
+        case "high":
+            return "ultra";
+        case "ultra":
+            return null;
+    }
+}
+
 export function encodeQualityCode(q: StreamQualityPreset): number {
     const idx = QUALITY_CODES.indexOf(q);
     return idx >= 0 ? idx : 2;
@@ -528,6 +543,7 @@ export interface EngineStatus {
     captureFallbackReason?: string | null;
     audioError?: string | null;
     quality?: StreamQualityPreset;
+    initialQuality?: StreamQualityPreset;
     videoCodec?: VideoCodecKind;
 }
 

@@ -26,6 +26,15 @@ import {
     type VideoCodecKind,
     type WebRtcWatchOptions,
 } from "./protocol";
+import {
+    DC_FRAG_MAGIC,
+    DC_MSG_TYPE_PROBE,
+    DEFAULT_QUALITY_ADAPT_CONFIG,
+    type ProbePeerHandle,
+    type QualityAdaptConfig,
+    QualityUpgradeController,
+    updateBaselineRttValue,
+} from "./qualityAdapter";
 import { p2pTelemetry } from "./telemetry";
 
 const logger = new Logger("P2PStream:WebRTC");
@@ -33,12 +42,11 @@ const logger = new Logger("P2PStream:WebRTC");
 // 20-byte DataChannel fragment header:
 //   [0..1]   uint16 magic 0x5032 ("P2")
 //   [2]      uint8  flags (bit 0 = keyframe)
-//   [3]      uint8  msgType (0 = HEVC video fragment, 1 = clean end-of-stream)
+//   [3]      uint8  msgType (0 = video fragment, 1 = EOS, 2 = audio, 3 = notice, 4 = req H.264, 5 = bandwidth probe)
 //   [4..7]   uint32LE frameSeq
 //   [8..9]   uint16LE fragIdx
 //   [10..11] uint16LE fragCount (1..525)
 //   [12..19] BigUInt64LE timestampUs
-const DC_FRAG_MAGIC = 0x5032;
 const DC_FRAG_HEADER_BYTES = 20;
 const DC_AUDIO_HEADER_BYTES = 12;
 const DC_MSG_TYPE_VIDEO = 0;
@@ -48,6 +56,7 @@ const DC_MSG_TYPE_NOTICE = 3;
 const DC_MSG_TYPE_REQ_H264 = 4;
 const DC_NOTICE_QUALITY_DOWNGRADED = 1;
 const DC_NOTICE_CODEC_H264 = 2;
+const DC_NOTICE_QUALITY_UPGRADED = 3;
 const DC_EOS_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_EOS]);
 const DC_CODEC_H264_PACKET = new Uint8Array([0x32, 0x50, DC_NOTICE_CODEC_H264, DC_MSG_TYPE_NOTICE, 0, 0]);
 const DC_REQ_H264_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_REQ_H264]);
@@ -61,15 +70,27 @@ const ADAPT_WINDOW_MS = 15_000;
 const ADAPT_MIN_DROPS_PER_PEER = 3;
 const ADAPT_COOLDOWN_MS = 20_000;
 
-function buildQualityDowngradedPacket(toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset): Uint8Array<ArrayBuffer> {
+function buildQualityNoticePacket(
+    noticeType: number,
+    toQuality: StreamQualityPreset,
+    fromQuality: StreamQualityPreset
+): Uint8Array<ArrayBuffer> {
     const pkt = new Uint8Array(6);
     const dv = new DataView(pkt.buffer, pkt.byteOffset, 6);
     dv.setUint16(0, DC_FRAG_MAGIC, true);
-    dv.setUint8(2, DC_NOTICE_QUALITY_DOWNGRADED);
+    dv.setUint8(2, noticeType);
     dv.setUint8(3, DC_MSG_TYPE_NOTICE);
     dv.setUint8(4, encodeQualityCode(toQuality));
     dv.setUint8(5, encodeQualityCode(fromQuality));
     return pkt;
+}
+
+function buildQualityDowngradedPacket(toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset): Uint8Array<ArrayBuffer> {
+    return buildQualityNoticePacket(DC_NOTICE_QUALITY_DOWNGRADED, toQuality, fromQuality);
+}
+
+function buildQualityUpgradedPacket(toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset): Uint8Array<ArrayBuffer> {
+    return buildQualityNoticePacket(DC_NOTICE_QUALITY_UPGRADED, toQuality, fromQuality);
 }
 
 export interface WebRtcMetaSnapshot {
@@ -200,8 +221,11 @@ export interface WebRtcHostDeps {
     acquireBridge: () => Promise<{ playerUrl: string; playerToken: string }>;
     releaseBridge: () => Promise<void>;
     onRequestQualityStepDown?: () => Promise<QualityStepDownResult>;
+    onRequestQualityStepUp?: () => Promise<QualityStepDownResult>;
     onResetQualityIfIdle?: () => Promise<QualityStepDownResult>;
+    getQualityState?: () => { current: StreamQualityPreset | null; initial: StreamQualityPreset | null };
     onRequestSwitchToH264?: (reason: string) => Promise<CodecSwitchResult>;
+    adaptConfig?: QualityAdaptConfig;
 }
 
 interface HostPeerEntry {
@@ -216,6 +240,8 @@ interface HostPeerEntry {
     backpressureDrops: number;
     recentDropTimes: number[];
     peakBufferedBytes: number;
+    causedDowngrade: boolean;
+    baselineRttMs: number | null;
     handshakeTimer: ReturnType<typeof setTimeout> | null;
     disconnectTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -228,6 +254,8 @@ interface HostPeerEntry {
 export class WebRtcStreamHost {
     private readonly peers = new Map<string, HostPeerEntry>();
     private readonly deps: WebRtcHostDeps;
+    private readonly qualityController: QualityUpgradeController;
+    private readonly upgradeCheckIntervalMs: number;
     private closed = false;
     private frameLoopAbort: AbortController | null = null;
     private frameLoopRunning = false;
@@ -240,19 +268,25 @@ export class WebRtcStreamHost {
     private hostWindowStartMs = 0;
     private hostEarlyHealthTimer: ReturnType<typeof setTimeout> | null = null;
     private hostHealthTimer: ReturnType<typeof setInterval> | null = null;
+    private upgradeCheckTimer: ReturnType<typeof setInterval> | null = null;
     private adaptingQuality = false;
     private lastQualityAdaptAt = 0;
     private idleQualityResetTimer: ReturnType<typeof setTimeout> | null = null;
+    private idleResetGen = 0;
     private activeCodec: VideoCodecKind = "hevc";
     private switchingToH264 = false;
 
     constructor(deps: WebRtcHostDeps) {
         this.deps = deps;
+        this.qualityController = new QualityUpgradeController(deps.adaptConfig);
+        this.upgradeCheckIntervalMs =
+            deps.adaptConfig?.checkIntervalMs ?? DEFAULT_QUALITY_ADAPT_CONFIG.checkIntervalMs;
     }
 
     private broadcastCodecH264(): void {
         this.activeCodec = "h264";
         this.latestStaticKeyframe = null;
+        this.qualityController.cancelProbe();
         for (const entry of this.peers.values()) {
             entry.needsKeyframe = true;
             const { dc } = entry;
@@ -270,6 +304,7 @@ export class WebRtcStreamHost {
             return;
         }
         this.switchingToH264 = true;
+        this.qualityController.cancelProbe();
         void this.deps
             .onRequestSwitchToH264(reason)
             .then(res => {
@@ -304,13 +339,27 @@ export class WebRtcStreamHost {
         this.idleQualityResetTimer = setTimeout(() => {
             this.idleQualityResetTimer = null;
             if (!this.closed && this.peers.size === 0) {
-                void this.deps.onResetQualityIfIdle?.().catch(() => {});
+                const myGen = ++this.idleResetGen;
+                void this.deps
+                    .onResetQualityIfIdle?.()
+                    .then(res => {
+                        if (this.closed || myGen !== this.idleResetGen || this.peers.size > 0) return;
+                        if (res?.changed && res.toQuality) {
+                            this.qualityController.onIdleReset(res.toQuality);
+                            for (const peer of this.peers.values()) {
+                                peer.causedDowngrade = false;
+                            }
+                            this.stopUpgradeCheckTimer();
+                        }
+                    })
+                    .catch(() => {});
             }
         }, 3_000);
     }
 
     async handleJoin(join: PendingWebRtcJoin): Promise<void> {
         if (this.closed) return;
+        this.idleResetGen++;
         if (this.idleQualityResetTimer) {
             clearTimeout(this.idleQualityResetTimer);
             this.idleQualityResetTimer = null;
@@ -366,6 +415,8 @@ export class WebRtcStreamHost {
             backpressureDrops: 0,
             recentDropTimes: [],
             peakBufferedBytes: 0,
+            causedDowngrade: false,
+            baselineRttMs: null,
             handshakeTimer: null,
             disconnectTimer: null,
         };
@@ -374,6 +425,7 @@ export class WebRtcStreamHost {
                 this.removePeer(join.viewerId, "handshake_timeout");
             }
         }, 20_000);
+        this.qualityController.cancelProbe();
         this.peers.set(join.viewerId, entry);
 
         pc.ondatachannel = ev => {
@@ -450,7 +502,11 @@ export class WebRtcStreamHost {
                 }
                 void this.ensureFrameLoop();
                 void inspectIceStats(pc).then(st => {
-                    if (this.closed || this.peers.get(join.viewerId) !== entry || entry.statsLogged || !st.tier) return;
+                    if (this.closed || this.peers.get(join.viewerId) !== entry) return;
+                    if (st.rttMs !== null) {
+                        entry.baselineRttMs = updateBaselineRttValue(entry.baselineRttMs, st.rttMs);
+                    }
+                    if (entry.statsLogged || !st.tier) return;
                     entry.statsLogged = true;
                     p2pTelemetry.emit({
                         event: "host_webrtc_viewer_connected",
@@ -621,11 +677,22 @@ export class WebRtcStreamHost {
                 bufferedBytes: existing.peakBufferedBytes,
             });
         }
+        this.qualityController.cancelProbe();
+        this.qualityController.prunePeer(viewerId);
         if (this.peers.size === 0) {
             this.stopFrameLoop();
             if (!this.closed && reason !== "rejoined" && reason !== "host_stopped" && reason !== "source_switched") {
                 this.scheduleIdleQualityReset();
             }
+        } else if (!this.closed && existing.causedDowngrade) {
+            let remainingHasBottleneck = false;
+            for (const peer of this.peers.values()) {
+                if (peer.causedDowngrade || peer.recentDropTimes.length > 0) {
+                    remainingHasBottleneck = true;
+                    break;
+                }
+            }
+            this.qualityController.onBottleneckPeerLeft(remainingHasBottleneck, performance.now());
         }
     }
 
@@ -696,8 +763,160 @@ export class WebRtcStreamHost {
         this.hostDropsInWindow = 0;
     }
 
+    private startUpgradeCheckTimer(): void {
+        if (this.closed || this.upgradeCheckTimer || !this.deps.onRequestQualityStepUp) return;
+        this.upgradeCheckTimer = setInterval(() => {
+            this.maybeProbeQualityStepUp();
+        }, this.upgradeCheckIntervalMs);
+    }
+
+    private stopUpgradeCheckTimer(): void {
+        if (this.upgradeCheckTimer) {
+            clearInterval(this.upgradeCheckTimer);
+            this.upgradeCheckTimer = null;
+        }
+    }
+
+    private makeProbePeerHandle(entry: HostPeerEntry): ProbePeerHandle {
+        return {
+            viewerId: entry.viewerId,
+            connectedAt: entry.connectedAt,
+            isHealthy: () => this.isPeerHealthyForCongestion(entry),
+            isConnecting: () => !entry.dc || entry.dc.readyState === "connecting",
+            getBufferedAmount: () => entry.dc?.bufferedAmount ?? 0,
+            getBackpressureDrops: () => entry.backpressureDrops,
+            sendProbePacket: pkt => {
+                const { dc } = entry;
+                if (!dc || dc.readyState !== "open") return false;
+                try {
+                    dc.send(pkt);
+                    return true;
+                } catch {
+                    return false;
+                }
+            },
+            getRttMs: async () => (await inspectIceStats(entry.pc)).rttMs,
+            getBaselineRttMs: () => entry.baselineRttMs,
+            updateRttSample: rttMs => {
+                entry.baselineRttMs = updateBaselineRttValue(entry.baselineRttMs, rttMs);
+            },
+            resetBaselineRtt: rttMs => {
+                entry.baselineRttMs = Math.max(5, rttMs);
+            },
+        };
+    }
+
+    private maybeProbeQualityStepUp(): void {
+        if (
+            this.closed ||
+            this.adaptingQuality ||
+            this.switchingToH264 ||
+            !this.deps.onRequestQualityStepUp
+        ) {
+            return;
+        }
+        const qState = this.deps.getQualityState?.();
+        if (qState) {
+            this.qualityController.syncQuality(qState.current, qState.initial);
+        }
+        if (!this.qualityController.isSteppedDown()) {
+            this.stopUpgradeCheckTimer();
+            return;
+        }
+        const handles = Array.from(this.peers.values(), entry => this.makeProbePeerHandle(entry));
+        if (!this.qualityController.canStartProbe(handles)) {
+            return;
+        }
+        void this.runQualityStepUpProbe(handles);
+    }
+
+    private async runQualityStepUpProbe(handles: ProbePeerHandle[]): Promise<void> {
+        const probeRes = await this.qualityController.runProbe(
+            handles,
+            () => !this.closed && !this.adaptingQuality && !this.switchingToH264 && this.peers.size > 0
+        );
+        if (!probeRes.ok) {
+            if (!probeRes.cancelled && probeRes.targetQuality) {
+                p2pTelemetry.emit({
+                    event: "quality_probe_failed",
+                    role: "streamer",
+                    quality: probeRes.targetQuality,
+                    reason: probeRes.reason,
+                    viewerCount: handles.length,
+                    bufferedBytes: probeRes.maxBuffered,
+                    rttMs: probeRes.maxRttMs ?? undefined,
+                });
+            }
+            return;
+        }
+        if (
+            this.closed ||
+            this.adaptingQuality ||
+            this.switchingToH264 ||
+            this.peers.size === 0 ||
+            this.peers.size !== handles.length ||
+            handles.some(h => !this.peers.has(h.viewerId)) ||
+            !this.deps.onRequestQualityStepUp
+        ) {
+            return;
+        }
+
+        this.adaptingQuality = true;
+        try {
+            const res = await this.deps.onRequestQualityStepUp();
+            if (!this.closed && res.changed && res.toQuality && res.fromQuality) {
+                const now = performance.now();
+                this.qualityController.onStepUp(res.fromQuality, res.toQuality, now);
+                this.lastQualityAdaptAt = now;
+                for (const entry of this.peers.values()) {
+                    entry.recentDropTimes.length = 0;
+                    if (!this.qualityController.isSteppedDown()) {
+                        entry.causedDowngrade = false;
+                    }
+                }
+                if (!this.qualityController.isSteppedDown()) {
+                    this.stopUpgradeCheckTimer();
+                }
+                const pkt = buildQualityUpgradedPacket(res.toQuality, res.fromQuality);
+                for (const entry of this.peers.values()) {
+                    const { dc } = entry;
+                    if (!dc || dc.readyState !== "open") continue;
+                    try {
+                        dc.send(pkt);
+                    } catch {
+                        // ignore transient send errors
+                    }
+                }
+                p2pTelemetry.emit(
+                    {
+                        event: "quality_upgraded",
+                        role: "streamer",
+                        quality: res.toQuality,
+                        reason: `${res.fromQuality}_to_${res.toQuality}`,
+                        viewerCount: this.peers.size > 0 ? this.peers.size : handles.length,
+                        bufferedBytes: probeRes.maxBuffered,
+                        rttMs: probeRes.maxRttMs ?? undefined,
+                    },
+                    true
+                );
+            } else if (!this.closed && !res.changed) {
+                if (res.fromQuality) {
+                    this.qualityController.onIdleReset(res.fromQuality);
+                    this.stopUpgradeCheckTimer();
+                } else {
+                    this.qualityController.applyBackoff();
+                }
+            }
+        } catch {
+            this.qualityController.applyBackoff();
+        } finally {
+            this.adaptingQuality = false;
+        }
+    }
+
     private stopFrameLoop(): void {
         this.stopHostHealthTimer();
+        this.stopUpgradeCheckTimer();
         this.latestStaticKeyframe = null;
         if (this.retryTimer) {
             clearTimeout(this.retryTimer);
@@ -861,6 +1080,15 @@ export class WebRtcStreamHost {
             return;
         }
 
+        this.idleResetGen++;
+        this.qualityController.cancelProbe();
+        const culpritIds = new Set<string>();
+        for (const entry of this.peers.values()) {
+            if (this.isPeerHealthyForCongestion(entry) && entry.recentDropTimes.length >= ADAPT_MIN_DROPS_PER_PEER) {
+                culpritIds.add(entry.viewerId);
+            }
+        }
+
         this.adaptingQuality = true;
         this.lastQualityAdaptAt = now;
         for (const entry of this.peers.values()) {
@@ -871,6 +1099,18 @@ export class WebRtcStreamHost {
             .onRequestQualityStepDown()
             .then(res => {
                 if (!this.closed && res.changed && res.toQuality && res.fromQuality) {
+                    for (const viewerId of culpritIds) {
+                        const peer = this.peers.get(viewerId);
+                        if (peer) peer.causedDowngrade = true;
+                    }
+                    const qState = this.deps.getQualityState?.();
+                    if (qState?.initial) {
+                        this.qualityController.syncQuality(null, qState.initial);
+                    }
+                    this.qualityController.onStepDown(res.fromQuality, res.toQuality, performance.now());
+                    if (this.peers.size > 0) {
+                        this.startUpgradeCheckTimer();
+                    }
                     const pkt = buildQualityDowngradedPacket(res.toQuality, res.fromQuality);
                     for (const entry of this.peers.values()) {
                         const { dc } = entry;
@@ -912,10 +1152,12 @@ export class WebRtcStreamHost {
         let hasReady = false;
         let recordedDrop = false;
         const dropNow = performance.now();
+        this.qualityController.recordVideoBytes(payload.byteLength, dropNow);
         const recordBackpressureDrop = (entry: HostPeerEntry) => {
             entry.backpressureDrops++;
             this.hostDropsInWindow++;
             entry.recentDropTimes.push(dropNow);
+            this.qualityController.recordCongestionSignal(dropNow);
             const cutoff = dropNow - ADAPT_WINDOW_MS;
             while (entry.recentDropTimes.length > 0 && entry.recentDropTimes[0] < cutoff) {
                 entry.recentDropTimes.shift();
@@ -961,6 +1203,7 @@ export class WebRtcStreamHost {
                 if (!entry.needsKeyframe) {
                     entry.backpressureDrops++;
                     this.hostDropsInWindow++;
+                    this.qualityController.recordCongestionSignal(dropNow);
                 }
                 entry.needsKeyframe = true;
                 continue;
@@ -1019,6 +1262,9 @@ export class WebRtcStreamHost {
     close(reason = "host_stopped"): void {
         if (this.closed) return;
         this.closed = true;
+        this.idleResetGen++;
+        this.qualityController.cancelProbe();
+        this.stopUpgradeCheckTimer();
         if (this.idleQualityResetTimer) {
             clearTimeout(this.idleQualityResetTimer);
             this.idleQualityResetTimer = null;
@@ -1041,6 +1287,7 @@ export interface WebRtcViewerDeps {
     cancelWatch: (streamId: string) => void;
     onRemoteEnded?: () => void;
     onQualityDowngraded?: (toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset) => void;
+    onQualityUpgraded?: (toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset) => void;
     supportsHevc?: boolean;
     onCodecSwitched?: (codecString: string) => void;
     canReconnect?: () => boolean;
@@ -1350,6 +1597,9 @@ export class WebRtcStreamViewer {
     private handleFragment(pkt: Uint8Array): void {
         if (pkt.byteLength >= 4) {
             const hdr = new DataView(pkt.buffer, pkt.byteOffset, 4);
+            if (hdr.getUint16(0, true) === DC_FRAG_MAGIC && hdr.getUint8(3) === DC_MSG_TYPE_PROBE) {
+                return;
+            }
             if (hdr.getUint16(0, true) === DC_FRAG_MAGIC && hdr.getUint8(3) === DC_MSG_TYPE_EOS) {
                 this.close();
                 this.deps.onRemoteEnded?.();
@@ -1361,6 +1611,12 @@ export class WebRtcStreamViewer {
                     const fromQuality = decodeQualityCode(pkt[5]);
                     if (toQuality && fromQuality) {
                         this.deps.onQualityDowngraded?.(toQuality, fromQuality);
+                    }
+                } else if (pkt[2] === DC_NOTICE_QUALITY_UPGRADED) {
+                    const toQuality = decodeQualityCode(pkt[4]);
+                    const fromQuality = decodeQualityCode(pkt[5]);
+                    if (toQuality && fromQuality) {
+                        this.deps.onQualityUpgraded?.(toQuality, fromQuality);
                     }
                 } else if (pkt[2] === DC_NOTICE_CODEC_H264) {
                     this.resetAssembly();
