@@ -324,6 +324,9 @@ export class WebRtcStreamHost {
             this.latestStaticKeyframe = null;
             this.latestAudioTimestampUs = 0;
             this.qualityController.cancelProbe();
+            for (const entry of this.peers.values()) {
+                entry.needsKeyframe = true;
+            }
         }
         const notice = buildWindowStatePacket(minimized);
         for (const entry of this.peers.values()) {
@@ -1234,7 +1237,12 @@ export class WebRtcStreamHost {
     }
 
     private broadcastFrame(payload: Uint8Array, isKey: boolean, timestampUs: number): void {
-        if (this.windowMinimized) return;
+        if (this.windowMinimized) {
+            if (!isKey) return;
+            // Engine kills captureProc and gates stdout while minimized, so an arriving IDR
+            // keyframe is guaranteed to be a post-restore capture — unminimize immediately.
+            this.setWindowMinimized(false);
+        }
         this.hostFramesInWindow++;
         this.latestStaticKeyframe = isKey
             ? { payload: payload.slice(), timestampUs, cachedAtPerfMs: performance.now() }

@@ -219,7 +219,7 @@ export function startWin32WindowWatcher(
     activeProc.once("error", () => {
         reportUnexpectedExit();
     });
-    activeProc.once("exit", () => {
+    activeProc.once("close", () => {
         reportUnexpectedExit();
     });
 

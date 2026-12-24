@@ -287,7 +287,7 @@ async function enumerateMinimizedWin32Windows(): Promise<MinimizedWin32Window[]>
             stdout += chunk.toString("utf8");
         });
         proc.once("error", () => done([]));
-        proc.once("exit", code => {
+        proc.once("close", code => {
             if (settled) return;
             if (code !== 0 || !stdout) {
                 done([]);

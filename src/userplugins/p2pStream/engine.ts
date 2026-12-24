@@ -124,6 +124,7 @@ const MPEGTS_SYNC_BYTE = 0x47;
 const HEARTBEAT_MS = 8_000;
 const HEARTBEAT_RETRY_MS = 2_000;
 const JOIN_POLL_MS = 600;
+const FFMPEG_UPGRADE_COOLDOWN_MS = 20 * 60_000;
 
 interface ViewerRelay {
     viewerId: string;
@@ -266,7 +267,9 @@ export class P2PStreamEngine {
             ffmpegNeedsUpgrade:
                 process.platform === "win32" &&
                 this.ffmpegCaps !== null &&
-                !this.ffmpegCaps.hasGfxcaptureDupFrames,
+                !this.ffmpegCaps.hasGfxcaptureDupFrames &&
+                (this.lastFfmpegUpgradeFailedAt === 0 ||
+                    Date.now() - this.lastFfmpegUpgradeFailedAt >= FFMPEG_UPGRADE_COOLDOWN_MS),
             downloadingFfmpeg: this.downloadingFfmpeg,
             downloadProgress: this.downloadProgress,
             lastError: this.lastError,
@@ -425,7 +428,14 @@ export class P2PStreamEngine {
             wantsDupFramesUpgrade ? { requireGfxcaptureDupFrames: true } : undefined
         );
         if (resolved) {
-            this.ffmpegCaps = resolved;
+            if (
+                customPath?.trim() ||
+                !this.ffmpegCaps ||
+                resolved.hasGfxcaptureDupFrames ||
+                !this.ffmpegCaps.hasGfxcaptureDupFrames
+            ) {
+                this.ffmpegCaps = resolved;
+            }
             return resolved;
         }
         const legacy = wantsDupFramesUpgrade ? await resolveFfmpeg(undefined) : null;
@@ -433,7 +443,7 @@ export class P2PStreamEngine {
             legacy &&
             !this.ffmpegDownloadPromise &&
             this.lastFfmpegUpgradeFailedAt > 0 &&
-            Date.now() - this.lastFfmpegUpgradeFailedAt < 20 * 60_000
+            Date.now() - this.lastFfmpegUpgradeFailedAt < FFMPEG_UPGRADE_COOLDOWN_MS
         ) {
             this.ffmpegCaps = legacy;
             return legacy;
@@ -729,6 +739,10 @@ export class P2PStreamEngine {
                 if (this.captureRecoveryTimer) {
                     clearTimeout(this.captureRecoveryTimer);
                     this.captureRecoveryTimer = null;
+                }
+                if (this.windowResizeTimer) {
+                    clearTimeout(this.windowResizeTimer);
+                    this.windowResizeTimer = null;
                 }
                 if (this.captureProc && this.captureProc.exitCode === null) {
                     const prevProc = this.captureProc;
@@ -1280,9 +1294,11 @@ export class P2PStreamEngine {
                 await new Promise(resolve => setTimeout(resolve, 150));
                 if (gen !== this.broadcastGen) throw new Error("Session cancelled.");
             }
+            let startupMinimizedAfterAnnounce = false;
             if (activeCapture && (activeCapture.proc.exitCode !== null || activeCapture.proc.signalCode !== null)) {
                 if (isPendingStartupMinimized()) {
                     this.broadcastWindowMinimized = true;
+                    startupMinimizedAfterAnnounce = true;
                     this.captureProc = null;
                     activeCapture = null;
                 } else {
@@ -1297,10 +1313,17 @@ export class P2PStreamEngine {
             this.broadcastSrtLatencyUs = srtLatencyUs;
             this.ipv6 = ipv6;
             this.broadcastMeta = buildMeta();
+            if (startupMinimizedAfterAnnounce) {
+                void announce().catch(() => {});
+            }
             const killCaptureIfRunning = () => {
                 if (this.captureRecoveryTimer) {
                     clearTimeout(this.captureRecoveryTimer);
                     this.captureRecoveryTimer = null;
+                }
+                if (this.windowResizeTimer) {
+                    clearTimeout(this.windowResizeTimer);
+                    this.windowResizeTimer = null;
                 }
                 if (this.captureProc && this.captureProc.exitCode === null) {
                     const prevProc = this.captureProc;
@@ -1412,6 +1435,10 @@ export class P2PStreamEngine {
                     this.windowResizeTimer = null;
                 }
                 if (needLaunch && nextTarget) {
+                    if (this.captureRecoveryTimer) {
+                        clearTimeout(this.captureRecoveryTimer);
+                        this.captureRecoveryTimer = null;
+                    }
                     const delayMs = wasMinimized ? 250 : 800;
                     const targetW = st.width;
                     const targetH = st.height;

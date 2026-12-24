@@ -68,6 +68,7 @@ export interface FfmpegCapabilities {
 
 const probeCache = new Map<string, FfmpegCapabilities>();
 const pendingProbes = new Map<string, Promise<FfmpegCapabilities | null>>();
+const probeEpochs = new Map<string, number>();
 
 export function getManagedBinDir(): string {
     const base =
@@ -387,6 +388,7 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
     const inflight = pendingProbes.get(binaryPath);
     if (inflight) return inflight;
 
+    const startEpoch = probeEpochs.get(binaryPath) ?? 0;
     const promise = (async (): Promise<FfmpegCapabilities | null> => {
         try {
             const [{ stdout: verOut }, { stdout: encOut }, { stdout: fltOut }, devOut] = await Promise.all([
@@ -505,7 +507,9 @@ async function probeBinary(binaryPath: string): Promise<FfmpegCapabilities | nul
             bframeEncoders,
             bRefModeMiddleEncoders,
         };
-        probeCache.set(binaryPath, caps);
+        if ((probeEpochs.get(binaryPath) ?? 0) === startEpoch) {
+            probeCache.set(binaryPath, caps);
+        }
         return caps;
         } catch {
             return null;
@@ -728,6 +732,7 @@ export async function downloadManagedFfmpeg(
             }
             void fsp.rm(oldPath, { force: true }).catch(() => {});
         }
+        probeEpochs.set(targetPath, (probeEpochs.get(targetPath) ?? 0) + 1);
         probeCache.delete(targetPath);
         const finalCaps: FfmpegCapabilities = { ...probed, binaryPath: targetPath };
         probeCache.set(targetPath, finalCaps);
