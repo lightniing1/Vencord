@@ -355,6 +355,11 @@ export function ShareModal({
             ]}
         >
             <div className="vc-p2p-picker-body">
+                {tab === "window" && (
+                    <div className="vc-p2p-window-hint">
+                        Don&apos;t see an open app? Windows hides minimized apps from screen capture — restore or maximize the window once, then click <strong>Refresh</strong>.
+                    </div>
+                )}
                 {loading && sources.length === 0 ? (
                     <div className="vc-p2p-loading-box">
                         <div className="vc-p2p-spinner" />

@@ -1336,6 +1336,11 @@ function StreamTile({
                 <Button
                     size="small"
                     variant={scaleMode === "native" ? "primary" : "secondary"}
+                    title={
+                        scaleMode === "native"
+                            ? "Showing exact 1:1 pixels (automatically fits if the stream is larger than this window)"
+                            : "Scaling stream to fit window — click for exact 1:1 pixels"
+                    }
                     onClick={e => {
                         e.stopPropagation();
                         setScaleMode(cur => (cur === "native" ? "fit" : "native"));

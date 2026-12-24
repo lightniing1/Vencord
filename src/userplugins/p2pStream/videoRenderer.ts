@@ -70,17 +70,17 @@ export function resolveActiveScalerPass(
 export function formatActiveScalerPass(pass: ActiveScalerPass): string {
     switch (pass) {
         case "preview":
-            return "Off (Preview)";
+            return "Off (Local Preview)";
         case "fsr":
-            return "FSR 1.0 (EASU + RCAS)";
+            return "AMD FidelityFX Super Resolution (FSR 1.0)";
         case "lanczos_cas":
-            return "Lanczos-3 + CAS";
+            return "Lanczos-3 + AMD FidelityFX CAS";
         case "lanczos_cas_downscale":
-            return "Lanczos-3 + CAS (Downscale)";
+            return "Lanczos-3 + AMD FidelityFX CAS (Downscale)";
         case "lanczos":
             return "Lanczos-3 (No Sharpening)";
         case "native_cas":
-            return "1:1 + CAS";
+            return "1:1 + AMD FidelityFX CAS";
         case "native_raw":
             return "1:1 (Raw)";
         case "fallback_2d":
@@ -653,6 +653,7 @@ export class SharpVideoRenderer {
     private maxTexSize = DEFAULT_MAX_TEXTURE_SIZE;
     private lastSrcW = 0;
     private lastSrcH = 0;
+    private last2dVp: FitViewport | null = null;
     private contextLost = false;
     private glFailed = false;
     private disposed = false;
@@ -1097,28 +1098,62 @@ export class SharpVideoRenderer {
                 ctx.fillRect(0, 0, target.width, target.height);
             }
             ctx.drawImage(frame, vp.x, vp.y, vp.width, vp.height);
+            this.lastSrcW = srcW;
+            this.lastSrcH = srcH;
+            this.last2dVp = vp;
             this.lastActivePass = this.isLightweight ? "preview" : "fallback_2d";
         }
     }
 
-    /** Re-renders the already uploaded GPU texture (used when toggling `Fit` / `1:1 Pixels` while paused). */
+    /** Re-renders the already uploaded GPU texture or last 2D frame (used when toggling `Fit` / `1:1 Pixels` while paused/static). */
     redraw(mode: VideoScaleMode): void {
+        if (this.disposed) return;
         if (
-            this.disposed ||
-            !this.gl ||
-            this.contextLost ||
-            this.glFailed ||
-            !this.lanczosProg ||
-            !this.casProg ||
-            !this.vao ||
-            !this.tex ||
-            this.lastSrcW <= 0 ||
-            this.lastSrcH <= 0
+            this.gl &&
+            !this.contextLost &&
+            !this.glFailed &&
+            this.lanczosProg &&
+            this.casProg &&
+            this.vao &&
+            this.tex &&
+            this.lastSrcW > 0 &&
+            this.lastSrcH > 0
         ) {
+            const { target, vp } = this.computeRenderDimensions(this.lastSrcW, this.lastSrcH, mode);
+            this.renderGlPasses(this.lastSrcW, this.lastSrcH, vp, target.width, target.height);
             return;
         }
-        const { target, vp } = this.computeRenderDimensions(this.lastSrcW, this.lastSrcH, mode);
-        this.renderGlPasses(this.lastSrcW, this.lastSrcH, vp, target.width, target.height);
+        if (
+            this.ctx2d &&
+            this.lastSrcW > 0 &&
+            this.lastSrcH > 0 &&
+            this.last2dVp &&
+            typeof document !== "undefined"
+        ) {
+            const prevVp = this.last2dVp;
+            if (prevVp.width <= 0 || prevVp.height <= 0) return;
+            const snap = document.createElement("canvas");
+            snap.width = prevVp.width;
+            snap.height = prevVp.height;
+            const snapCtx = snap.getContext("2d", { alpha: false });
+            if (!snapCtx) return;
+            snapCtx.drawImage(
+                this.canvas,
+                prevVp.x,
+                prevVp.y,
+                prevVp.width,
+                prevVp.height,
+                0,
+                0,
+                prevVp.width,
+                prevVp.height
+            );
+            const { target, vp } = this.computeRenderDimensions(this.lastSrcW, this.lastSrcH, mode);
+            this.ctx2d.fillStyle = "#000000";
+            this.ctx2d.fillRect(0, 0, target.width, target.height);
+            this.ctx2d.drawImage(snap, 0, 0, prevVp.width, prevVp.height, vp.x, vp.y, vp.width, vp.height);
+            this.last2dVp = vp;
+        }
     }
 
     dispose(): void {
@@ -1129,6 +1164,7 @@ export class SharpVideoRenderer {
         this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
         this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);
         this.releaseGlObjects();
+        this.last2dVp = null;
         this.gl = null;
         this.ctx2d = null;
     }

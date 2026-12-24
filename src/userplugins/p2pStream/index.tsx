@@ -110,14 +110,27 @@ function GroupKeySetting({ value, onChange }: { value: string; onChange: (v: str
  */
 const DEFAULT_SIGNALING_URL = "https://vencord-p2p-signaling.darkbbr.workers.dev";
 
-// One-time migration: preserve users who previously disabled legacy FidelityFX sharpening.
+// One-time migrations for persisted legacy settings.
 const savedP2pSettings = PlainSettings.plugins.P2PStream as Record<string, unknown> | undefined;
-if (savedP2pSettings && Object.hasOwn(savedP2pSettings, "fidelityFxSharpening")) {
-    if (!Object.hasOwn(savedP2pSettings, "videoScalerMode") && savedP2pSettings.fidelityFxSharpening === false) {
-        savedP2pSettings.videoScalerMode = "none";
+if (savedP2pSettings) {
+    let migrated = false;
+    if (Object.hasOwn(savedP2pSettings, "fidelityFxSharpening")) {
+        if (!Object.hasOwn(savedP2pSettings, "videoScalerMode") && savedP2pSettings.fidelityFxSharpening === false) {
+            savedP2pSettings.videoScalerMode = "none";
+        }
+        delete savedP2pSettings.fidelityFxSharpening;
+        migrated = true;
     }
-    delete savedP2pSettings.fidelityFxSharpening;
-    SettingsStore.markAsChanged();
+    if (!savedP2pSettings.latencyDefaultMigratedV2) {
+        if (savedP2pSettings.defaultLatencyMode === "low_latency") {
+            savedP2pSettings.defaultLatencyMode = "max_fidelity";
+        }
+        savedP2pSettings.latencyDefaultMigratedV2 = true;
+        migrated = true;
+    }
+    if (migrated) {
+        SettingsStore.markAsChanged();
+    }
 }
 
 const settings = definePluginSettings({
