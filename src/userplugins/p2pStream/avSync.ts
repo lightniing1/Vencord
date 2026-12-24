@@ -51,7 +51,7 @@ export class AudioSyncScheduler {
         const hasBFrames = Boolean(opts.hasBFrames);
         this.deadbandSec = (opts.deadbandMs ?? 40) / 1000;
         this.hardResyncSec = (opts.hardResyncMs ?? 140) / 1000;
-        this.maxBufferSec = opts.maxBufferSec ?? (hasBFrames ? 0.65 : 0.35);
+        this.maxBufferSec = opts.maxBufferSec ?? (hasBFrames ? 1.1 : 0.45);
         this.initialCushionSec = opts.initialCushionSec ?? (hasBFrames ? 0.16 : 0.045);
         this.maxRateDelta = opts.maxRateDelta ?? 0.015;
     }
@@ -89,18 +89,21 @@ export class AudioSyncScheduler {
         }
 
         const screenVideoPtsMs = videoClock.mediaPtsMs + Math.max(0, perfNowMs - videoClock.perfNowMs);
-        const desiredSec = ctxNowSec + (audioPtsMs - screenVideoPtsMs) / 1000 - safeOutLat;
+        const mediaLeadSec = (audioPtsMs - screenVideoPtsMs) / 1000;
 
-        if (desiredSec < ctxNowSec - 0.15) {
+        // Check media staleness BEFORE subtracting outputLatency so high Bluetooth latency hits the 35 ms floor instead of dropping to silence.
+        if (mediaLeadSec < -0.15) {
             return {
                 action: "drop",
                 playTimeSec: 0,
                 playbackRate: 1,
                 applyFadeIn: false,
                 hardResync: false,
-                driftMs: Math.round((desiredSec - ctxNowSec) * 1000),
+                driftMs: Math.round(mediaLeadSec * 1000),
             };
         }
+
+        const desiredSec = ctxNowSec + mediaLeadSec - safeOutLat;
         if (desiredSec > ctxNowSec + this.maxBufferSec) {
             return {
                 action: "drop",

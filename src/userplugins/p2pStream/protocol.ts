@@ -41,6 +41,7 @@ export interface CodecSwitchResult {
     changed: boolean;
     codec: VideoCodecKind;
     codecString: string;
+    hasBFrames?: boolean;
 }
 
 export function mapEncoderForCodec(hevcEncoder: ConcreteEncoderKind, codec: VideoCodecKind): string {

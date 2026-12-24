@@ -133,9 +133,11 @@ export class FramePacer<T extends PaceableFrame> {
             }
             const cadenceBufferMs =
                 this.isDynamic && this.observedIntervalMs > 0
-                    ? this.isPreview
-                        ? Math.round(Math.min(34, Math.max(14, this.observedIntervalMs * 1.25)))
-                        : Math.round(Math.min(46, Math.max(20, this.observedIntervalMs * 1.6)))
+                    ? this.hasBFrames
+                        ? Math.round(Math.min(90, Math.max(this.isPreview ? 36 : 44, this.observedIntervalMs * 2.5)))
+                        : this.isPreview
+                          ? Math.round(Math.min(34, Math.max(14, this.observedIntervalMs * 1.25)))
+                          : Math.round(Math.min(46, Math.max(20, this.observedIntervalMs * 1.6)))
                     : this.initialBufferMs;
             if (arrivalOffset < this.baselineArrivalOffsetMs) {
                 this.baselineArrivalOffsetMs += (arrivalOffset - this.baselineArrivalOffsetMs) * 0.15;

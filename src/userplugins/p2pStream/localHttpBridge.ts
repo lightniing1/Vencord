@@ -33,6 +33,7 @@ export interface LocalHttpBridge {
     readonly hasSentFrame: boolean;
     writeMpegTs(chunk: Buffer): void;
     writeAudioFrame(opusPayload: Buffer, timestampUs: bigint): void;
+    writeAudioFramePts90k(opusPayload: Buffer, rawPts90k: bigint): void;
     clearStaticKeyframe(): void;
     resetTimeline(): void;
     close(sync?: boolean): Promise<void>;
@@ -266,6 +267,30 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
         });
     }
 
+    const emitAudioFrame = (opusPayload: Buffer, timestampUs: bigint) => {
+        if (opusPayload.length === 0 || opusPayload.length > MAX_AUDIO_PACKET_BYTES) return;
+        let hasReady = false;
+        for (const client of clients) {
+            if (!client.res.writableEnded && !client.res.destroyed && !client.needsKeyframe) {
+                hasReady = true;
+                break;
+            }
+        }
+        if (!hasReady) return;
+        const pkt = Buffer.allocUnsafe(FRAME_HEADER_BYTES + opusPayload.length);
+        pkt.writeUInt8(FRAME_FLAG_AUDIO, 0);
+        pkt.writeBigUInt64LE(timestampUs, 1);
+        pkt.writeUInt32LE(opusPayload.length, 9);
+        opusPayload.copy(pkt, FRAME_HEADER_BYTES);
+        for (const client of clients) {
+            const { res } = client;
+            if (res.writableEnded || res.destroyed || client.needsKeyframe) continue;
+            if (res.writableLength < 512 * 1024) {
+                res.write(pkt);
+            }
+        }
+    };
+
     return {
         proc,
         server,
@@ -280,27 +305,12 @@ export async function createLocalHttpFrameBridge(opts: CreateLocalHttpBridgeOpti
             }
         },
         writeAudioFrame(opusPayload: Buffer, timestampUs: bigint) {
-            if (opusPayload.length === 0 || opusPayload.length > MAX_AUDIO_PACKET_BYTES) return;
-            let hasReady = false;
-            for (const client of clients) {
-                if (!client.res.writableEnded && !client.res.destroyed && !client.needsKeyframe) {
-                    hasReady = true;
-                    break;
-                }
-            }
-            if (!hasReady) return;
-            const pkt = Buffer.allocUnsafe(FRAME_HEADER_BYTES + opusPayload.length);
-            pkt.writeUInt8(FRAME_FLAG_AUDIO, 0);
-            pkt.writeBigUInt64LE(timestampUs, 1);
-            pkt.writeUInt32LE(opusPayload.length, 9);
-            opusPayload.copy(pkt, FRAME_HEADER_BYTES);
-            for (const client of clients) {
-                const { res } = client;
-                if (res.writableEnded || res.destroyed || client.needsKeyframe) continue;
-                if (res.writableLength < 512 * 1024) {
-                    res.write(pkt);
-                }
-            }
+            emitAudioFrame(opusPayload, timestampUs);
+        },
+        writeAudioFramePts90k(opusPayload: Buffer, rawPts90k: bigint) {
+            const tsUs = demuxer.mapExternalPts90kToRelativeUs(rawPts90k);
+            if (tsUs === null) return;
+            emitAudioFrame(opusPayload, tsUs);
         },
         clearStaticKeyframe() {
             latestStaticKeyframe = null;

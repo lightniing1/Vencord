@@ -89,7 +89,7 @@ export function estimateAudioLeadOffsetMs(
     } else if (actualEncoder === "hevc_amf" || actualEncoder === "h264_amf") {
         videoDelayMs = Math.round((4.5 / effFps) * 1000);
     } else if (actualEncoder === "libx264" || actualEncoder === "libx265") {
-        videoDelayMs = Math.round((14 / effFps) * 1000);
+        videoDelayMs = Math.round((7 / effFps) * 1000);
     } else {
         videoDelayMs = Math.round((5 / effFps) * 1000);
     }
@@ -202,7 +202,9 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
             vfrDeclaredFps = dynamicCeilingFps;
         }
     } else if (captureBackend === "ddagrab") {
-        const ddaBase = `ddagrab=output_idx=${monitorIdx}:framerate=${ddagrabPollFps}:dup_frames=0:output_fmt=bgra:allow_fallback=1`;
+        // Fixed-FPS B-frame capture enables dup_frames so static desktops never starve the reorder buffer.
+        const ddaDupFrames = hasBFrames && !isDynamic ? 1 : 0;
+        const ddaBase = `ddagrab=output_idx=${monitorIdx}:framerate=${ddagrabPollFps}:dup_frames=${ddaDupFrames}:output_fmt=bgra:allow_fallback=1`;
         const baseFilter = vfrSelectFilter ? `${ddaBase},${vfrSelectFilter}` : ddaBase;
         useVfrOutput = true;
         vfrDeclaredFps = ddagrabPollFps;
@@ -438,7 +440,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
             "-forced-idr", "1",
             "-x264-params",
             hasBFrames
-                ? `open-gop=0:rc-lookahead=8:threads=2:bframes=3:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1`
+                ? `open-gop=0:rc-lookahead=4:sliced-threads=1:bframes=3:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1`
                 : `open-gop=0:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
         );
     } else {
@@ -451,7 +453,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
             "-forced-idr", "1",
             "-x265-params",
             hasBFrames
-                ? `no-open-gop=1:rc-lookahead=8:frame-threads=2:bframes=3:aq-mode=2:aq-strength=1.0:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1`
+                ? `no-open-gop=1:rc-lookahead=4:frame-threads=1:bframes=3:aq-mode=2:aq-strength=1.0:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1`
                 : `no-open-gop=1:aq-mode=2:aq-strength=1.0:vbv-maxrate=${hwMaxrateKbps}:vbv-bufsize=${bufsizeKbps}:repeat-headers=1:keyint=${gop}:min-keyint=1:bframes=0`
         );
     }

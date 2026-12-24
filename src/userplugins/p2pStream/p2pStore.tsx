@@ -1135,7 +1135,7 @@ export async function openOwnStreamPreview() {
     try {
         await nativeApi.startPreview();
         if (currentVoiceChannelId !== channelId || !nativeApi) return;
-        localStatus = await nativeApi.getStatus();
+        applyLocalStatusFromEngine(await nativeApi.getStatus());
         syncDiscordStores();
     } catch (err) {
         const msg = formatIpcError(err);
@@ -1147,7 +1147,7 @@ export async function openOwnStreamPreview() {
 export async function hideOwnStreamPreview() {
     if (!nativeApi || !localStatus?.streaming) return;
     try {
-        localStatus = await nativeApi.stopPreview();
+        applyLocalStatusFromEngine(await nativeApi.stopPreview());
         syncDiscordStores();
     } catch (err) {
         logger.warn("Failed to hide local stream preview:", err);
@@ -1228,10 +1228,18 @@ function startWebRtcViewerTile(
             }
             notifyViewerQualityUpgraded(target.streamId, target.meta.streamerName, toQuality);
         },
-        onCodecSwitched: codecString => {
+        onCodecSwitched: (codecString, hasBFrames) => {
+            lastKnownWatchedCodec.set(target.streamId, codecString);
+            if (hasBFrames !== undefined) {
+                lastKnownWatchedHasBFrames.set(target.streamId, hasBFrames);
+            }
             const cur = webrtcViewers.get(target.streamId);
             if (cur?.viewer === viewer) {
-                cur.streamMeta = { ...cur.streamMeta, codec: codecString };
+                cur.streamMeta = {
+                    ...cur.streamMeta,
+                    codec: codecString,
+                    ...(hasBFrames !== undefined ? { hasBFrames } : {}),
+                };
                 syncDiscordStores();
             }
             if (!notifiedCodecFallback.has(target.streamId)) {
@@ -1317,10 +1325,11 @@ async function fallbackSrtToWebRtc(
         );
 
         try {
-            localStatus = await nativeApi.stopWatching(streamId);
+            applyLocalStatusFromEngine(await nativeApi.stopWatching(streamId));
         } catch {
             if (nativeApi) {
-                localStatus = await nativeApi.getStatus().catch(() => localStatus);
+                const s = await nativeApi.getStatus().catch(() => null);
+                if (s) applyLocalStatusFromEngine(s);
             }
         }
 
@@ -1455,7 +1464,7 @@ export async function watchRemoteStream(target: ActiveStreamInfo) {
                         notifiedCodecFallback.add(target.streamId);
                     }
                 }
-                localStatus = status;
+                applyLocalStatusFromEngine(status);
                 syncDiscordStores();
                 p2pTelemetry.emit(
                     {
@@ -1594,7 +1603,7 @@ export async function stopWatchingRemoteStream(streamId: string) {
     }
     if (!nativeApi) return;
     try {
-        localStatus = await nativeApi.stopWatching(streamId);
+        applyLocalStatusFromEngine(await nativeApi.stopWatching(streamId));
         syncDiscordStores();
     } catch (err) {
         logger.warn("stopWatching failed:", err);
@@ -2343,7 +2352,7 @@ async function startP2PBroadcast(params: {
             }
             return;
         }
-        localStatus = postStartStatus;
+        applyLocalStatusFromEngine(postStartStatus);
         lastNotifiedHostCodec = postStartStatus.videoCodec ?? "hevc";
         lastLoggedEngineError = null;
         syncDiscordStores();
@@ -2352,26 +2361,26 @@ async function startP2PBroadcast(params: {
             {
                 event: "stream_started",
                 role: "streamer",
-                encoder: localStatus.resolvedEncoder ?? encoder,
+                encoder: postStartStatus.resolvedEncoder ?? encoder,
                 sourceKind: source.kind,
                 fps,
                 quality,
                 latencyMode,
-                hasIpv6: localStatus.streamMeta?.hasIpv6 ?? Boolean(localStatus.ipv6),
-                hasAudio: Boolean(localStatus.streamMeta?.hasAudio),
-                zeroCopy: localStatus.zeroCopy,
-                reason: localStatus.captureBackend ?? undefined,
+                hasIpv6: postStartStatus.streamMeta?.hasIpv6 ?? Boolean(postStartStatus.ipv6),
+                hasAudio: Boolean(postStartStatus.streamMeta?.hasAudio),
+                zeroCopy: postStartStatus.zeroCopy,
+                reason: postStartStatus.captureBackend ?? undefined,
                 ok: true,
             },
             true,
         );
 
         logger.info("P2P stream live:", {
-            streamId: localStatus.streamId,
-            hasIpv6: Boolean(localStatus.ipv6),
+            streamId: postStartStatus.streamId,
+            hasIpv6: Boolean(postStartStatus.ipv6),
         });
         showToast({
-            text: `${isSwitching ? "Switched P2P stream" : "Live via P2P H.265"}: ${localStatus.streamMeta?.sourceName ?? source.name}`,
+            text: `${isSwitching ? "Switched P2P stream" : "Live via P2P H.265"}: ${postStartStatus.streamMeta?.sourceName ?? source.name}`,
             variant: "success",
             position: "bottom",
             duration: 3000,
@@ -2614,7 +2623,7 @@ export function onNativeStopStream(streamKey: string): boolean {
         void nativeApi
             .stopStreaming()
             .then(s => {
-                localStatus = s;
+                applyLocalStatusFromEngine(s);
                 syncDiscordStores();
             })
             .catch(err => logger.warn("stopStreaming failed:", err));

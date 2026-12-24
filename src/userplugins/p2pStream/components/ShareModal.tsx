@@ -42,7 +42,7 @@ const QUALITY_TOOLTIP =
     "Variable bitrate (VBR) ceiling — static scenes use much less. Automatically steps down on network congestion and recovers once connections stabilize.";
 
 const PRIORITY_TOOLTIP =
-    "Uses the same bitrate cap — trades a small amount of latency for much cleaner compression.\n• Max Fidelity (Default): enables B-frames on supported GPUs + A/V lip-sync for ~1.5× better quality per megabit (~160–350 ms, still faster than Discord Go Live).\n• Low Latency: ~120 ms with no B-frames for competitive games, live callouts, and pair debugging.";
+    "Uses the same bitrate cap — trades a small amount of latency for much cleaner compression.\n• Max Fidelity (Default): enables B-frames on supported GPUs + A/V lip-sync for ~1.5× better quality per megabit (~160–350 ms, still faster than Discord Go Live).\n• Low Latency: ~120 ms with no B-frames for competitive games, live callouts, pair debugging, and static documents/slides where instant single-frame updates matter.";
 
 export interface ShareModalProps extends RenderModalProps {
     isSwitching?: boolean;

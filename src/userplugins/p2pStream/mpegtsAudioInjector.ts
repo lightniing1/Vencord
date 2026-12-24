@@ -10,7 +10,7 @@ const PID_PAT = 0x0000;
 const STREAM_TYPE_H264 = 0x1b;
 const STREAM_TYPE_HEVC = 0x24;
 const STREAM_TYPE_PRIVATE_PES = 0x06;
-const PTS_MOD_90K = 0x200000000n; // 2^33
+export const PTS_MOD_90K = 0x200000000n; // 2^33
 
 const CRC32_TABLE = (() => {
     const tbl = new Uint32Array(256);
@@ -64,8 +64,14 @@ export class MpegTsAudioInjector {
     private audioPid = 0x0101;
     private audioCc = 0;
     private latestVideoPts90k: bigint | null = null;
+    private videoAdvancedCount = 0;
+    private lastVideoAdvanceOnAudio = 0;
     private audioPts90k: bigint | null = null;
     private audioLeadOffset90k = 0n;
+
+    get latestVideoPts(): bigint | null {
+        return this.latestVideoPts90k;
+    }
 
     setAudioLeadOffsetMs(offsetMs: number): void {
         const clamped = Number.isFinite(offsetMs) ? Math.max(0, Math.min(600, Math.round(offsetMs))) : 0;
@@ -182,6 +188,55 @@ export class MpegTsAudioInjector {
         return pkt;
     }
 
+    private recordVideoPts(pts: bigint): boolean {
+        if (this.latestVideoPts90k === null) {
+            this.latestVideoPts90k = pts;
+            this.videoAdvancedCount++;
+            return true;
+        }
+        const forwardDelta = (pts - this.latestVideoPts90k + PTS_MOD_90K) % PTS_MOD_90K;
+        if (forwardDelta > PTS_MOD_90K / 2n) {
+            if (PTS_MOD_90K - forwardDelta > 450_000n) {
+                // Capture restarted (video PTS jumped backwards >5s): re-lock audio immediately.
+                this.audioPts90k = null;
+                this.latestVideoPts90k = pts;
+                this.videoAdvancedCount++;
+                return true;
+            }
+            // Otherwise normal B-frame backward PTS reorder: preserve monotonic high-water mark.
+            return false;
+        }
+        if (forwardDelta > 0n) {
+            this.latestVideoPts90k = pts;
+            this.videoAdvancedCount++;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Zero-copy scan of PAT/PMT/video-PTS metadata without rewriting PMT packets.
+     * Used when no SRT relays are attached so the unified 90 kHz A/V clock stays anchored.
+     */
+    observeVideoTsChunk(tsChunk: Buffer): boolean {
+        let advanced = false;
+        for (let off = 0; off + TS_PACKET_BYTES <= tsChunk.length; off += TS_PACKET_BYTES) {
+            if (tsChunk[off] !== TS_SYNC_BYTE) continue;
+            const pid = ((tsChunk[off + 1] & 0x1f) << 8) | tsChunk[off + 2];
+            if (pid === PID_PAT) {
+                this.learnPat(tsChunk.subarray(off, off + TS_PACKET_BYTES));
+            } else if (pid === this.pmtPid) {
+                this.learnPmt(tsChunk.subarray(off, off + TS_PACKET_BYTES));
+            } else if (pid === this.videoPid) {
+                const pts = parseVideoPesPts(tsChunk.subarray(off, off + TS_PACKET_BYTES));
+                if (pts !== null && this.recordVideoPts(pts)) {
+                    advanced = true;
+                }
+            }
+        }
+        return advanced;
+    }
+
     /**
      * Scans a 188-byte aligned video MPEG-TS chunk for PAT/PMT/video-PTS metadata and rewrites
      * PMT packets to advertise the parallel Opus PID for SRT viewers. Zero-copy when no PMT is present.
@@ -205,55 +260,59 @@ export class MpegTsAudioInjector {
             } else if (pid === this.videoPid) {
                 const pts = parseVideoPesPts(tsChunk.subarray(off, off + TS_PACKET_BYTES));
                 if (pts !== null) {
-                    if (this.latestVideoPts90k === null) {
-                        this.latestVideoPts90k = pts;
-                    } else {
-                        const forwardDelta = (pts - this.latestVideoPts90k + PTS_MOD_90K) % PTS_MOD_90K;
-                        if (forwardDelta > PTS_MOD_90K / 2n) {
-                            if (PTS_MOD_90K - forwardDelta > 450_000n) {
-                                // Capture restarted (video PTS jumped backwards >5s): re-lock audio immediately.
-                                this.audioPts90k = null;
-                                this.latestVideoPts90k = pts;
-                            }
-                            // Otherwise normal B-frame backward PTS reorder: preserve monotonic high-water mark.
-                        } else {
-                            this.latestVideoPts90k = pts;
-                        }
-                    }
+                    this.recordVideoPts(pts);
                 }
             }
         }
         return copyBuf ?? tsChunk;
     }
 
+    resetAudioContinuity(): void {
+        this.audioPts90k = null;
+        this.audioCc = 0;
+    }
+
     reset(): void {
         this.latestVideoPts90k = null;
+        this.videoAdvancedCount = 0;
+        this.lastVideoAdvanceOnAudio = 0;
         this.audioPts90k = null;
         this.audioCc = 0;
     }
 
     /** Wraps one raw Opus frame into DVB-Opus PES + 188-byte MPEG-TS packets on `audioPid`. */
-    packetizeOpusPacket(opusPayload: Buffer, fallbackPts90k: bigint): Buffer {
-        if (this.latestVideoPts90k === null) {
+    packetizeOpusPacket(opusPayload: Buffer, fallbackPts90k: bigint, externalAudioPts90k?: bigint): Buffer {
+        if (this.latestVideoPts90k === null && externalAudioPts90k === undefined) {
             // Wait until first video PES PTS is observed (~1.4s MPEG-TS offset) so A/V clocks never start 1.4s apart
             return Buffer.alloc(0);
         }
-        const targetVideoPts90k = (this.latestVideoPts90k + this.audioLeadOffset90k) % PTS_MOD_90K;
+        const targetPts90k =
+            externalAudioPts90k !== undefined
+                ? externalAudioPts90k % PTS_MOD_90K
+                : (this.latestVideoPts90k! + this.audioLeadOffset90k) % PTS_MOD_90K;
         let pts: bigint;
         if (this.audioPts90k === null) {
-            pts = targetVideoPts90k;
+            pts = targetPts90k;
         } else {
             const candidate = (this.audioPts90k + 1800n) % PTS_MOD_90K; // exact 20 ms @ 90 kHz
-            const signedDelta = (targetVideoPts90k - candidate + PTS_MOD_90K) % PTS_MOD_90K;
+            const signedDelta = (targetPts90k - candidate + PTS_MOD_90K) % PTS_MOD_90K;
             const lag = signedDelta < PTS_MOD_90K / 2n ? signedDelta : 0n;
+            const lead = signedDelta >= PTS_MOD_90K / 2n ? PTS_MOD_90K - signedDelta : 0n;
             if (lag > 22_500n) {
-                // Audio lagged >250 ms behind video: jump forward monotonically to video PTS
-                pts = targetVideoPts90k;
+                // Audio lagged >250 ms behind target clock: jump forward monotonically.
+                pts = targetPts90k;
+            } else if (
+                lead > 22_500n &&
+                (externalAudioPts90k !== undefined || this.videoAdvancedCount > this.lastVideoAdvanceOnAudio)
+            ) {
+                // Pull back gently (0.5x) on WASAPI burst / active-video drift, never during static VFR pauses.
+                pts = (this.audioPts90k + 900n) % PTS_MOD_90K;
             } else {
-                // Keep 1.0x real-time monotonic audio PTS during static VFR pauses so AudioSyncScheduler never drops audio.
+                // Keep 1.0x real-time monotonic audio PTS during normal playout and static VFR pauses.
                 pts = candidate;
             }
         }
+        this.lastVideoAdvanceOnAudio = this.videoAdvancedCount;
         void fallbackPts90k;
         this.audioPts90k = pts;
 

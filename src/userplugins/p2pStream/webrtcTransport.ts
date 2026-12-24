@@ -58,8 +58,12 @@ const DC_NOTICE_QUALITY_DOWNGRADED = 1;
 const DC_NOTICE_CODEC_H264 = 2;
 const DC_NOTICE_QUALITY_UPGRADED = 3;
 const DC_EOS_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_EOS]);
-const DC_CODEC_H264_PACKET = new Uint8Array([0x32, 0x50, DC_NOTICE_CODEC_H264, DC_MSG_TYPE_NOTICE, 0, 0]);
 const DC_REQ_H264_PACKET = new Uint8Array([0x32, 0x50, 0x00, DC_MSG_TYPE_REQ_H264]);
+
+function buildCodecH264Packet(hasBFrames?: boolean): Uint8Array<ArrayBuffer> {
+    const bframeByte = hasBFrames === true ? 2 : hasBFrames === false ? 1 : 0;
+    return new Uint8Array([0x32, 0x50, DC_NOTICE_CODEC_H264, DC_MSG_TYPE_NOTICE, bframeByte, 0]);
+}
 const DC_MAX_PAYLOAD_BYTES = 16_000;
 const DC_MAX_FRAGS_PER_FRAME = Math.ceil(MAX_FRAME_BYTES / DC_MAX_PAYLOAD_BYTES);
 const DC_BACKPRESSURE_LIMIT_BYTES = 1_048_576;
@@ -276,6 +280,7 @@ export class WebRtcStreamHost {
     private idleQualityResetTimer: ReturnType<typeof setTimeout> | null = null;
     private qualityChangeGen = 0;
     private activeCodec: VideoCodecKind = "hevc";
+    private activeH264HasBFrames: boolean | undefined = undefined;
     private switchingToH264 = false;
     private lastReportedViewerKey = "";
 
@@ -304,16 +309,18 @@ export class WebRtcStreamHost {
         this.deps.onViewersChanged?.(ids);
     }
 
-    private broadcastCodecH264(): void {
+    private broadcastCodecH264(hasBFrames?: boolean): void {
         this.activeCodec = "h264";
+        this.activeH264HasBFrames = hasBFrames;
         this.latestStaticKeyframe = null;
         this.qualityController.cancelProbe();
+        const notice = buildCodecH264Packet(hasBFrames);
         for (const entry of this.peers.values()) {
             entry.needsKeyframe = true;
             const { dc } = entry;
             if (!dc || dc.readyState !== "open") continue;
             try {
-                dc.send(DC_CODEC_H264_PACKET);
+                dc.send(notice);
             } catch {
                 // ignore transient send errors
             }
@@ -330,7 +337,7 @@ export class WebRtcStreamHost {
             .onRequestSwitchToH264(reason)
             .then(res => {
                 if (this.closed || res.codec !== "h264") return;
-                this.broadcastCodecH264();
+                this.broadcastCodecH264(res.hasBFrames);
                 p2pTelemetry.emit(
                     {
                         event: "codec_switched",
@@ -510,7 +517,7 @@ export class WebRtcStreamHost {
                 }
                 if (this.activeCodec === "h264") {
                     try {
-                        dc.send(DC_CODEC_H264_PACKET);
+                        dc.send(buildCodecH264Packet(this.activeH264HasBFrames));
                     } catch {
                         // ignore
                     }
@@ -1331,7 +1338,7 @@ export interface WebRtcViewerDeps {
     onQualityDowngraded?: (toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset) => void;
     onQualityUpgraded?: (toQuality: StreamQualityPreset, fromQuality: StreamQualityPreset) => void;
     supportsHevc?: boolean;
-    onCodecSwitched?: (codecString: string) => void;
+    onCodecSwitched?: (codecString: string, hasBFrames?: boolean) => void;
     canReconnect?: () => boolean;
     reconnectDelaysMs?: readonly number[];
 }
@@ -1661,10 +1668,11 @@ export class WebRtcStreamViewer {
                         this.deps.onQualityUpgraded?.(toQuality, fromQuality);
                     }
                 } else if (pkt[2] === DC_NOTICE_CODEC_H264) {
+                    const hasBFrames = pkt[4] === 2 ? true : pkt[4] === 1 ? false : undefined;
                     this.resetAssembly();
                     this.needKeyframe = true;
                     this.updateMeta({ activeCodec: DEFAULT_H264_CODEC });
-                    this.deps.onCodecSwitched?.(DEFAULT_H264_CODEC);
+                    this.deps.onCodecSwitched?.(DEFAULT_H264_CODEC, hasBFrames);
                 }
                 return;
             }

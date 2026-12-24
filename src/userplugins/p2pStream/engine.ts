@@ -30,7 +30,7 @@ import {
     selectBestEncoder,
 } from "./ffmpegManager";
 import { createLocalHttpFrameBridge, type LocalHttpBridge } from "./localHttpBridge";
-import { MpegTsAudioInjector } from "./mpegtsAudioInjector";
+import { MpegTsAudioInjector, PTS_MOD_90K } from "./mpegtsAudioInjector";
 import { OggOpusExtractor } from "./oggOpusExtractor";
 import {
     buildSrtUrl,
@@ -325,13 +325,14 @@ export class P2PStreamEngine {
                 changed: false,
                 codec,
                 codecString: codec === "h264" ? DEFAULT_H264_CODEC : DEFAULT_HEVC_CODEC,
+                hasBFrames: this.broadcastHasBFrames,
             };
         }
         if (this.broadcastVideoCodec === "h264") {
-            return { changed: false, codec: "h264", codecString: DEFAULT_H264_CODEC };
+            return { changed: false, codec: "h264", codecString: DEFAULT_H264_CODEC, hasBFrames: this.broadcastHasBFrames };
         }
         this.relaunchCaptureForCodec("h264");
-        return { changed: true, codec: "h264", codecString: DEFAULT_H264_CODEC };
+        return { changed: true, codec: "h264", codecString: DEFAULT_H264_CODEC, hasBFrames: this.broadcastHasBFrames };
     }
 
     /** Returns cached real hardware encoder capabilities for the Share modal tooltip and dropdown. */
@@ -566,7 +567,8 @@ export class P2PStreamEngine {
             const streamId = randomToken(16);
             const streamerSecret = randomToken(32);
 
-            let captureTimelineStartNs: bigint | null = null;
+            let captureOriginPts90k: bigint | null = null;
+            let captureOriginHrtimeNs: bigint | null = null;
             let currentAudioLeadOffsetMs = 25;
             const injector = audioEnabled ? new MpegTsAudioInjector() : null;
             this.mpegtsAudioInjector = injector;
@@ -619,7 +621,8 @@ export class P2PStreamEngine {
                     void killProcessTree(prevProc, false);
                 }
                 injector?.reset();
-                captureTimelineStartNs = null;
+                captureOriginPts90k = null;
+                captureOriginHrtimeNs = null;
                 this.previewBridge?.resetTimeline();
 
                 const effectiveCodec = codecOverride ?? currentVideoCodec;
@@ -717,11 +720,7 @@ export class P2PStreamEngine {
                         this.captureFallbackReason = pendingRecoveryReason;
                         pendingRecoveryReason = null;
                     }
-                    if (captureTimelineStartNs === null) {
-                        // Backdate audio origin by encoder video/B-frame reorder delay so live Opus shares video's capture clock
-                        captureTimelineStartNs = process.hrtime.bigint() - BigInt(currentAudioLeadOffsetMs) * 1_000_000n;
-                    }
-
+                    const prevVideoPts = injector?.latestVideoPts ?? null;
                     if (this.viewerRelays.size > 0) {
                         const relayChunk = injector ? injector.processVideoTsChunk(toSend) : toSend;
                         for (const relay of this.viewerRelays.values()) {
@@ -730,8 +729,28 @@ export class P2PStreamEngine {
                                 stdin.write(relayChunk);
                             }
                         }
-                    } else {
-                        injector?.reset();
+                    } else if (injector) {
+                        injector.observeVideoTsChunk(toSend);
+                        injector.resetAudioContinuity();
+                    }
+                    if (injector && injector.latestVideoPts !== null) {
+                        const nowNs = process.hrtime.bigint();
+                        const expectedFromVideo90k = (injector.latestVideoPts + BigInt(currentAudioLeadOffsetMs) * 90n) % PTS_MOD_90K;
+                        if (captureOriginPts90k === null || captureOriginHrtimeNs === null) {
+                            // Anchor the unified 90 kHz A/V clock to the first observed video PES PTS + encoder lead offset.
+                            captureOriginPts90k = expectedFromVideo90k;
+                            captureOriginHrtimeNs = nowNs;
+                        } else if (injector.latestVideoPts !== prevVideoPts) {
+                            // Re-anchor on encoder stalls / non-realtime jumps only when video is actively advancing.
+                            const elapsedTicks90k = ((nowNs - captureOriginHrtimeNs) * 90n) / 1_000_000n;
+                            const predictedAudioPts90k = (captureOriginPts90k + elapsedTicks90k) % PTS_MOD_90K;
+                            const diffMod = (predictedAudioPts90k - expectedFromVideo90k + PTS_MOD_90K) % PTS_MOD_90K;
+                            const absDiff = diffMod < PTS_MOD_90K / 2n ? diffMod : PTS_MOD_90K - diffMod;
+                            if (absDiff > 31_500n) {
+                                captureOriginPts90k = expectedFromVideo90k;
+                                captureOriginHrtimeNs = nowNs;
+                            }
+                        }
                     }
                     this.previewBridge?.writeMpegTs(toSend);
                 });
@@ -865,11 +884,12 @@ export class P2PStreamEngine {
                     audioEncProc.stdout!.pipe(opusExtractor);
 
                     opusExtractor.on("data", (opusPayload: Buffer) => {
-                        if (gen !== this.broadcastGen || captureTimelineStartNs === null) return;
-                        const timestampUs = (process.hrtime.bigint() - captureTimelineStartNs) / 1000n;
-                        this.previewBridge?.writeAudioFrame(opusPayload, timestampUs);
+                        if (gen !== this.broadcastGen || captureOriginPts90k === null || captureOriginHrtimeNs === null) return;
+                        const elapsedTicks90k = ((process.hrtime.bigint() - captureOriginHrtimeNs) * 90n) / 1_000_000n;
+                        const liveAudioPts90k = (captureOriginPts90k + elapsedTicks90k) % PTS_MOD_90K;
+                        this.previewBridge?.writeAudioFramePts90k(opusPayload, liveAudioPts90k);
                         if (this.viewerRelays.size > 0) {
-                            const tsAudio = injector.packetizeOpusPacket(opusPayload, (timestampUs * 90n) / 1000n);
+                            const tsAudio = injector.packetizeOpusPacket(opusPayload, liveAudioPts90k, liveAudioPts90k);
                             if (tsAudio.length > 0) {
                                 for (const relay of this.viewerRelays.values()) {
                                     const { stdin } = relay.process;

@@ -116,6 +116,7 @@ export class MpegTsMediaDemuxer extends Transform {
     private audioPesBytes = 0;
 
     private basePts90k: bigint | null = null;
+    private baseLockedByVideo = false;
     private lastRawPts90k: bigint | null = null;
     private wrapOffset90k = 0n;
     private maxTimestampUs = 0n;
@@ -124,7 +125,7 @@ export class MpegTsMediaDemuxer extends Transform {
         super({ readableObjectMode: true });
     }
 
-    private ptsToRelativeUs(rawPts90k: bigint | null): bigint {
+    private ptsToRelativeUs(rawPts90k: bigint | null, isVideo: boolean): bigint {
         if (rawPts90k === null) return this.maxTimestampUs;
         let effectiveWrap = this.wrapOffset90k;
         if (this.lastRawPts90k !== null) {
@@ -136,6 +137,14 @@ export class MpegTsMediaDemuxer extends Transform {
                 this.lastRawPts90k = rawPts90k;
             } else if (diff > PTS_WRAP_90K / 2n && this.wrapOffset90k >= PTS_WRAP_90K) {
                 effectiveWrap = this.wrapOffset90k - PTS_WRAP_90K;
+            } else if (diff < -450_000n) {
+                // Backward jump >5s (impossible for B-frame reorder, not a 33-bit wrap): capture restarted.
+                this.wrapOffset90k = 0n;
+                this.lastRawPts90k = rawPts90k;
+                this.basePts90k = rawPts90k;
+                this.baseLockedByVideo = isVideo;
+                this.maxTimestampUs = 0n;
+                return 0n;
             } else if (diff > 0n) {
                 // Only advance high-water mark on forward progress so B-frame backward PTS stays safe
                 this.lastRawPts90k = rawPts90k;
@@ -146,6 +155,16 @@ export class MpegTsMediaDemuxer extends Transform {
         const unwrapped = rawPts90k + effectiveWrap;
         if (this.basePts90k === null) {
             this.basePts90k = unwrapped;
+            this.baseLockedByVideo = isVideo;
+        } else if (isVideo && !this.baseLockedByVideo) {
+            // Audio PES may flush before the first video IDR; re-anchor origin to video so I0 isn't clamped to 0.
+            this.baseLockedByVideo = true;
+            if (unwrapped < this.basePts90k) {
+                this.basePts90k = unwrapped;
+                if (this.wrapOffset90k === 0n && this.lastRawPts90k !== null && rawPts90k < this.lastRawPts90k) {
+                    this.lastRawPts90k = rawPts90k;
+                }
+            }
         }
         const deltaTicks = unwrapped > this.basePts90k ? unwrapped - this.basePts90k : 0n;
         const tsUs = (deltaTicks * 1_000_000n) / 90_000n;
@@ -153,6 +172,27 @@ export class MpegTsMediaDemuxer extends Transform {
             this.maxTimestampUs = tsUs;
         }
         return tsUs;
+    }
+
+    /**
+     * Maps an external raw 90 kHz PTS (from the decoupled audio encoder) onto this demuxer's
+     * active video-anchored microsecond timeline without mutating wrap/high-water state.
+     * Returns `null` until the first video PES has locked `basePts90k`.
+     */
+    mapExternalPts90kToRelativeUs(rawPts90k: bigint): bigint | null {
+        if (this.basePts90k === null || !this.baseLockedByVideo) return null;
+        let effectiveWrap = this.wrapOffset90k;
+        if (this.lastRawPts90k !== null) {
+            const diff = rawPts90k - this.lastRawPts90k;
+            if (diff < -(PTS_WRAP_90K / 2n)) {
+                effectiveWrap = this.wrapOffset90k + PTS_WRAP_90K;
+            } else if (diff > PTS_WRAP_90K / 2n && this.wrapOffset90k >= PTS_WRAP_90K) {
+                effectiveWrap = this.wrapOffset90k - PTS_WRAP_90K;
+            }
+        }
+        const unwrapped = rawPts90k + effectiveWrap;
+        const deltaTicks = unwrapped > this.basePts90k ? unwrapped - this.basePts90k : 0n;
+        return (deltaTicks * 1_000_000n) / 90_000n;
     }
 
     private pushPacket(flags: number, timestampUs: bigint, payload: Buffer, isKeyframe: boolean, isAudio: boolean): void {
@@ -185,6 +225,7 @@ export class MpegTsMediaDemuxer extends Transform {
         this.audioPesChunks = [];
         this.audioPesBytes = 0;
         this.basePts90k = null;
+        this.baseLockedByVideo = false;
         this.lastRawPts90k = null;
         this.wrapOffset90k = 0n;
         this.maxTimestampUs = 0n;
@@ -219,7 +260,7 @@ export class MpegTsMediaDemuxer extends Transform {
         const body = pes.subarray(bodyStart);
         if (body.length === 0 || body.length > MAX_FRAME_BYTES) return;
 
-        const tsUs = this.ptsToRelativeUs(parsePesPts90k(pes));
+        const tsUs = this.ptsToRelativeUs(parsePesPts90k(pes), true);
         const isKey = this.videoCodec === "h264" ? isH264Keyframe(body) : isHevcKeyframe(body);
         const flags = (isKey ? FRAME_FLAG_KEYFRAME : 0) | (this.videoCodec === "h264" ? FRAME_FLAG_H264 : 0);
         this.pushPacket(flags, tsUs, body, isKey, false);
@@ -238,7 +279,7 @@ export class MpegTsMediaDemuxer extends Transform {
         const bodyStart = 9 + pes[8];
         if (bodyStart >= pes.length) return;
         const body = pes.subarray(bodyStart);
-        const baseTsUs = this.ptsToRelativeUs(parsePesPts90k(pes));
+        const baseTsUs = this.ptsToRelativeUs(parsePesPts90k(pes), false);
 
         const opusFrames = extractDvbOpusPackets(body);
         for (let i = 0; i < opusFrames.length; i++) {
