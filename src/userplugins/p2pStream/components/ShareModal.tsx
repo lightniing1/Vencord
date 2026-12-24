@@ -25,6 +25,7 @@ import {
     type HardwareCapabilitiesInfo,
     LATENCY_OPTIONS,
     QUALITY_OPTIONS,
+    RESOLUTION_CAPS,
     RESOLUTION_OPTIONS,
     type StreamLatencyMode,
     type StreamQualityPreset,
@@ -33,16 +34,16 @@ import {
 } from "../protocol";
 
 const RESOLUTION_TOOLTIP =
-    "Maximum stream resolution. 1080p is best for most games (FidelityFX CAS sharpens upscaling on larger displays); use 1440p, 4K, or Native for sharp text and desktop sharing.";
+    "Maximum resolution for your stream. Smaller windows or screens keep their original size and are never upscaled.";
 
 const FPS_TOOLTIP =
-    "30/60 FPS locks a steady cadence. Dynamic follows your game/window frame rate up to your monitor's refresh rate for smoother motion.";
+    "30 / 60 / 120 FPS: Caps the stream at a fixed maximum frame rate.\nDynamic: Follows your game or app's actual frame rate up to your monitor's refresh rate.";
 
 const QUALITY_TOOLTIP =
-    "Variable bitrate (VBR) ceiling — static scenes use much less. Automatically steps down on network congestion and recovers once connections stabilize.";
+    "Bitrate is how much video data is sent per second — a higher cap gives a clearer image and does not add latency. Your stream won't always use the full cap: calm or still scenes use much less, while fast or complex scenes use more. The cap automatically lowers if a connection struggles and recovers back to your chosen cap when stable.";
 
 const PRIORITY_TOOLTIP =
-    "Uses the same bitrate cap — trades a small amount of latency for cleaner compression.\n• Max Fidelity (Default): higher encoder quality preset + full VBV headroom (~160–350 ms). Enables B-frames + A/V lip-sync on fixed-FPS screen capture (and Linux X11); keeps zero-copy Low-delay framing on Window, Dynamic FPS, and scaled WGC captures so static scenes never stall.\n• Low Latency: ~120 ms with no B-frames for competitive games, live callouts, pair debugging, and static documents/slides.";
+    "Uses the same bitrate cap, choosing between image quality and delay:\nMax Fidelity: Cleaner image quality for the same bitrate, with a tiny bit more delay. Best for watching games and videos.\nLow Latency: Fastest possible response. Best for competitive games or live callouts.";
 
 export interface ShareModalProps extends RenderModalProps {
     isSwitching?: boolean;
@@ -255,6 +256,43 @@ export function ShareModal({
         [visibleSources, selectedId]
     );
 
+    const maxMonitorDims = useMemo(() => {
+        if (tab === "screen" && selectedSource) {
+            const w = selectedSource.bounds?.width ?? selectedSource.width;
+            const h = selectedSource.bounds?.height ?? selectedSource.height;
+            if (typeof w === "number" && typeof h === "number" && w > 0 && h > 0) {
+                return { width: w, height: h };
+            }
+        }
+        let maxW = 0;
+        let maxH = 0;
+        for (const s of sources) {
+            if (s.kind !== "screen") continue;
+            const w = s.bounds?.width ?? s.width ?? 0;
+            const h = s.bounds?.height ?? s.height ?? 0;
+            if (w * h > maxW * maxH) {
+                maxW = w;
+                maxH = h;
+            }
+        }
+        return maxW > 0 && maxH > 0 ? { width: maxW, height: maxH } : null;
+    }, [sources, tab, selectedSource]);
+
+    const availableResolutionOptions = useMemo(() => {
+        if (!maxMonitorDims) return RESOLUTION_OPTIONS;
+        return RESOLUTION_OPTIONS.filter(opt => {
+            if (opt.value === "native") return true;
+            const cap = RESOLUTION_CAPS[opt.value];
+            return cap.width <= maxMonitorDims.width && cap.height <= maxMonitorDims.height;
+        });
+    }, [maxMonitorDims]);
+
+    useEffect(() => {
+        if (!availableResolutionOptions.some(o => o.value === resolution)) {
+            setResolution("native");
+        }
+    }, [availableResolutionOptions, resolution]);
+
     const submit = (src: CaptureSource | null) => {
         if (!src || loading) return;
         onConfirm(src, fps, encoder, quality, resolution, latencyMode, shareAudio);
@@ -378,7 +416,11 @@ export function ShareModal({
                     <div className="vc-p2p-picker-option">
                         <div className="vc-p2p-option-label-row">
                             <Heading tag="h5">Resolution</Heading>
-                            <Tooltip text={RESOLUTION_TOOLTIP}>
+                            <Tooltip
+                                text={RESOLUTION_TOOLTIP}
+                                tooltipClassName="vc-p2p-tooltip"
+                                tooltipContentClassName="vc-p2p-tooltip-content"
+                            >
                                 {tooltipProps => (
                                     <span {...tooltipProps} className="vc-p2p-info-pill" aria-label="Resolution info">
                                         ?
@@ -387,7 +429,7 @@ export function ShareModal({
                             </Tooltip>
                         </div>
                         <Select
-                            options={RESOLUTION_OPTIONS}
+                            options={availableResolutionOptions}
                             select={setResolution}
                             isSelected={v => v === resolution}
                             serialize={String}
@@ -396,7 +438,11 @@ export function ShareModal({
                     <div className="vc-p2p-picker-option">
                         <div className="vc-p2p-option-label-row">
                             <Heading tag="h5">Frame Rate</Heading>
-                            <Tooltip text={FPS_TOOLTIP}>
+                            <Tooltip
+                                text={FPS_TOOLTIP}
+                                tooltipClassName="vc-p2p-tooltip"
+                                tooltipContentClassName="vc-p2p-tooltip-content"
+                            >
                                 {tooltipProps => (
                                     <span {...tooltipProps} className="vc-p2p-info-pill" aria-label="Frame Rate info">
                                         ?
@@ -414,7 +460,11 @@ export function ShareModal({
                     <div className="vc-p2p-picker-option">
                         <div className="vc-p2p-option-label-row">
                             <Heading tag="h5">Quality / Bitrate Cap</Heading>
-                            <Tooltip text={QUALITY_TOOLTIP}>
+                            <Tooltip
+                                text={QUALITY_TOOLTIP}
+                                tooltipClassName="vc-p2p-tooltip"
+                                tooltipContentClassName="vc-p2p-tooltip-content"
+                            >
                                 {tooltipProps => (
                                     <span {...tooltipProps} className="vc-p2p-info-pill" aria-label="Quality info">
                                         ?
@@ -432,7 +482,11 @@ export function ShareModal({
                     <div className="vc-p2p-picker-option">
                         <div className="vc-p2p-option-label-row">
                             <Heading tag="h5">Priority Mode</Heading>
-                            <Tooltip text={PRIORITY_TOOLTIP}>
+                            <Tooltip
+                                text={PRIORITY_TOOLTIP}
+                                tooltipClassName="vc-p2p-tooltip"
+                                tooltipContentClassName="vc-p2p-tooltip-content"
+                            >
                                 {tooltipProps => (
                                     <span {...tooltipProps} className="vc-p2p-info-pill" aria-label="Priority Mode info">
                                         ?
@@ -446,16 +500,15 @@ export function ShareModal({
                             isSelected={v => v === latencyMode}
                             serialize={String}
                         />
-                        <Text size="xs" className="vc-p2p-sublabel">
-                            {latencyMode === "max_fidelity"
-                                ? "Best quality (B-frames + A/V sync) for movies & watching games — faster than Discord."
-                                : "Fastest response (~120 ms, no B-frames) for competitive games and live callouts."}
-                        </Text>
                     </div>
                     <div className="vc-p2p-picker-option vc-p2p-picker-option-full">
                         <div className="vc-p2p-option-label-row">
                             <Heading tag="h5">Encoder</Heading>
-                            <Tooltip text={capabilitiesTooltip}>
+                            <Tooltip
+                                text={capabilitiesTooltip}
+                                tooltipClassName="vc-p2p-tooltip"
+                                tooltipContentClassName="vc-p2p-tooltip-content"
+                            >
                                 {tooltipProps => (
                                     <span {...tooltipProps} className="vc-p2p-info-pill">
                                         HW Info
@@ -477,8 +530,8 @@ export function ShareModal({
                         title="Share Audio"
                         description={
                             tab === "window"
-                                ? `App audio only (Opus ${audioBitrateKbps} kbps stereo)`
-                                : `System audio, Discord excluded (Opus ${audioBitrateKbps} kbps stereo)`
+                                ? `App audio only (${audioBitrateKbps} kbps stereo)`
+                                : `System audio, Discord excluded (${audioBitrateKbps} kbps stereo)`
                         }
                         value={shareAudio}
                         onChange={setShareAudio}

@@ -196,6 +196,17 @@
     border-color: var(--brand-500);
 }
 
+.vc-p2p-tooltip {
+    max-width: 320px !important;
+}
+
+.vc-p2p-tooltip-content {
+    max-width: 320px !important;
+    white-space: pre-line;
+    line-height: 1.4;
+    text-align: left;
+}
+
 .vc-p2p-form-group {
     display: flex;
     flex-direction: column;

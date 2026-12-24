@@ -220,24 +220,24 @@ export const FPS_OPTIONS: Array<{ label: string; value: StreamFpsOption }> = [
 ];
 
 export const RESOLUTION_OPTIONS: Array<{ label: string; value: StreamResolutionPreset }> = [
-    { label: "720p (1280×720)", value: "720p" },
+    { label: "720p", value: "720p" },
     { label: "1080p (Recommended)", value: "1080p" },
-    { label: "1440p (2560×1440)", value: "1440p" },
-    { label: "4K (3840×2160)", value: "4k" },
+    { label: "1440p", value: "1440p" },
+    { label: "4K", value: "4k" },
     { label: "Native (Source)", value: "native" },
 ];
 
 export const QUALITY_OPTIONS: Array<{ label: string; value: StreamQualityPreset }> = [
-    { label: "Very Low (4 Mbps)", value: "very_low" },
-    { label: "Low (7 Mbps)", value: "low" },
-    { label: "Balanced (12 Mbps)", value: "balanced" },
-    { label: "High Fidelity (20 Mbps)", value: "high" },
-    { label: "Ultra / Fiber (35 Mbps)", value: "ultra" },
+    { label: "Very Low (Up to 4 Mbps)", value: "very_low" },
+    { label: "Low (Up to 7 Mbps)", value: "low" },
+    { label: "Balanced (Up to 12 Mbps)", value: "balanced" },
+    { label: "High (Up to 20 Mbps)", value: "high" },
+    { label: "Ultra (Up to 35 Mbps)", value: "ultra" },
 ];
 
 export const LATENCY_OPTIONS: Array<{ label: string; value: StreamLatencyMode }> = [
-    { label: "Max Fidelity (B-Frames · Higher Quality)", value: "max_fidelity" },
-    { label: "Low Latency (~120 ms · No B-Frames)", value: "low_latency" },
+    { label: "Max Fidelity (Higher Quality)", value: "max_fidelity" },
+    { label: "Low Latency (Fastest)", value: "low_latency" },
 ];
 
 export const DEFAULT_STUN_ICE_SERVERS: IceServerConfig[] = [

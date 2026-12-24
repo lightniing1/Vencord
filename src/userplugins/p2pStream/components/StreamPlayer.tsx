@@ -58,6 +58,7 @@ export interface P2PStageSnapshot {
     tiles: StageTileDescriptor[];
     unwatchedRemotes: ActiveStreamInfo[];
     guildId?: string | null;
+    fidelityFxEnabled?: boolean;
 }
 
 export interface P2PStageGridProps {
@@ -102,32 +103,28 @@ function formatBitrateKbps(kbps: number): string {
     return `${Math.round(kbps)} kbps`;
 }
 
-function formatTransportStat(tier: TransportTier, rttMs: number | null): string {
-    const base =
-        tier === "preview"
-            ? "Local Preview"
-            : tier === "tier1_ipv6_srt"
-              ? "Direct P2P (SRT)"
-              : tier === "tier3_ice_turn"
-                ? "TURN Relay"
-                : "WebRTC P2P";
-    return rttMs !== null && tier !== "preview" ? `${base} · ${rttMs} ms` : base;
+function formatTransportStat(tier: TransportTier): string {
+    return tier === "preview"
+        ? "Local Preview"
+        : tier === "tier1_ipv6_srt"
+          ? "Direct P2P (SRT)"
+          : tier === "tier3_ice_turn"
+            ? "TURN Relay"
+            : "WebRTC P2P";
 }
 
-function formatTierLabel(tier: TransportTier, rttMs: number | null, state?: string): string {
-    const base =
-        tier === "preview"
-            ? "PREVIEW"
-            : state === "reconnecting"
-              ? "Reconnecting"
-              : tier === "tier1_ipv6_srt"
-                ? "Direct P2P"
-                : tier === "tier3_ice_turn"
-                  ? "TURN"
-                  : state === "connecting"
-                    ? "WebRTC"
-                    : "P2P";
-    return rttMs !== null && tier !== "preview" ? `${base} · ${rttMs}ms` : base;
+function formatTierLabel(tier: TransportTier, state?: string): string {
+    return tier === "preview"
+        ? "PREVIEW"
+        : state === "reconnecting"
+          ? "Reconnecting"
+          : tier === "tier1_ipv6_srt"
+            ? "Direct P2P"
+            : tier === "tier3_ice_turn"
+              ? "TURN"
+              : state === "connecting"
+                ? "WebRTC"
+                : "P2P";
 }
 
 function tierClassName(tier: TransportTier): string {
@@ -198,6 +195,7 @@ interface StreamTileProps {
     tile: StageTileDescriptor;
     focused: boolean;
     canToggleFocus: boolean;
+    fidelityFxEnabled: boolean;
     onToggleFocus: () => void;
     onChangeSource?: () => void;
     onClose: () => void;
@@ -208,6 +206,7 @@ function StreamTile({
     tile,
     focused,
     canToggleFocus,
+    fidelityFxEnabled,
     onToggleFocus,
     onChangeSource,
     onClose,
@@ -219,6 +218,8 @@ function StreamTile({
     onThumbRef.current = onThumbnail;
     const onTimeoutRef = useRef(tile.onFirstFrameTimeout);
     onTimeoutRef.current = tile.onFirstFrameTimeout;
+    const fidelityFxRef = useRef(fidelityFxEnabled);
+    fidelityFxRef.current = fidelityFxEnabled;
     const renderedBridgeKeyRef = useRef<string | null>(null);
 
     const [heightP, setHeightP] = useState<number>(0);
@@ -251,6 +252,11 @@ function StreamTile({
         [viewerIdsKey, tile.guildId],
         viewerEntriesEqual
     );
+
+    useEffect(() => {
+        rendererRef.current?.setFidelityFxEnabled(!tile.isPreview && fidelityFxEnabled);
+        rendererRef.current?.redraw(scaleModeRef.current);
+    }, [fidelityFxEnabled, tile.isPreview]);
 
     useEffect(() => {
         const onFsChange = () => {
@@ -538,7 +544,10 @@ function StreamTile({
                 if (canvas) {
                     if (!renderer || rendererCanvas !== canvas) {
                         renderer?.dispose();
-                        renderer = new SharpVideoRenderer(canvas, { lightweight: tile.isPreview });
+                        renderer = new SharpVideoRenderer(canvas, {
+                            lightweight: tile.isPreview,
+                            enableFidelityFx: !tile.isPreview && fidelityFxRef.current,
+                        });
                         rendererRef.current = renderer;
                         rendererCanvas = canvas;
                     }
@@ -975,7 +984,7 @@ function StreamTile({
     };
 
     const effectiveTier = rtcMeta?.tier ?? tile.tier;
-    const tierBadge = formatTierLabel(effectiveTier, rtcMeta?.rttMs ?? null, rtcMeta?.state);
+    const tierBadge = formatTierLabel(effectiveTier, rtcMeta?.state);
     const tierBadgeClass = tierClassName(effectiveTier);
     const initialFpsLabel = tile.meta.fps === DYNAMIC_FPS ? "VFR" : `${tile.meta.fps}FPS`;
     const qualityText =
@@ -1074,7 +1083,23 @@ function StreamTile({
                         )}
                         <span className="vc-p2p-stats-label">Transport</span>
                         <span className="vc-p2p-stats-value">
-                            {formatTransportStat(effectiveTier, rtcMeta?.rttMs ?? null)}
+                            {formatTransportStat(effectiveTier)}
+                        </span>
+                        {!tile.isPreview && (
+                            <>
+                                <span className="vc-p2p-stats-label">Latency</span>
+                                <span className="vc-p2p-stats-value">
+                                    {rtcMeta?.rttMs !== null && rtcMeta?.rttMs !== undefined
+                                        ? `${rtcMeta.rttMs} ms`
+                                        : effectiveTier === "tier1_ipv6_srt"
+                                          ? "Direct P2P"
+                                          : "Measuring…"}
+                                </span>
+                            </>
+                        )}
+                        <span className="vc-p2p-stats-label">FidelityFX</span>
+                        <span className="vc-p2p-stats-value">
+                            {tile.isPreview ? "Off (Preview)" : fidelityFxEnabled ? "On" : "Off"}
                         </span>
                         <span className="vc-p2p-stats-label">Drops / Queue</span>
                         <span className="vc-p2p-stats-value">
@@ -1438,6 +1463,7 @@ function P2PStageGridInner({
                         tile={tile}
                         focused={tile.id === effectiveFocusId}
                         canToggleFocus={tiles.length > 1}
+                        fidelityFxEnabled={snapshot.fidelityFxEnabled !== false}
                         onToggleFocus={() =>
                             setFocusedId(cur => (cur === tile.id ? null : tile.id))
                         }

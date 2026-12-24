@@ -27,6 +27,7 @@ import {
     hasManagedStreams,
     hideOwnStreamPreview,
     isP2PShareActive,
+    notifyStageSettingsChanged,
     onNativeCloseStream,
     onNativeFetchPreview,
     onNativeStopStream,
@@ -142,22 +143,22 @@ const settings = definePluginSettings({
     },
     defaultResolution: {
         type: OptionType.SELECT,
-        description: "Default maximum stream resolution (FidelityFX CAS upscales cleanly on higher-res screens)",
+        description: "Default maximum stream resolution (smaller sources are never upscaled)",
         options: RESOLUTION_OPTIONS.map(o => ({ ...o, ...(o.value === "1080p" ? { default: true } : {}) })),
     },
     defaultFps: {
         type: OptionType.SELECT,
-        description: "Default capture frame rate (Dynamic follows game/window FPS up to your display refresh rate)",
+        description: "Default stream frame rate (Dynamic matches your game or app)",
         options: FPS_OPTIONS.map(o => ({ ...o, ...(o.value === 60 ? { default: true } : {}) })),
     },
     defaultQuality: {
         type: OptionType.SELECT,
-        description: "Default VBR quality preset & max bitrate cap",
+        description: "Default maximum bitrate cap (uses up to this amount as needed)",
         options: QUALITY_OPTIONS.map(o => ({ ...o, ...(o.value === "high" ? { default: true } : {}) })),
     },
     defaultLatencyMode: {
         type: OptionType.SELECT,
-        description: "Default priority mode — Max Fidelity (B-Frames + A/V Sync) for best quality; Low Latency (~120 ms, no B-frames) for fast competitive/callout streams",
+        description: "Max Fidelity for cleaner image quality; Low Latency for the fastest response",
         options: LATENCY_OPTIONS.map(o => ({ ...o, ...(o.value === "max_fidelity" ? { default: true } : {}) })),
     },
     encoder: {
@@ -179,13 +180,19 @@ const settings = definePluginSettings({
     },
     audioBitrateKbps: {
         type: OptionType.SELECT,
-        description: "Opus stereo audio bitrate for shared streams",
+        description: "Stereo audio bitrate for shared streams",
         options: [
             { label: "128 kbps (Standard)", value: 128 },
             { label: "192 kbps (Recommended)", value: 192, default: true },
             { label: "256 kbps (High Fidelity)", value: 256 },
             { label: "320 kbps (Studio)", value: 320 },
         ],
+    },
+    fidelityFxSharpening: {
+        type: OptionType.BOOLEAN,
+        description: "Viewer-only GPU sharpening for streams you watch — improves clarity when a stream is scaled to fit your screen. Does not affect streams you host.",
+        default: true,
+        onChange: () => notifyStageSettingsChanged(),
     },
     ffmpegPath: {
         type: OptionType.STRING,
@@ -227,6 +234,7 @@ const getPluginSettings = () => {
         encoder: (settings.store.encoder || "auto") as VideoEncoderKind,
         defaultShareAudio: settings.store.defaultShareAudio === true,
         audioBitrateKbps,
+        fidelityFxSharpening: settings.store.fidelityFxSharpening !== false,
         ffmpegPath: settings.store.ffmpegPath,
     };
 };

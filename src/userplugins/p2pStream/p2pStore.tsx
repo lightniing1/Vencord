@@ -137,6 +137,7 @@ export interface P2PSettingsSnapshot {
     encoder: VideoEncoderKind;
     defaultShareAudio: boolean;
     audioBitrateKbps: AudioBitrateKbps;
+    fidelityFxSharpening: boolean;
     ffmpegPath: string;
 }
 
@@ -730,7 +731,8 @@ function buildStageSnapshot(channelId: string | null | undefined): P2PStageSnaps
         s => s.streamerId !== currentUser?.id && !watchedIds.has(s.streamId),
     );
 
-    return { tiles, unwatchedRemotes, guildId };
+    const fidelityFxEnabled = settingsGetter?.().fidelityFxSharpening !== false;
+    return { tiles, unwatchedRemotes, guildId, fidelityFxEnabled };
 }
 
 function computeStageFingerprint(channelId: string | null): string {
@@ -738,6 +740,7 @@ function computeStageFingerprint(channelId: string | null): string {
     if (snap.tiles.length === 0 && snap.unwatchedRemotes.length === 0) return "";
     return JSON.stringify({
         c: channelId,
+        fx: snap.fidelityFxEnabled,
         t: snap.tiles.map(t => [
             t.id,
             t.playerUrl ?? "rtc",
@@ -1025,6 +1028,10 @@ export function applyAppStreamingSync(
     }
 
     return true;
+}
+
+export function notifyStageSettingsChanged(): void {
+    notifyStageListeners();
 }
 
 export function hasManagedStreams(): boolean {

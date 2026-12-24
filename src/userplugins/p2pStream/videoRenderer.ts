@@ -168,6 +168,10 @@ void main() {
     ivec2 p = clamp(ivec2(floor(vUv * uTexSize)), ivec2(0), maxCoord);
 
     vec3 c = texelFetch(uTex, p, 0).rgb;
+    if (uSharpness <= 0.0) {
+        fragColor = vec4(c, 1.0);
+        return;
+    }
     vec3 a = texelFetch(uTex, clamp(p + ivec2(0, -1), ivec2(0), maxCoord), 0).rgb;
     vec3 b = texelFetch(uTex, clamp(p + ivec2(-1, 0), ivec2(0), maxCoord), 0).rgb;
     vec3 d = texelFetch(uTex, clamp(p + ivec2(1, 0), ivec2(0), maxCoord), 0).rgb;
@@ -314,6 +318,8 @@ function canInitializeWebGl2(): boolean {
 export interface SharpVideoRendererOptions {
     /** Skips multi-pass WebGL2 Lanczos-3 + CAS shaders (used for the host's own preview so it doesn't compete with 99%-GPU games). */
     lightweight?: boolean;
+    /** Enables FidelityFX CAS GPU sharpening (default true). */
+    enableFidelityFx?: boolean;
 }
 
 interface RenderTarget {
@@ -358,6 +364,7 @@ export class SharpVideoRenderer {
     private contextLost = false;
     private glFailed = false;
     private disposed = false;
+    private fidelityFxEnabled: boolean;
 
     private cssW = 0;
     private cssH = 0;
@@ -377,6 +384,7 @@ export class SharpVideoRenderer {
 
     constructor(canvas: HTMLCanvasElement, options?: SharpVideoRendererOptions) {
         this.canvas = canvas;
+        this.fidelityFxEnabled = options?.enableFidelityFx !== false;
         this.measureCssSize();
 
         if (typeof ResizeObserver !== "undefined") {
@@ -445,14 +453,14 @@ export class SharpVideoRenderer {
     }
 
     private deleteTarget(target: RenderTarget | null): void {
-        const {gl} = this;
+        const { gl } = this;
         if (!gl || !target) return;
         gl.deleteFramebuffer(target.fbo);
         gl.deleteTexture(target.tex);
     }
 
     private ensureTarget(existing: RenderTarget | null, width: number, height: number): RenderTarget | null {
-        const {gl} = this;
+        const { gl } = this;
         if (!gl) return null;
         if (existing && existing.width === width && existing.height === height) {
             return existing;
@@ -492,7 +500,7 @@ export class SharpVideoRenderer {
     }
 
     private releaseGlObjects(): void {
-        const {gl} = this;
+        const { gl } = this;
         if (!gl) return;
         this.deleteTarget(this.targetH);
         this.targetH = null;
@@ -528,7 +536,7 @@ export class SharpVideoRenderer {
     }
 
     private initGlPipeline(): void {
-        const {gl} = this;
+        const { gl } = this;
         if (!gl) return;
 
         const maxParam = gl.getParameter(gl.MAX_TEXTURE_SIZE) as unknown;
@@ -619,17 +627,25 @@ export class SharpVideoRenderer {
         gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
 
+    setFidelityFxEnabled(enabled: boolean): void {
+        this.fidelityFxEnabled = enabled;
+    }
+
+    get isFidelityFxEnabled(): boolean {
+        return this.fidelityFxEnabled;
+    }
+
     private renderGlPasses(srcW: number, srcH: number, vp: FitViewport, fullW: number, fullH: number): void {
         const gl = this.gl!;
         if (isExactPixelMatch(srcW, srcH, vp.width, vp.height)) {
-            this.drawCasPass(this.tex!, srcW, srcH, vp, fullW, fullH, 0.2);
+            this.drawCasPass(this.tex!, srcW, srcH, vp, fullW, fullH, this.fidelityFxEnabled ? 0.2 : 0.0);
             return;
         }
 
         this.targetH = this.ensureTarget(this.targetH, vp.width, srcH);
         this.targetV = this.ensureTarget(this.targetV, vp.width, vp.height);
         if (!this.targetH || !this.targetV) {
-            this.drawCasPass(this.tex!, srcW, srcH, vp, fullW, fullH, 0.4);
+            this.drawCasPass(this.tex!, srcW, srcH, vp, fullW, fullH, this.fidelityFxEnabled ? 0.4 : 0.0);
             return;
         }
 
@@ -658,8 +674,8 @@ export class SharpVideoRenderer {
         gl.uniform1f(this.lanczosFilterScaleLoc, Math.min(1, vp.height / srcH));
         gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-        // Pass 2: FidelityFX CAS directly onto the physical canvas viewport
-        this.drawCasPass(this.targetV.tex, vp.width, vp.height, vp, fullW, fullH, 0.6);
+        // Pass 2: FidelityFX CAS directly onto the physical canvas viewport (pass-through when disabled)
+        this.drawCasPass(this.targetV.tex, vp.width, vp.height, vp, fullW, fullH, this.fidelityFxEnabled ? 0.6 : 0.0);
     }
 
     draw(frame: VideoFrame, mode: VideoScaleMode = "fit"): void {
@@ -671,7 +687,7 @@ export class SharpVideoRenderer {
         const { target, vp } = this.computeRenderDimensions(srcW, srcH, mode);
 
         if (this.gl && !this.contextLost && !this.glFailed && this.lanczosProg && this.casProg && this.vao && this.tex) {
-            const {gl} = this;
+            const { gl } = this;
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, this.tex);
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
