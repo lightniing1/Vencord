@@ -5,15 +5,24 @@ on:
         branches:
             - main
     schedule:
-        - cron: "0 */6 * * *"
+        - cron: "0 6 * * *"
     workflow_dispatch:
+        inputs:
+            rebuild_installers:
+                description: "Rebuild Windows & Linux installer binaries"
+                type: boolean
+                default: false
+            rebuild_audio_helper:
+                description: "Rebuild Windows WASAPI audio helper binary"
+                type: boolean
+                default: false
 
 permissions:
     contents: write
 
 concurrency:
     group: p2p-sync-and-release
-    cancel-in-progress: false
+    cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
     FORCE_COLOR: true
@@ -24,9 +33,9 @@ jobs:
         if: github.repository == 'lightniing1/Vencord'
         runs-on: ubuntu-latest
         outputs:
-            needs_installer: ${{ steps.check_installer.outputs.needs_installer }}
-            needs_linux_installer: ${{ steps.check_linux_installer.outputs.needs_linux_installer }}
-            needs_audio_helper: ${{ steps.check_audio_helper.outputs.needs_audio_helper }}
+            needs_installer: ${{ steps.check_binaries.outputs.needs_installer }}
+            needs_linux_installer: ${{ steps.check_binaries.outputs.needs_linux_installer }}
+            needs_audio_helper: ${{ steps.check_binaries.outputs.needs_audio_helper }}
 
         steps:
             - name: Checkout fork
@@ -59,43 +68,8 @@ jobs:
                       git remote remove upstream 2>/dev/null || true
                   fi
 
-            - name: Setup pnpm
-              uses: pnpm/action-setup@v4
-
-            - name: Use Node.js
-              uses: actions/setup-node@v4
-              with:
-                  node-version: 24
-                  cache: "pnpm"
-
-            - name: Install dependencies
-              run: pnpm install --frozen-lockfile
-
-            - name: Typecheck
-              run: pnpm test:ts
-
-            - name: Lint & Format Check
-              run: |
-                  pnpm lint
-                  pnpm fmt:check
-
-            - name: Build web standalone
-              run: pnpm buildWebStandalone
-
-            - name: Build desktop standalone
-              run: pnpm buildStandalone
-
-            - name: Generate plugin list
-              run: pnpm generatePluginJson dist/plugins.json dist/plugin-readmes.json
-
-            - name: Clean up obsolete build outputs
-              run: rm -rf dist/*-unpacked dist/vendor dist/Vencord.user.css dist/vencordDesktopRenderer.css dist/vencordDesktopRenderer.css.map
-
-            - name: Push synced main branch
-              if: steps.sync.outputs.synced == 'true'
-              run: git push origin HEAD:main
-
-            - name: Publish devbuild release
+            - name: Check whether build and release are needed
+              id: check_build
               env:
                   GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
               run: |
@@ -103,61 +77,104 @@ jobs:
                   RELEASE_TAG=$(git rev-parse --short HEAD)
                   EXPECTED_TITLE="DevBuild $RELEASE_TAG"
                   CURRENT_TITLE=$(gh release view devbuild --repo "${{ github.repository }}" --json name -q .name 2>/dev/null || echo "")
-
                   if [ "${{ github.event_name }}" != "schedule" ] || [ "${{ steps.sync.outputs.synced }}" = "true" ] || [ "$CURRENT_TITLE" != "$EXPECTED_TITLE" ]; then
-                      git config user.name "github-actions[bot]"
-                      git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-                      git tag -f devbuild HEAD
-                      git push -f origin refs/tags/devbuild
-
-                      if gh release view devbuild --repo "${{ github.repository }}" >/dev/null 2>&1; then
-                          gh release upload devbuild --repo "${{ github.repository }}" --clobber dist/*
-                          gh release edit devbuild --repo "${{ github.repository }}" --title "$EXPECTED_TITLE" --target main --latest
-                      else
-                          gh release create devbuild dist/* \
-                              --repo "${{ github.repository }}" \
-                              --title "$EXPECTED_TITLE" \
-                              --target main \
-                              --latest \
-                              --notes "Automated standalone Vencord + P2PStream build synced with upstream Vendicated/Vencord."
-                      fi
+                      echo "needs_build=true" >> "$GITHUB_OUTPUT"
                   else
-                      echo "Release devbuild is already at $EXPECTED_TITLE; skipping upload."
+                      echo "needs_build=false" >> "$GITHUB_OUTPUT"
+                      echo "Release devbuild is already at $EXPECTED_TITLE with no upstream changes; skipping build."
                   fi
 
-            - name: Check whether Windows installer binaries need building
-              id: check_installer
+            - name: Setup pnpm
+              if: steps.check_build.outputs.needs_build == 'true'
+              uses: pnpm/action-setup@v4
+
+            - name: Use Node.js
+              if: steps.check_build.outputs.needs_build == 'true'
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+                  cache: "pnpm"
+
+            - name: Install dependencies
+              if: steps.check_build.outputs.needs_build == 'true'
+              run: pnpm install --frozen-lockfile
+
+            - name: Typecheck
+              if: steps.check_build.outputs.needs_build == 'true'
+              run: pnpm test:ts
+
+            - name: Lint & Format Check
+              if: steps.check_build.outputs.needs_build == 'true'
+              run: |
+                  pnpm lint
+                  pnpm fmt:check
+
+            - name: Build web standalone
+              if: steps.check_build.outputs.needs_build == 'true'
+              run: pnpm buildWebStandalone
+
+            - name: Build desktop standalone
+              if: steps.check_build.outputs.needs_build == 'true'
+              run: pnpm buildStandalone
+
+            - name: Generate plugin list
+              if: steps.check_build.outputs.needs_build == 'true'
+              run: pnpm generatePluginJson dist/plugins.json dist/plugin-readmes.json
+
+            - name: Clean up obsolete build outputs
+              if: steps.check_build.outputs.needs_build == 'true'
+              run: rm -rf dist/*-unpacked dist/vendor dist/Vencord.user.css dist/vencordDesktopRenderer.css dist/vencordDesktopRenderer.css.map
+
+            - name: Push synced main branch
+              if: steps.sync.outputs.synced == 'true'
+              run: git push origin HEAD:main
+
+            - name: Publish devbuild release
+              if: steps.check_build.outputs.needs_build == 'true'
+              env:
+                  GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+              run: |
+                  set -euo pipefail
+                  RELEASE_TAG=$(git rev-parse --short HEAD)
+                  EXPECTED_TITLE="DevBuild $RELEASE_TAG"
+
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git tag -f devbuild HEAD
+                  git push -f origin refs/tags/devbuild
+
+                  if gh release view devbuild --repo "${{ github.repository }}" >/dev/null 2>&1; then
+                      gh release upload devbuild --repo "${{ github.repository }}" --clobber dist/*
+                      gh release edit devbuild --repo "${{ github.repository }}" --title "$EXPECTED_TITLE" --target main --latest
+                  else
+                      gh release create devbuild dist/* \
+                          --repo "${{ github.repository }}" \
+                          --title "$EXPECTED_TITLE" \
+                          --target main \
+                          --latest \
+                          --notes "Automated standalone Vencord + P2PStream build synced with upstream Vendicated/Vencord."
+                  fi
+
+            - name: Check whether installer or audio helper binaries need building
+              id: check_binaries
               env:
                   GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
               run: |
                   set -euo pipefail
                   ASSETS=$(gh release view devbuild --repo "${{ github.repository }}" --json assets -q '.assets[].name' 2>/dev/null || echo "")
-                  if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! echo "$ASSETS" | grep -qx "VencordP2PInstaller.exe" || ! echo "$ASSETS" | grep -qx "VencordP2PInstallerCli.exe"; then
+
+                  if [ "${{ inputs.rebuild_installers == true }}" = "true" ] || ! echo "$ASSETS" | grep -qx "VencordP2PInstaller.exe" || ! echo "$ASSETS" | grep -qx "VencordP2PInstallerCli.exe"; then
                       echo "needs_installer=true" >> "$GITHUB_OUTPUT"
                   else
                       echo "needs_installer=false" >> "$GITHUB_OUTPUT"
                   fi
 
-            - name: Check whether Linux installer binaries need building
-              id: check_linux_installer
-              env:
-                  GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
-              run: |
-                  set -euo pipefail
-                  ASSETS=$(gh release view devbuild --repo "${{ github.repository }}" --json assets -q '.assets[].name' 2>/dev/null || echo "")
-                  if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! echo "$ASSETS" | grep -qx "VencordP2PInstaller-linux" || ! echo "$ASSETS" | grep -qx "VencordP2PInstallerCli-linux"; then
+                  if [ "${{ inputs.rebuild_installers == true }}" = "true" ] || ! echo "$ASSETS" | grep -qx "VencordP2PInstaller-linux" || ! echo "$ASSETS" | grep -qx "VencordP2PInstallerCli-linux"; then
                       echo "needs_linux_installer=true" >> "$GITHUB_OUTPUT"
                   else
                       echo "needs_linux_installer=false" >> "$GITHUB_OUTPUT"
                   fi
 
-            - name: Check whether Windows audio helper needs building
-              id: check_audio_helper
-              env:
-                  GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
-              run: |
-                  set -euo pipefail
-                  ASSETS=$(gh release view devbuild --repo "${{ github.repository }}" --json assets -q '.assets[].name' 2>/dev/null || echo "")
                   CPP_CHANGED=false
                   if [ "${{ github.event_name }}" = "push" ]; then
                       BEFORE_SHA="${{ github.event.before }}"
@@ -171,7 +188,7 @@ jobs:
                           fi
                       fi
                   fi
-                  if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$CPP_CHANGED" = "true" ] || ! echo "$ASSETS" | grep -qx "p2p-audio-capture.exe" || ! echo "$ASSETS" | grep -qx "p2p-audio-capture.sha256"; then
+                  if [ "${{ inputs.rebuild_audio_helper == true }}" = "true" ] || [ "$CPP_CHANGED" = "true" ] || ! echo "$ASSETS" | grep -qx "p2p-audio-capture.exe" || ! echo "$ASSETS" | grep -qx "p2p-audio-capture.sha256"; then
                       echo "needs_audio_helper=true" >> "$GITHUB_OUTPUT"
                   else
                       echo "needs_audio_helper=false" >> "$GITHUB_OUTPUT"
