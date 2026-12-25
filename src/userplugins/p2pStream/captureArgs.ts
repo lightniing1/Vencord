@@ -115,6 +115,7 @@ export interface BuildCaptureArgsOptions {
     resolution?: StreamResolutionPreset;
     sourceWidth?: number;
     sourceHeight?: number;
+    captureCursor?: boolean;
 }
 
 export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
@@ -137,6 +138,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
         resolution = "native",
         sourceWidth,
         sourceHeight,
+        captureCursor = true,
     } = opts;
 
     const safeFixedFps =
@@ -172,8 +174,9 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
         return `select=if(isnan(prev_selected_t)\\,st(0\\,t)+1\\,if(gte(t\\,ld(0)+${triggerIntervalSec})\\,st(0\\,if(gt(t-ld(0)\\,${maxLagSec})\\,t\\,ld(0)+${frameIntervalSec}))+1\\,0))`;
     })();
 
-    const gfxMaxFramerate = Math.min(240, Math.max(120, safeFixedFps * 3));
+    const gfxMaxFramerate = Math.min(240, Math.max(60, safeFixedFps * 2));
     const ddagrabPollFps = Math.min(240, Math.max(120, safeFixedFps * 2));
+    const cursorFlag = captureCursor ? 1 : 0;
 
     let inputArgs: string[];
     let needYuv420pFlag = true;
@@ -186,7 +189,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
     } else if (captureBackend === "ddagrab") {
         // Fixed-FPS B-frame capture enables dup_frames so static desktops never starve the reorder buffer.
         const ddaDupFrames = hasBFrames ? 1 : 0;
-        const ddaBase = `ddagrab=output_idx=${monitorIdx}:framerate=${ddagrabPollFps}:dup_frames=${ddaDupFrames}:output_fmt=bgra:allow_fallback=1`;
+        const ddaBase = `ddagrab=output_idx=${monitorIdx}:framerate=${ddagrabPollFps}:dup_frames=${ddaDupFrames}:draw_mouse=${cursorFlag}:output_fmt=bgra:allow_fallback=1`;
         const baseFilter = `${ddaBase},${vfrSelectFilter}`;
         useVfrOutput = true;
         vfrDeclaredFps = ddagrabPollFps;
@@ -212,7 +215,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
         const gfxSizeOpt = scaledTarget?.scaled
             ? `width=${scaledTarget.width}:height=${scaledTarget.height}`
             : "width=-2:height=-2";
-        const gfxBase = `gfxcapture=${targetOpt}:max_framerate=${gfxMaxFramerate}${gfxDupOpt}:${gfxSizeOpt}:resize_mode=scale_aspect:scale_mode=bilinear`;
+        const gfxBase = `gfxcapture=${targetOpt}:max_framerate=${gfxMaxFramerate}:capture_cursor=${cursorFlag}${gfxDupOpt}:${gfxSizeOpt}:resize_mode=scale_aspect:scale_mode=bilinear`;
         const baseFilter = `${gfxBase},${vfrSelectFilter}`;
         useVfrOutput = true;
         vfrDeclaredFps = gfxMaxFramerate;
@@ -237,13 +240,13 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
             inputArgs = [
                 "-f", "gdigrab",
                 "-framerate", String(safeFixedFps),
-                "-draw_mouse", "1",
+                "-draw_mouse", String(cursorFlag),
                 "-i", `hwnd=${windowHwnd}`,
                 "-vf", `${cpuScaleExpr},format=yuv420p`,
             ];
         } else {
             const safeBounds = sanitizeCaptureBounds(monitorBounds);
-            inputArgs = ["-f", "gdigrab", "-framerate", String(safeFixedFps), "-draw_mouse", "1"];
+            inputArgs = ["-f", "gdigrab", "-framerate", String(safeFixedFps), "-draw_mouse", String(cursorFlag)];
             if (safeBounds) {
                 inputArgs.push(
                     "-offset_x", String(safeBounds.x),
@@ -260,7 +263,7 @@ export function buildCaptureArgs(opts: BuildCaptureArgsOptions): {
         if ((actualEncoder === "hevc_vaapi" || actualEncoder === "h264_vaapi") && caps.vaapiDevice) {
             x11Args.push("-vaapi_device", caps.vaapiDevice);
         }
-        x11Args.push("-f", "x11grab", "-framerate", String(safeFixedFps), "-draw_mouse", "1");
+        x11Args.push("-f", "x11grab", "-framerate", String(safeFixedFps), "-draw_mouse", String(cursorFlag));
         if (safeBounds) {
             x11Args.push(
                 "-video_size",

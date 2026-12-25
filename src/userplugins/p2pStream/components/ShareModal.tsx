@@ -56,6 +56,7 @@ export interface ShareModalProps extends RenderModalProps {
     defaultResolution: StreamResolutionPreset;
     defaultLatencyMode: StreamLatencyMode;
     defaultShareAudio: boolean;
+    defaultCaptureCursor: boolean;
     audioBitrateKbps: AudioBitrateKbps;
     onConfirm: (
         source: CaptureSource,
@@ -64,7 +65,8 @@ export interface ShareModalProps extends RenderModalProps {
         quality: StreamQualityPreset,
         resolution: StreamResolutionPreset,
         latencyMode: StreamLatencyMode,
-        shareAudio: boolean
+        shareAudio: boolean,
+        captureCursor: boolean
     ) => void;
 }
 
@@ -87,6 +89,7 @@ export function ShareModal({
     defaultResolution,
     defaultLatencyMode,
     defaultShareAudio,
+    defaultCaptureCursor,
     audioBitrateKbps,
     onConfirm,
     ...modalProps
@@ -104,6 +107,7 @@ export function ShareModal({
     const [resolution, setResolution] = useState<StreamResolutionPreset>(defaultResolution);
     const [latencyMode, setLatencyMode] = useState<StreamLatencyMode>(defaultLatencyMode);
     const [shareAudio, setShareAudio] = useState<boolean>(defaultShareAudio);
+    const [captureCursor, setCaptureCursor] = useState<boolean>(defaultCaptureCursor);
 
     const tabRef = useRef<CaptureSourceKind>(tab);
     tabRef.current = tab;
@@ -302,7 +306,7 @@ export function ShareModal({
 
     const submit = (src: CaptureSource | null) => {
         if (!src || loading) return;
-        onConfirm(src, fps, encoder, quality, resolution, latencyMode, shareAudio);
+        onConfirm(src, fps, encoder, quality, resolution, latencyMode, shareAudio, captureCursor);
         modalProps.onClose();
     };
 
@@ -557,6 +561,17 @@ export function ShareModal({
                         }
                         value={shareAudio}
                         onChange={setShareAudio}
+                        hideBorder
+                    />
+                    <FormSwitch
+                        title="Capture Mouse Cursor"
+                        description={
+                            tab === "window"
+                                ? "Show your mouse cursor in the stream. Turning this off can reduce pointer delay in games."
+                                : "Show your mouse cursor in the stream."
+                        }
+                        value={captureCursor}
+                        onChange={setCaptureCursor}
                         hideBorder
                     />
                 </div>

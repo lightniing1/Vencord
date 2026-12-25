@@ -138,6 +138,7 @@ export interface P2PSettingsSnapshot {
     defaultLatencyMode: StreamLatencyMode;
     encoder: VideoEncoderKind;
     defaultShareAudio: boolean;
+    defaultCaptureCursor: boolean;
     audioBitrateKbps: AudioBitrateKbps;
     videoScalerMode: VideoScalerMode;
     pausePreviewWhenUnfocused: boolean;
@@ -2357,6 +2358,7 @@ async function startP2PBroadcast(params: {
     resolution: StreamResolutionPreset;
     latencyMode: StreamLatencyMode;
     shareAudio: boolean;
+    captureCursor: boolean;
 }) {
     const {
         targetChannelId,
@@ -2369,6 +2371,7 @@ async function startP2PBroadcast(params: {
         resolution,
         latencyMode,
         shareAudio,
+        captureCursor,
     } = params;
     const currentUser = UserStore.getCurrentUser();
     if (!nativeApi || broadcastBusy || !currentUser) return;
@@ -2397,6 +2400,7 @@ async function startP2PBroadcast(params: {
         resolution,
         latencyMode,
         shareAudio,
+        captureCursor,
         audioBitrateKbps: latestCfg.audioBitrateKbps,
         signalingUrl: latestCfg.signalingUrl,
     });
@@ -2456,6 +2460,7 @@ async function startP2PBroadcast(params: {
             sourceHeight: source.bounds?.height ?? source.height,
             latencyMode,
             enableAudio: shareAudio,
+            captureCursor,
             audioBitrateKbps: latestCfg.audioBitrateKbps,
             ffmpegPath: latestCfg.ffmpegPath || undefined,
         });
@@ -2624,6 +2629,7 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
             defaultResolution={cfg.defaultResolution}
             defaultLatencyMode={cfg.defaultLatencyMode}
             defaultShareAudio={cfg.defaultShareAudio}
+            defaultCaptureCursor={cfg.defaultCaptureCursor}
             audioBitrateKbps={cfg.audioBitrateKbps}
             onConfirm={(
                 source,
@@ -2633,6 +2639,7 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                 resolution,
                 latencyMode,
                 shareAudio,
+                captureCursor,
             ) =>
                 startP2PBroadcast({
                     targetChannelId,
@@ -2645,6 +2652,7 @@ function openP2PSourcePicker(channel: Channel, isSwitching = false) {
                     resolution,
                     latencyMode,
                     shareAudio,
+                    captureCursor,
                 })
             }
         />

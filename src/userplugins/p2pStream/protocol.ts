@@ -655,6 +655,7 @@ export interface StartStreamOptions {
     sourceHeight?: number;
     latencyMode?: StreamLatencyMode;
     enableAudio?: boolean;
+    captureCursor?: boolean;
     audioBitrateKbps?: AudioBitrateKbps;
     ffmpegPath?: string;
 }

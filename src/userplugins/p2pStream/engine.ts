@@ -6,7 +6,6 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import dgram from "node:dgram";
-import os from "node:os";
 
 import { ensureAudioHelper, resolveAudioHelper } from "./audioHelperManager";
 import {
@@ -722,6 +721,7 @@ export class P2PStreamEngine {
                       : "x11grab";
 
             let currentVideoCodec: VideoCodecKind = "hevc";
+            const captureCursor = opts.captureCursor !== false;
             const safeEncoderGpu = parseGpuRendererName(opts.encoderGpu);
             this.broadcastEncoder = encoder;
             this.broadcastQuality = currentQuality;
@@ -787,6 +787,7 @@ export class P2PStreamEngine {
                     resolution: resolutionPreset,
                     sourceWidth: currentSourceWidth,
                     sourceHeight: currentSourceHeight,
+                    captureCursor,
                 });
                 currentAudioLeadOffsetMs = estimateAudioLeadOffsetMs(encoder, effectiveCodec, fps, hasBFrames, caps);
                 injector?.setAudioLeadOffsetMs(currentAudioLeadOffsetMs);
@@ -820,14 +821,6 @@ export class P2PStreamEngine {
                             safeEncoderGpu
                         ),
                     };
-                }
-
-                if (proc.pid) {
-                    try {
-                        os.setPriority(proc.pid, os.constants.priority.PRIORITY_ABOVE_NORMAL);
-                    } catch {
-                        // best-effort process priority elevation
-                    }
                 }
 
                 // 2. Lossless 188-byte-aligned MPEG-TS fan-out directly into local preview & viewer SRT relay stdin pipes
@@ -1805,7 +1798,8 @@ export class P2PStreamEngine {
         videoCodec: VideoCodecKind = "hevc",
         resolution: StreamResolutionPreset = "native",
         sourceWidth?: number,
-        sourceHeight?: number
+        sourceHeight?: number,
+        captureCursor = true
     ): { args: string[]; zeroCopy: boolean } {
         return buildCaptureArgsFromOpts({
             sourceKind,
@@ -1823,6 +1817,7 @@ export class P2PStreamEngine {
             resolution,
             sourceWidth,
             sourceHeight,
+            captureCursor,
         });
     }
 

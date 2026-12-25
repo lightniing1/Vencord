@@ -232,6 +232,11 @@ const settings = definePluginSettings({
         description: "Share application or system audio by default when starting a P2P stream",
         default: false,
     },
+    defaultCaptureCursor: {
+        type: OptionType.BOOLEAN,
+        description: "Show your mouse cursor in shared streams by default. Turning this off can reduce pointer latency when sharing a game window.",
+        default: true,
+    },
     audioBitrateKbps: {
         type: OptionType.SELECT,
         description: "Stereo audio bitrate for shared streams",
@@ -295,6 +300,7 @@ const getPluginSettings = () => {
         defaultLatencyMode: (settings.store.defaultLatencyMode || "max_fidelity") as StreamLatencyMode,
         encoder: (settings.store.encoder || "auto") as VideoEncoderKind,
         defaultShareAudio: settings.store.defaultShareAudio === true,
+        defaultCaptureCursor: settings.store.defaultCaptureCursor !== false,
         audioBitrateKbps,
         videoScalerMode:
             settings.store.videoScalerMode === "lanczos_cas" || settings.store.videoScalerMode === "none"
