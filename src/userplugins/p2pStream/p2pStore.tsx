@@ -37,6 +37,7 @@ import {
     type CodecSwitchResult,
     DEFAULT_HEVC_CODEC,
     type EngineStatus,
+    filterManagedVoiceStateUpdates,
     type HardwareCapabilitiesInfo,
     type IceServersResponse,
     isValidId,
@@ -58,6 +59,7 @@ import {
     type TelemetryEvent,
     type VideoCodecKind,
     type VideoEncoderKind,
+    type VoiceStateUpdateLike,
     type WatchStreamOptions,
     type WebRtcWatchOptions,
 } from "./protocol";
@@ -1051,6 +1053,23 @@ export function applyAppStreamingSync(
     return true;
 }
 
+export function filterVoiceStateUpdates<T extends { voiceStates?: VoiceStateUpdateLike[] }>(action: T): T {
+    return filterManagedVoiceStateUpdates(action, managedStreamKeys);
+}
+
+function handleDiscordStoreResync() {
+    if (
+        managedStreamKeys.size === 0 &&
+        !localStatus?.streaming &&
+        remoteStreams.length === 0 &&
+        guildRemoteStreams.length === 0
+    ) {
+        return;
+    }
+    lastSyncFingerprint = "__resync__";
+    syncDiscordStores();
+}
+
 export function notifyStageSettingsChanged(): void {
     notifyStageListeners();
 }
@@ -1177,8 +1196,20 @@ export async function openOwnStreamPreview() {
 
 export async function hideOwnStreamPreview() {
     if (!nativeApi || !localStatus?.streaming) return;
+    const actionGen = ++broadcastActionGen;
+    // Optimistically unmount the preview tile before stopping the local HTTP bridge
+    // so abort.abort() runs cleanly instead of logging a false "Stream disconnected." error.
+    localStatus = {
+        ...localStatus,
+        previewActive: false,
+        previewUrl: null,
+        previewToken: null,
+    };
+    syncDiscordStores();
     try {
-        applyLocalStatusFromEngine(await nativeApi.stopPreview());
+        const s = await nativeApi.stopPreview();
+        if (!nativeApi || actionGen !== broadcastActionGen) return;
+        applyLocalStatusFromEngine(s);
         syncDiscordStores();
     } catch (err) {
         logger.warn("Failed to hide local stream preview:", err);
@@ -2060,10 +2091,33 @@ function handleVoiceChannelChange() {
     const pollLocalStatus = async () => {
         if (gen !== pollGen || !nativeApi || !settingsGetter) return;
         try {
+            if (broadcastBusy) return;
             const actionGen = broadcastActionGen;
             const s = await nativeApi.getStatus();
-            if (gen !== pollGen || actionGen !== broadcastActionGen) return;
+            if (gen !== pollGen || actionGen !== broadcastActionGen || broadcastBusy) return;
+            const wasStreaming = Boolean(localStatus?.streaming);
             applyLocalStatusFromEngine(s);
+
+            if (wasStreaming && !s.streaming) {
+                const reason = s.lastStopReason ?? "engine_stopped";
+                p2pTelemetry.emit(
+                    {
+                        event: "stream_stopped",
+                        role: "streamer",
+                        reason,
+                        ok: reason === "window_closed",
+                    },
+                    true,
+                );
+                if (reason === "window_closed" && !s.lastError) {
+                    showToast({
+                        text: "Stream ended — the shared window was closed.",
+                        variant: "default",
+                        position: "bottom",
+                        duration: 4000,
+                    });
+                }
+            }
 
             if (s.lastError && s.lastError !== lastLoggedEngineError) {
                 lastLoggedEngineError = s.lastError;
@@ -2226,6 +2280,7 @@ export function startNativeBridge(
         SelectedChannelStore.addChangeListener(handleVoiceChannelChange);
         SelectedGuildStore?.addChangeListener?.(refreshGuildPresence);
         VoiceStateStore?.addChangeListener?.(scheduleGuildPresenceRefresh);
+        FluxDispatcher.subscribe("CONNECTION_OPEN", handleDiscordStoreResync);
         window.addEventListener("beforeunload", handleBeforeUnload);
     }
     handleVoiceChannelChange();
@@ -2254,6 +2309,7 @@ export function stopNativeBridge() {
         SelectedChannelStore.removeChangeListener(handleVoiceChannelChange);
         SelectedGuildStore?.removeChangeListener?.(refreshGuildPresence);
         VoiceStateStore?.removeChangeListener?.(scheduleGuildPresenceRefresh);
+        FluxDispatcher.unsubscribe("CONNECTION_OPEN", handleDiscordStoreResync);
         window.removeEventListener("beforeunload", handleBeforeUnload);
     }
 
@@ -2473,6 +2529,16 @@ async function startP2PBroadcast(params: {
     } catch (err) {
         const msg = formatIpcError(err);
         logger.error("startStreaming failed:", msg, err);
+        if (isSwitching && localStatus) {
+            localStatus = {
+                ...localStatus,
+                streaming: false,
+                previewActive: false,
+                previewUrl: null,
+                previewToken: null,
+            };
+            syncDiscordStores();
+        }
         p2pTelemetry.emit(
             {
                 event: "stream_start_failed",
@@ -2690,24 +2756,38 @@ export function onNativeWatchStream(stream: {
     return true;
 }
 
-export function onNativeStopStream(streamKey: string): boolean {
+export function onNativeStopStream(streamKey: string, canShowFeedback?: boolean): boolean {
     if (typeof streamKey !== "string" || !managedStreamKeys.has(streamKey)) return false;
 
     const currentUser = UserStore.getCurrentUser();
     const isOwnStream = Boolean(
         currentUser && localStatus?.streaming && streamKey.endsWith(`:${currentUser.id}`),
     );
+    // Only swallow automated internal stopStream(key, false) calls for our own outgoing broadcast.
+    // Remote watched P2P streams must still close when Discord switches to a native stream (allowMultiple: false).
+    if (isOwnStream && canShowFeedback === false) return true;
 
     if (isOwnStream && nativeApi) {
-        broadcastActionGen++;
+        const actionGen = ++broadcastActionGen;
         webrtcBridgeGen++;
         lastNotifiedHostCodec = "hevc";
         localSourceIcon = undefined;
         teardownWebRtcHost();
-        p2pTelemetry.emit({ event: "stream_stopped", role: "streamer", ok: true }, true);
+        if (localStatus) {
+            localStatus = {
+                ...localStatus,
+                streaming: false,
+                previewActive: false,
+                previewUrl: null,
+                previewToken: null,
+            };
+        }
+        syncDiscordStores();
+        p2pTelemetry.emit({ event: "stream_stopped", role: "streamer", reason: "user_stopped", ok: true }, true);
         void nativeApi
             .stopStreaming()
             .then(s => {
+                if (!nativeApi || actionGen !== broadcastActionGen) return;
                 applyLocalStatusFromEngine(s);
                 syncDiscordStores();
             })
@@ -2718,8 +2798,10 @@ export function onNativeStopStream(streamKey: string): boolean {
     return stopWatchedByStreamKey(streamKey);
 }
 
-export function onNativeCloseStream(streamKey: string): boolean {
+export function onNativeCloseStream(streamKey: string, canShowFeedback?: boolean): boolean {
     if (typeof streamKey !== "string" || !managedStreamKeys.has(streamKey)) return false;
+    // Ignore Discord's automated internal closeStream(key, false) calls (e.g., VOICE_STATE_UPDATES 3-min timer).
+    if (canShowFeedback === false) return true;
 
     const currentUser = UserStore.getCurrentUser();
     const isOwnStream = Boolean(

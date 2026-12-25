@@ -317,6 +317,40 @@ export function shouldRelaunchForWindowResize(
     return Math.abs(next.width - prev.width) >= 4 || Math.abs(next.height - prev.height) >= 4;
 }
 
+export interface VoiceStateUpdateLike {
+    userId?: string;
+    guildId?: string | null;
+    channelId?: string | null;
+    selfStream?: boolean;
+    discoverable?: boolean;
+}
+
+/**
+ * Returns a non-mutating copy of a Discord VOICE_STATE_UPDATES action with `selfStream: true`
+ * for any user currently tracked in `managedKeys` who is still in that voice channel, so
+ * muting/unmuting or deafening never wipes P2PStream entries from ApplicationStreamingStore.
+ */
+export function filterManagedVoiceStateUpdates<T extends { voiceStates?: VoiceStateUpdateLike[] }>(
+    action: T,
+    managedKeys: ReadonlySet<string>
+): T {
+    if (managedKeys.size === 0 || !Array.isArray(action?.voiceStates) || action.voiceStates.length === 0) {
+        return action;
+    }
+    let changed = false;
+    const nextStates = action.voiceStates.map(vs => {
+        if (!vs || vs.selfStream || !vs.userId || !vs.channelId) return vs;
+        const guildId = vs.guildId ?? null;
+        const streamKey = guildId
+            ? `guild:${guildId}:${vs.channelId}:${vs.userId}`
+            : `call:${vs.channelId}:${vs.userId}`;
+        if (!managedKeys.has(streamKey)) return vs;
+        changed = true;
+        return { ...vs, selfStream: true, discoverable: true };
+    });
+    return changed ? { ...action, voiceStates: nextStates } : action;
+}
+
 export const QUALITY_LABELS: Record<StreamQualityPreset, string> = {
     very_low: "Very Low (4 Mbps)",
     low: "Low (7 Mbps)",
@@ -584,6 +618,7 @@ export interface EngineStatus {
     downloadProgress: number;
     lastError: string | null;
     lastErrorRole?: "streamer" | "viewer" | null;
+    lastStopReason?: string | null;
     resolvedEncoder?: ConcreteEncoderKind | null;
     captureBackend?: "ddagrab" | "gfxcapture" | "gdigrab" | "x11grab" | "override" | null;
     zeroCopy?: boolean;

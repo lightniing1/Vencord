@@ -22,6 +22,7 @@ import {
 } from "./audioPlayer";
 import {
     applyAppStreamingSync,
+    filterVoiceStateUpdates,
     generateRandomGroupKey,
     getStreamForContextMenu,
     hasManagedStreams,
@@ -485,6 +486,10 @@ export default definePlugin({
                     replace: "P2P_STREAM_SYNC:function(e){return $self.applyAppStreamingSync(e,$1,$2,$3,$4)},$&",
                 },
                 {
+                    match: /VOICE_STATE_UPDATES:function\((\i)\)\{/,
+                    replace: "$&$1=$self.filterVoiceStateUpdates($1);",
+                },
+                {
                     match: /\(0,(\i\.\i)\)\((\i\.Ay)\)/g,
                     replace: "((0,$1)($2)||$self.hasManagedStreams())",
                 },
@@ -501,11 +506,11 @@ export default definePlugin({
                 },
                 {
                     match: /(function \i\((\i)\)\{)(?=let \i=!\(arguments\.length>1\).{0,160}?"STREAM_STOP",streamKey:\2)/,
-                    replace: "$1if($self.onNativeStopStream($2))return;",
+                    replace: "$1if($self.onNativeStopStream($2,arguments[1]))return;",
                 },
                 {
                     match: /(function \i\((\i)\)\{)(?=let \i=!\(arguments\.length>1\).{0,120}?"STREAM_CLOSE",streamKey:\2)/,
-                    replace: "$1if($self.onNativeCloseStream($2))return;",
+                    replace: "$1if($self.onNativeCloseStream($2,arguments[1]))return;",
                 },
                 {
                     match: /(async function\((\i),(\i),(\i)\)\{)(?=if\(!\i\.\i\.shouldFetchPreview\(\2,\3,\4\)\)return;.{0,220}?"STREAM_PREVIEW_FETCH_START")/,
@@ -528,6 +533,7 @@ export default definePlugin({
     openShareMethodModal,
     isP2PShareActive,
     applyAppStreamingSync,
+    filterVoiceStateUpdates,
     hasManagedStreams,
     onNativeWatchStream,
     onNativeStopStream,

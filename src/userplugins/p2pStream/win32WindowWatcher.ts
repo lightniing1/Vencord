@@ -179,10 +179,7 @@ export function startWin32WindowWatcher(
         );
     } catch {
         settleInitial(null);
-        return {
-            initialState,
-            stop: () => Promise.resolve(),
-        };
+        return null;
     }
 
     startupTimer = setTimeout(() => {

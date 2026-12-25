@@ -125,6 +125,9 @@ const HEARTBEAT_MS = 8_000;
 const HEARTBEAT_RETRY_MS = 2_000;
 const JOIN_POLL_MS = 600;
 const FFMPEG_UPGRADE_COOLDOWN_MS = 20 * 60_000;
+const CAPTURE_HEALTHY_RESET_MS = 15_000;
+const MAX_GFX_CONSECUTIVE_RECOVERIES = 5;
+const GFX_RECOVERY_BACKOFF_MS = [600, 1_200, 2_000, 3_000, 4_000] as const;
 
 interface ViewerRelay {
     viewerId: string;
@@ -176,6 +179,7 @@ export class P2PStreamEngine {
     private ipv6: string | null = null;
     private lastError: string | null = null;
     private lastErrorRole: "streamer" | "viewer" | null = null;
+    private lastStopReason: string | null = null;
 
     private setLastError(msg: string | null, role: "streamer" | "viewer" | null = null): void {
         this.lastError = msg;
@@ -274,6 +278,7 @@ export class P2PStreamEngine {
             downloadProgress: this.downloadProgress,
             lastError: this.lastError,
             lastErrorRole: this.lastErrorRole,
+            lastStopReason: this.lastStopReason,
             resolvedEncoder: this.broadcastEncoder,
             captureBackend: this.broadcastCaptureBackend,
             zeroCopy: this.broadcastZeroCopy,
@@ -550,6 +555,7 @@ export class P2PStreamEngine {
         const abort = new AbortController();
         this.broadcastAbort = abort;
         this.setLastError(null);
+        this.lastStopReason = null;
 
         try {
             if (!isValidId(opts.streamerId)) throw new Error("Invalid streamerId.");
@@ -654,6 +660,11 @@ export class P2PStreamEngine {
                                 computeScaledDimensions(currentSourceWidth, currentSourceHeight, resolutionPreset)?.scaled
                             );
                         }
+                    } else {
+                        // Watcher timed out or exited before reporting initial state; drop it so
+                        // `isWgcWindowGone` fallback handles window close cleanly.
+                        this.windowWatcher = null;
+                        void watcher.stop();
                     }
                 }
             }
@@ -719,7 +730,8 @@ export class P2PStreamEngine {
             this.captureFallbackReason = null;
             this.audioError = null;
             let ddaRecoveryCount = 0;
-            let gfxRecoveryCount = 0;
+            let gfxConsecutiveFailures = 0;
+            let captureStartedAtMs = 0;
             let hadAnyVideoData = false;
             let pendingRecoveryReason: string | null = null;
             let lastAnnounceError: string | null = null;
@@ -784,11 +796,13 @@ export class P2PStreamEngine {
                     { pipeStdin: false, captureStdout: true },
                     err => {
                         if (gen === this.broadcastGen) {
+                            this.lastStopReason = "capture_spawn_failed";
                             this.setLastError(`Failed to spawn capture FFmpeg: ${err.message}`, "streamer");
                             void this.stopStreaming();
                         }
                     }
                 );
+                captureStartedAtMs = Date.now();
                 const { proc } = spawned;
                 this.captureProc = proc;
                 this.broadcastCaptureBackend = backend;
@@ -849,6 +863,10 @@ export class P2PStreamEngine {
                     tsResidual = alignedLen < buf.length ? Buffer.from(buf.subarray(alignedLen)) : Buffer.alloc(0);
                     gotVideoData = true;
                     hadAnyVideoData = true;
+                    if (captureStartedAtMs > 0 && Date.now() - captureStartedAtMs >= CAPTURE_HEALTHY_RESET_MS) {
+                        gfxConsecutiveFailures = 0;
+                        ddaRecoveryCount = 0;
+                    }
                     if (pendingRecoveryReason) {
                         this.captureFallbackReason = pendingRecoveryReason;
                         pendingRecoveryReason = null;
@@ -927,16 +945,23 @@ export class P2PStreamEngine {
                         activeCapture = null;
                         return;
                     }
+                    // Also reset retry budgets when exiting after healthy uptime (e.g., static VFR desktop/window).
+                    if (gotVideoData && captureStartedAtMs > 0 && Date.now() - captureStartedAtMs >= CAPTURE_HEALTHY_RESET_MS) {
+                        gfxConsecutiveFailures = 0;
+                        ddaRecoveryCount = 0;
+                    }
 
                     const stderrTail = spawned.getStderrTail();
-                    const isCleanWindowEof =
-                        backend === "gfxcapture" &&
-                        sourceKind === "window" &&
-                        hadAnyVideoData &&
-                        (code === 0 || code === 3221225477 || stderrTail.trim() === "");
-                    if (isWgcWindowGone(backend, stderrTail) || isCleanWindowEof) {
+                    if (backend === "gfxcapture") {
                         pendingRecoveryReason = null;
-                        if (this.windowWatcher) {
+                        if (sourceKind === "window" && this.windowWatcher) {
+                            // Window watcher polls every 400 ms; waiting >= 600 ms lets a real window close
+                            // cancel recovery via `exists: false` with `lastStopReason = "window_closed"`.
+                            const maxRetries = hadAnyVideoData ? MAX_GFX_CONSECUTIVE_RECOVERIES : 1;
+                            const willRetry = gfxConsecutiveFailures < maxRetries;
+                            const delayMs = willRetry
+                                ? GFX_RECOVERY_BACKOFF_MS[Math.min(gfxConsecutiveFailures, GFX_RECOVERY_BACKOFF_MS.length - 1)]
+                                : GFX_RECOVERY_BACKOFF_MS[0];
                             this.captureProc = null;
                             activeCapture = null;
                             this.captureRecoveryTimer = setTimeout(() => {
@@ -944,30 +969,29 @@ export class P2PStreamEngine {
                                 if (gen !== this.broadcastGen || !this.broadcastActive || this.broadcastWindowMinimized) {
                                     return;
                                 }
-                                if (!isWgcWindowGone(backend, stderrTail) && gotVideoData && gfxRecoveryCount < 1) {
-                                    gfxRecoveryCount++;
+                                if (willRetry) {
+                                    gfxConsecutiveFailures++;
                                     pendingRecoveryReason = "gfxcapture_recovered";
                                     activeCapture = launchCapture("gfxcapture");
                                     return;
                                 }
-                                if (hadAnyVideoData && (isWgcWindowGone(backend, stderrTail) || code === 0)) {
-                                    this.setLastError(null);
-                                } else {
-                                    this.setLastError(
-                                        isWgcWindowGone(backend, stderrTail)
-                                            ? "Could not capture the selected window (it may be minimized, protected, or closed). Try sharing the screen instead."
-                                            : `Capture encoder exited unexpectedly (code ${code}): ${stderrTail}`,
-                                        "streamer"
-                                    );
-                                }
+                                this.lastStopReason = isWgcWindowGone(backend, stderrTail)
+                                    ? "wgc_window_capture_failed"
+                                    : `gfxcapture_exit_${code ?? "signal"}`;
+                                this.setLastError(
+                                    isWgcWindowGone(backend, stderrTail)
+                                        ? "Could not capture the selected window (it may be protected or lost graphics context). Try sharing the screen instead."
+                                        : `Capture encoder exited unexpectedly (code ${code ?? "signal"}): ${stderrTail}`,
+                                    "streamer"
+                                );
                                 void this.stopStreaming();
-                            }, 600);
+                            }, delayMs);
                             this.captureRecoveryTimer.unref?.();
                             return;
                         }
-                        if (isWgcWindowGone(backend, stderrTail)) {
+                        if (sourceKind === "window" && isWgcWindowGone(backend, stderrTail)) {
+                            this.lastStopReason = hadAnyVideoData ? "window_closed" : "wgc_window_capture_failed";
                             if (hadAnyVideoData) {
-                                // Captured window closed during an active broadcast — stop cleanly without a critical crash error.
                                 this.setLastError(null);
                             } else {
                                 this.setLastError(
@@ -976,6 +1000,22 @@ export class P2PStreamEngine {
                                 );
                             }
                             void this.stopStreaming();
+                            return;
+                        }
+                        if (hadAnyVideoData && gfxConsecutiveFailures < MAX_GFX_CONSECUTIVE_RECOVERIES) {
+                            const delayMs =
+                                GFX_RECOVERY_BACKOFF_MS[Math.min(gfxConsecutiveFailures, GFX_RECOVERY_BACKOFF_MS.length - 1)];
+                            gfxConsecutiveFailures++;
+                            pendingRecoveryReason = "gfxcapture_recovered";
+                            this.captureProc = null;
+                            activeCapture = null;
+                            this.captureRecoveryTimer = setTimeout(() => {
+                                this.captureRecoveryTimer = null;
+                                if (gen === this.broadcastGen && this.broadcastActive && !this.broadcastWindowMinimized) {
+                                    activeCapture = launchCapture("gfxcapture");
+                                }
+                            }, delayMs);
+                            this.captureRecoveryTimer.unref?.();
                             return;
                         }
                     }
@@ -1005,23 +1045,16 @@ export class P2PStreamEngine {
                             this.captureRecoveryTimer.unref?.();
                             return;
                         }
-                    } else if (backend === "gfxcapture" && gotVideoData && gfxRecoveryCount < 1) {
-                        gfxRecoveryCount++;
-                        pendingRecoveryReason = "gfxcapture_recovered";
-                        this.captureRecoveryTimer = setTimeout(() => {
-                            this.captureRecoveryTimer = null;
-                            if (gen === this.broadcastGen && this.broadcastActive && !this.broadcastWindowMinimized) {
-                                activeCapture = launchCapture("gfxcapture");
-                            }
-                        }, 500);
-                        this.captureRecoveryTimer.unref?.();
-                        return;
                     }
 
                     pendingRecoveryReason = null;
-                    if (code !== 0 && code !== null) {
-                        this.setLastError(`Capture encoder exited unexpectedly (code ${code}): ${stderrTail}`, "streamer");
-                    }
+                    this.lastStopReason = `capture_exit_${backend}_${code ?? "signal"}`;
+                    this.setLastError(
+                        code !== 0 && code !== null
+                            ? `Capture encoder exited unexpectedly (code ${code}): ${stderrTail}`
+                            : `Capture encoder stopped unexpectedly (${backend}, code ${code ?? "signal"}).${stderrTail ? ` ${stderrTail}` : ""}`,
+                        "streamer"
+                    );
                     void this.stopStreaming();
                 });
 
@@ -1386,6 +1419,7 @@ export class P2PStreamEngine {
                         clearTimeout(this.windowResizeTimer);
                         this.windowResizeTimer = null;
                     }
+                    this.lastStopReason = "window_closed";
                     this.setLastError(null);
                     void this.stopStreaming();
                     return;
@@ -2419,6 +2453,7 @@ export class P2PStreamEngine {
 
     /** Stops all broadcasting and watched streams and cleanly tears down every child process, timer, and socket. */
     async stop(): Promise<EngineStatus> {
+        this.lastStopReason = null;
         for (const abort of this.pendingWatchAborts.values()) abort.abort();
         this.pendingWatchAborts.clear();
 
